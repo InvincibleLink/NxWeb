@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 #define NX_MEM_BYTES 0x100000000ull  // 4 GiB wasm32 address space
 #define NX_ALIAS_BASE 0xF0000000ull

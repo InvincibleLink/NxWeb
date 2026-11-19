@@ -6,6 +6,7 @@ through the generated guest-PC dispatch table.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
@@ -30,6 +31,21 @@ EXT = {
 FUNC_REGS = {"fp": 29, "lr": 30}
 
 
+_VEC = re.compile(r"v(\d+)\.(\d+)?([bhsdq])(?:\[(\d+)\])?")
+
+
+def vec_info(text: str):
+    m = _VEC.search(text)
+    if not m:
+        return None
+    return {
+        "n": int(m.group(1)),
+        "lanes": int(m.group(2)) if m.group(2) else 1,
+        "elem": m.group(3),
+        "idx": int(m.group(4)) if m.group(4) else None,
+    }
+
+
 def regnum(ins, op) -> int | None:
     name = ins.reg_name(op.reg)
     if name is None:
@@ -51,8 +67,17 @@ def is_w(ins, op) -> bool:
 
 
 def is_v(ins, op) -> bool:
+    if op.type != ARM64_OP_REG:
+        return False
     name = ins.reg_name(op.reg) or ""
     return name[:1] in ("v", "q", "d", "s", "h", "b") and name[1:].isdigit()
+
+
+def is_vec(ins, op) -> bool:
+    if op.type != ARM64_OP_REG:
+        return False
+    name = ins.reg_name(op.reg) or ""
+    return name.startswith("v") and name[1:].isdigit()
 
 
 @dataclass
@@ -78,6 +103,7 @@ class Emitter:
         self.labels: set[int] = set()
         self.fn_start = 0
         self.fn_end = 0
+        self.insn_addrs: set[int] = set()
 
     # ---------- output helpers ----------
     def w(self, s: str, ind: int | None = None):
@@ -115,12 +141,19 @@ class Emitter:
         name = ins.reg_name(op.reg) or ""
         return f"c->v[{int(name[1:])}]"
 
+    def fval(self, ins, op) -> str:
+        if op.type == ARM64_OP_FP:
+            return repr(float(op.fp))
+        return self.rv(ins, op)
+
     def vindex(self, ins, op) -> int | None:
         vi = getattr(op, "vector_index", -1)
         return None if vi is None or vi < 0 else vi
 
     def wr(self, ins, op, expr: str, bits: int):
         name = ins.reg_name(op.reg) or ""
+        if name in ("xzr", "wzr"):
+            return
         if name == "sp":
             self.w(f"c->sp = ({expr});")
         elif name.startswith("w"):
@@ -130,8 +163,6 @@ class Emitter:
             self.w(f"c->x[{n}] = ({expr});")
         elif name.startswith("q") or name.startswith("d") or name.startswith("s"):
             raise NotImplementedError("vector destination via wr")
-        elif name in ("xzr", "wzr"):
-            pass
         else:
             raise NotImplementedError(f"dest register {name}")
 
@@ -164,13 +195,15 @@ class Emitter:
 
     # ---------- control flow ----------
     def branch_target(self, ins) -> int | None:
+        if ins.mnemonic in ("tbz", "tbnz") and len(ins.operands) >= 3:
+            return ins.operands[2].imm
         for op in ins.operands:
             if op.type == ARM64_OP_IMM:
                 return op.imm
         return None
 
     def inside(self, target: int) -> bool:
-        return self.fn_start <= target < self.fn_end
+        return self.fn_start <= target < self.fn_end and target in self.insn_addrs
 
     def emit_branch(self, ins, target: int, conditional: str | None = None):
         if self.inside(target):
@@ -207,71 +240,111 @@ class Emitter:
             expr = f"({expr} + {idx})"
         return expr
 
+    NORM = {
+        "ldar": "ldr", "ldaxr": "ldr", "ldxr": "ldr",
+        "ldarb": "ldrb", "ldaxrb": "ldrb", "ldxrb": "ldrb",
+        "ldarh": "ldrh", "ldaxrh": "ldrh", "ldxrh": "ldrh",
+        "ldur": "ldr", "ldurb": "ldrb", "ldurh": "ldrh",
+        "ldursb": "ldrsb", "ldursh": "ldrsh", "ldursw": "ldrsw",
+        "stlr": "str", "stlxr": "str", "stxr": "str",
+        "stlrb": "strb", "stlxrb": "strb", "stxrb": "strb",
+        "stlrh": "strh", "stlxrh": "strh", "stxrh": "strh",
+        "stur": "str", "sturb": "strb", "sturh": "strh",
+    }
+
     def emit_ld_st(self, ins, mn: str, ops):
-        dst = ops[0]
-        mem = ops[1] if len(ops) > 1 else None
+        pair = mn in ("ldp", "ldnp", "ldpsw", "stp", "stnp")
+        exclusive = mn.startswith(("ldx", "ldax", "stx", "stlx"))
+        if exclusive and not pair:
+            self.emit_exclusive(ins, mn, ops)
+            return
+        mem = ops[2] if pair else (ops[1] if len(ops) > 1 else None)
         if mem is None:
             raise NotImplementedError(mn)
+        base_mn = self.NORM.get(mn, mn)
 
-        # Literal loads: ldr xN, #imm (the second operand is an absolute offset).
-        if mem.type != ARM64_OP_MEM:
-            if mem.type == ARM64_OP_IMM:
+        if not pair and mem.type != ARM64_OP_MEM:
+            if mem.type == ARM64_OP_IMM and base_mn.startswith("ld"):
                 self.set_pc(ins.address)
                 addr = f"{self.base + mem.imm:#x}ull"
-                if is_v(ins, dst):
-                    n = int(ins.reg_name(dst.reg)[1:])
-                    self.w(f"c->v[{n}] = nx_ld128(c, {addr});")
-                elif mn == "ldrsw":
-                    self.wr(ins, dst, f"(uint64_t)(int64_t)(int32_t)nx_ld32(c, {addr})", 64)
-                elif is_w(ins, dst):
-                    self.wr(ins, dst, f"nx_ld32(c, {addr})", 32)
-                else:
-                    self.wr(ins, dst, f"nx_ld64(c, {addr})", 64)
+                self.emit_one_load(ins, ops[0], addr, base_mn)
                 return
             raise NotImplementedError("load without memory operand")
-
-        writeback = getattr(ins, "writeback", False)
-        post = getattr(ins, "post_index", False)
-        imm_after = 0
-        if post:
-            for o in ops[2:]:
-                if o.type == ARM64_OP_IMM:
-                    imm_after = o.imm
-                    break
 
         self.set_pc(ins.address)
         self.w("{")
         self.indent += 1
+        writeback = getattr(ins, "writeback", False)
+        post = getattr(ins, "post_index", False)
+        imm_after = 0
+        if post:
+            for o in (ops[3:] if pair else ops[2:]):
+                if o.type == ARM64_OP_IMM:
+                    imm_after = o.imm
+                    break
         base_reg = mem.mem.base
         base_name = ins.reg_name(base_reg) if base_reg else None
-        base_lv = "c->sp" if base_name == "sp" else (
-            f"c->x[{FUNC_REGS[base_name]}]" if base_name in FUNC_REGS else
-            f"c->x[{int(base_name[1:])}]" if base_name and base_name[1:].isdigit() else "0")
+        if base_name == "sp":
+            base_lv = "c->sp"
+        elif base_name in FUNC_REGS:
+            base_lv = f"c->x[{FUNC_REGS[base_name]}]"
+        elif base_name and base_name[1:].isdigit():
+            base_lv = f"c->x[{int(base_name[1:])}]"
+        else:
+            base_lv = "0"
         addr_expr = self.mem_addr(ins, mem)
         if writeback:
             self.w(f"uint64_t a = {addr_expr};")
             addr_expr = "a"
 
-        if mn in ("ldp", "ldnp"):
-            d1, d2, m = ops[0], ops[1], ops[2]
-            for i, d in enumerate((d1, d2)):
+        if mn == "ldpsw":
+            for i, d in enumerate((ops[0], ops[1])):
+                self.wr(ins, d, f"(uint64_t)(int64_t)(int32_t)nx_ld32(c, ({addr_expr} + {i * 4}))", 64)
+        elif pair and base_mn.startswith("ld"):
+            for i, d in enumerate((ops[0], ops[1])):
                 self.emit_one_load(ins, d, f"({addr_expr} + {i * 8})", "ldr")
-        elif mn in ("stp", "stnp"):
-            s1, s2, m = ops[0], ops[1], ops[2]
-            for i, s in enumerate((s1, s2)):
+        elif pair:
+            for i, s in enumerate((ops[0], ops[1])):
                 self.emit_one_store(ins, s, f"({addr_expr} + {i * 8})", "str")
-        elif mn in ("ldr", "ldur", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrsw"):
-            self.emit_one_load(ins, dst, addr_expr, mn)
-        elif mn in ("str", "stur", "strb", "strh"):
-            self.emit_one_store(ins, dst, addr_expr, mn)
+        elif base_mn.startswith("ld"):
+            self.emit_one_load(ins, ops[0], addr_expr, base_mn)
         else:
-            raise NotImplementedError(mn)
+            self.emit_one_store(ins, ops[0], addr_expr, base_mn)
 
+        if mn.startswith(("ldar", "ldax")):
+            self.w("__atomic_thread_fence(__ATOMIC_ACQUIRE);")
+        if mn.startswith(("stlr", "stlx")):
+            self.w("__atomic_thread_fence(__ATOMIC_RELEASE);")
         if writeback:
-            if post:
-                self.w(f"{base_lv} += {imm_after};")
-            else:
-                self.w(f"{base_lv} = a;")
+            self.w(f"{base_lv} += {imm_after};" if post else f"{base_lv} = a;")
+        self.indent -= 1
+        self.w("}")
+
+    def emit_exclusive(self, ins, mn, ops):
+        self.set_pc(ins.address)
+        self.w("{")
+        self.indent += 1
+        load = mn.startswith(("ldx", "ldax"))
+        if load:
+            dst = ops[0]
+            mem = ops[-1]
+            addr = self.mem_addr(ins, mem)
+            base_mn = "ldrb" if "b" in mn else ("ldrh" if "h" in mn else "ldr")
+            self.emit_one_load(ins, dst, addr, base_mn)
+            if mn.startswith("ldax"):
+                self.w("__atomic_thread_fence(__ATOMIC_ACQUIRE);")
+        else:
+            status = ops[0]
+            src = ops[1]
+            mem = ops[-1]
+            addr = self.mem_addr(ins, mem)
+            base_mn = "strb" if "b" in mn else ("strh" if "h" in mn else "str")
+            self.emit_one_store(ins, src, addr, base_mn)
+            name = ins.reg_name(status.reg)
+            bits = 32 if name.startswith("w") else 64
+            self.wr(ins, status, "0", bits)
+            if mn.startswith("stlx"):
+                self.w("__atomic_thread_fence(__ATOMIC_RELEASE);")
         self.indent -= 1
         self.w("}")
 
@@ -279,6 +352,14 @@ class Emitter:
         name = ins.reg_name(dst.reg) or ""
         if name.startswith("q"):
             self.w(f"c->v[{int(name[1:])}] = nx_ld128(c, {addr});")
+        elif name[:1] == "s" and name[1:].isdigit():
+            self.w(f"c->v[{int(name[1:])}].fs[0] = nx_ld32(c, {addr});")
+        elif name[:1] == "d" and name[1:].isdigit():
+            self.w(f"c->v[{int(name[1:])}].fd[0] = nx_ld64(c, {addr});")
+        elif name[:1] == "h" and name[1:].isdigit():
+            self.w(f"c->v[{int(name[1:])}].h[0] = nx_ld16(c, {addr});")
+        elif name[:1] == "b" and name[1:].isdigit():
+            self.w(f"c->v[{int(name[1:])}].b[0] = nx_ld8(c, {addr});")
         elif mn == "ldrsw":
             self.wr(ins, dst, f"(uint64_t)(int64_t)(int32_t)nx_ld32(c, {addr})", 64)
         elif mn == "ldrsb":
@@ -298,6 +379,14 @@ class Emitter:
         name = ins.reg_name(src.reg) or ""
         if name.startswith("q"):
             self.w(f"nx_st128(c, {addr}, c->v[{int(name[1:])}]);")
+        elif name[:1] == "s" and name[1:].isdigit():
+            self.w(f"nx_st32(c, {addr}, *(uint32_t*)&c->v[{int(name[1:])}].fs[0]);")
+        elif name[:1] == "d" and name[1:].isdigit():
+            self.w(f"nx_st64(c, {addr}, *(uint64_t*)&c->v[{int(name[1:])}].fd[0]);")
+        elif name[:1] == "h" and name[1:].isdigit():
+            self.w(f"nx_st16(c, {addr}, c->v[{int(name[1:])}].h[0]);")
+        elif name[:1] == "b" and name[1:].isdigit():
+            self.w(f"nx_st8(c, {addr}, c->v[{int(name[1:])}].b[0]);")
         elif mn == "strb":
             self.w(f"nx_st8(c, {addr}, (uint8_t){self.rv(ins, src)});")
         elif mn == "strh":
@@ -307,28 +396,244 @@ class Emitter:
         else:
             self.w(f"nx_st64(c, {addr}, {self.rv(ins, src)});")
 
-    # ---------- instructions ----------
     def emit_insn(self, ins):
         mn = ins.mnemonic
+        if mn.startswith("."):
+            self.w(f'nx_unsupported(c, {ins.address:#x}ull, 0, "{mn}");')
+            self.w("return;")
+            return
         ops = ins.operands
         try:
             self._emit(ins, mn, ops)
-        except NotImplementedError as e:
-            self.w(f'nx_unsupported(c, {ins.address:#x}ull, {ins.bytes[0] | (ins.bytes[1] << 8) | (ins.bytes[2] << 16) | (ins.bytes[3] << 24):#010x}ull, "{mn}");')
+        except NotImplementedError:
+            self.w(f'nx_unsupported(c, {ins.address:#x}ull, 0, "{mn}");')
             self.w("return;")
 
     def _emit(self, ins, mn, ops):
-        if mn in ("nop", "hint", "prfm", "prfum", "isb", "yield", "sev", "sevl", "wfe", "wfi"):
+        if mn in ("nop", "hint", "prfm", "prfum", "isb", "yield", "sev", "sevl", "wfe", "wfi", "clrex"):
             return
         if mn in ("dmb", "dsb"):
             self.w("__atomic_thread_fence(__ATOMIC_SEQ_CST);")
             return
 
+        # ---------- vector / SIMD ----------
+        if mn in ("ld1", "st1", "ld1r", "ld2", "ld3", "ld4", "st2", "st3", "st4"):
+            self.emit_struct_ldst(ins, mn)
+            return
+        if mn in ("movi", "ins", "umov", "smov"):
+            self.emit_simd_basic(ins, mn, ops)
+            return
+        if ops and mn == "mov" and (is_vec(ins, ops[0]) or (len(ops) > 1 and is_vec(ins, ops[1]))):
+            self.emit_vec_mov(ins)
+            return
+        if ops and mn == "fmov" and is_vec(ins, ops[0]):
+            self.emit_vec_fmov(ins)
+            return
+        if ops and (not is_vec(ins, ops[0])) and mn in ("fadd", "fsub", "fmul", "fdiv", "fmla", "fmls") and any(is_vec(ins, o) for o in ops[1:]):
+            self.emit_scalar_with_lane(ins, mn)
+            return
+        if ops and is_vec(ins, ops[0]) and len(ops) >= 2:
+            if mn in ("movi", "ins", "umov", "smov"):
+                self.emit_simd_basic(ins, mn, ops)
+                return
+            if mn in ("ld1", "st1", "ld1r"):
+                self.emit_struct_ldst(ins, mn)
+                return
+            if mn == "dup":
+                self.emit_dup(ins)
+                return
+            segs = [x.strip() for x in ins.op_str.split(",")]
+            di = vec_info(segs[0])
+            if di is None:
+                raise NotImplementedError(mn)
+            n = di["lanes"]
+            el = di["elem"]
+            imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
+            fmem = {"s": "fs", "d": "fd"}.get(el)
+            ctype = {"b": "uint8_t", "h": "uint16_t", "s": "uint32_t", "d": "uint64_t"}[el]
+            if mn in ("fadd", "fsub", "fmul", "fdiv") and fmem:
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                b_expr = f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{fmem}[i]"
+                op = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}[mn]
+                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] = c->v[{a['n']}].{fmem}[i] {op} {b_expr};")
+                return
+            if mn in ("fmla", "fmls") and fmem:
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                b_expr = f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{fmem}[i]"
+                op = "+=" if mn == "fmla" else "-="
+                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] {op} c->v[{a['n']}].{fmem}[i] * {b_expr};")
+                return
+            if mn in ("fneg", "fabs") and fmem:
+                a = vec_info(segs[1])
+                expr = f"-c->v[{a['n']}].{fmem}[i]" if mn == "fneg" else f"__builtin_fabs{'f' if el=='s' else ''}(c->v[{a['n']}].{fmem}[i])"
+                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] = {expr};")
+                return
+            if mn in ("fmax", "fmin", "fmaxnm", "fminnm") and fmem:
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                fn = ("fmaxf" if mn.startswith("fmax") else "fminf") if el == "s" else ("fmax" if mn.startswith("fmax") else "fmin")
+                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] = {fn}(c->v[{a['n']}].{fmem}[i], c->v[{b['n']}].{fmem}[i]);")
+                return
+            if mn in ("add", "sub", "mul") and not fmem:
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                b_expr = f"c->v[{b['n']}].{imem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{imem}[i]"
+                op = {"add": "+", "sub": "-", "mul": "*"}[mn]
+                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{imem}[i] = ({ctype})(c->v[{a['n']}].{imem}[i] {op} {b_expr});")
+                return
+            if mn in ("and", "orr", "eor", "bic"):
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                op = {"and": "&", "orr": "|", "eor": "^", "bic": "&~"}[mn]
+                self.w(f"for (int i = 0; i < 16; i++) c->v[{di['n']}].b[i] = c->v[{a['n']}].b[i] {op} c->v[{b['n']}].b[i];")
+                return
+            if mn == "ext":
+                a = vec_info(segs[1]); b = vec_info(segs[2]); imm = ops[3].imm
+                self.w(f"{{ V128 t; for (int i = 0; i < 16; i++) {{ int k = i + {imm}; t.b[i] = (k < 16) ? c->v[{a['n']}].b[k] : c->v[{b['n']}].b[k - 16]; }} c->v[{di['n']}] = t; }}")
+                return
+            if mn in ("zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2"):
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                half = n // 2
+                self.w("{")
+                self.indent += 1
+                for i in range(n):
+                    if mn.startswith("zip"):
+                        src = a if (i % 2 == (0 if mn == "zip1" else 1)) else b
+                        j = (i // 2) + (half if mn == "zip2" else 0)
+                        self.w(f"c->v[{di['n']}].{imem}[{i}] = c->v[{src['n']}].{imem}[{j}];")
+                    elif mn.startswith("uzp"):
+                        src = a if i < half else b
+                        j = (i % half) * 2 + (0 if mn == "uzp1" else 1)
+                        self.w(f"c->v[{di['n']}].{imem}[{i}] = c->v[{src['n']}].{imem}[{j}];")
+                    else:  # trn
+                        src = a if i % 2 == 0 else b
+                        j = (i // 2) * 2 + (0 if mn == "trn1" else 1)
+                        self.w(f"c->v[{di['n']}].{imem}[{i}] = c->v[{src['n']}].{imem}[{j}];")
+                self.indent -= 1
+                self.w("}")
+                return
+            if mn == "rev64":
+                a = vec_info(segs[1])
+                self.w("{")
+                self.indent += 1
+                for g in range(16 // 8):
+                    for j in range(8):
+                        self.w(f"c->v[{di['n']}].b[{g*8+j}] = c->v[{a['n']}].b[{g*8+7-j}];")
+                self.indent -= 1
+                self.w("}")
+                return
+            if mn == "faddp" and fmem:
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                if el == "s":
+                    self.w(f"{{ V128 t; for (int i = 0; i < {n//2}; i++) t.fs[i] = c->v[{a['n']}].fs[2*i] + c->v[{a['n']}].fs[2*i+1]; for (int i = 0; i < {n//2}; i++) t.fs[{n//2}+i] = c->v[{b['n']}].fs[2*i] + c->v[{b['n']}].fs[2*i+1]; c->v[{di['n']}] = t; }}")
+                else:
+                    self.w(f"{{ V128 t; for (int i = 0; i < {n//2}; i++) t.fd[i] = c->v[{a['n']}].fd[2*i] + c->v[{a['n']}].fd[2*i+1]; for (int i = 0; i < {n//2}; i++) t.fd[{n//2}+i] = c->v[{b['n']}].fd[2*i] + c->v[{b['n']}].fd[2*i+1]; c->v[{di['n']}] = t; }}")
+                return
+            if mn in ("bsl", "bit", "bif"):
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                expr = {
+                    "bsl": "(uint8_t)((d & n) | (~d & m))",
+                    "bit": "(uint8_t)((d & ~n) | (m & n))",
+                    "bif": "(uint8_t)((d & n) | (m & ~n))",
+                }[mn]
+                self.w(f"for (int i = 0; i < 16; i++) {{ uint8_t d = c->v[{di['n']}].b[i], n = c->v[{a['n']}].b[i], m = c->v[{b['n']}].b[i]; c->v[{di['n']}].b[i] = {expr}; }}")
+                return
+            if mn in ("scvtf", "ucvtf"):
+                a = vec_info(segs[1])
+                if a is None:
+                    raise NotImplementedError(mn)
+                signed = mn == "scvtf"
+                if el == "s":
+                    self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].fs[i] = (float)(({'int32_t' if signed else 'uint32_t'})c->v[{a['n']}].s[i]);")
+                elif el == "d":
+                    self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].fd[i] = (double)(({'int64_t' if signed else 'uint64_t'})c->v[{a['n']}].d[i]);")
+                else:
+                    raise NotImplementedError(mn)
+                return
+            if mn in ("fcmgt", "fcmge", "fcmeq", "fcmle", "fcmlt") and fmem:
+                a = vec_info(segs[1]); b = vec_info(segs[2]) if len(segs) > 2 else None
+                cmp = {"fcmgt": ">", "fcmge": ">=", "fcmeq": "==", "fcmle": "<=", "fcmlt": "<"}[mn]
+                rhs = f"c->v[{b['n']}].{fmem}[i]" if b and b["idx"] is None else (f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b and b["idx"] is not None else "0.0")
+                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{imem}[i] = (c->v[{a['n']}].{fmem}[i] {cmp} {rhs}) ? ~0ull : 0;")
+                return
+            if mn == "tbl":
+                a = vec_info(segs[1].replace("{", "").replace("}", "")); b = vec_info(segs[2])
+                self.w(f"for (int i = 0; i < {n}; i++) {{ int k = c->v[{b['n']}].b[i]; c->v[{di['n']}].b[i] = (k < 16) ? c->v[{a['n']}].b[k] : 0; }}")
+                return
+            if mn in ("frecps", "frsqrts") and fmem:
+                a = vec_info(segs[1]); b = vec_info(segs[2])
+                expr = "2.0 - a * b" if mn == "frecps" else "(3.0 - a * b) / 2.0"
+                self.w(f"for (int i = 0; i < {n}; i++) {{ double a = c->v[{a['n']}].{fmem}[i], b = c->v[{b['n']}].{fmem}[i]; c->v[{di['n']}].{fmem}[i] = ({'float' if el=='s' else 'double'})({expr}); }}")
+                return
+            if mn in ("frecpe", "frsqrte") and fmem:
+                a = vec_info(segs[1])
+                expr = "1.0 / a" if mn == "frecpe" else "1.0 / sqrt(a)"
+                self.w(f"for (int i = 0; i < {n}; i++) {{ double a = c->v[{a['n']}].{fmem}[i]; c->v[{di['n']}].{fmem}[i] = ({'float' if el=='s' else 'double'})({expr}); }}")
+                return
+            if mn in ("shl", "shr", "sshr", "ushr"):
+                a = vec_info(segs[1])
+                imm = ins.operands[-1].imm if ins.operands[-1].type == ARM64_OP_IMM else 0
+                cty = {"b": "uint8_t", "h": "uint16_t", "s": "uint32_t", "d": "uint64_t"}[el]
+                sty = {"b": "int8_t", "h": "int16_t", "s": "int32_t", "d": "int64_t"}[el]
+                if mn == "shl":
+                    expr = f"({cty})(c->v[{a['n']}].{imem}[i] << {imm})"
+                elif mn == "sshr":
+                    expr = f"({cty})((({sty})c->v[{a['n']}].{imem}[i]) >> {imm})"
+                else:
+                    expr = f"({cty})(c->v[{a['n']}].{imem}[i] >> {imm})"
+                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{imem}[i] = {expr};")
+                return
+            if mn in ("addp", "addv"):
+                a = vec_info(segs[1])
+                if mn == "addp" and len(segs) > 2:
+                    b = vec_info(segs[2])
+                    half = n // 2
+                    self.w("{")
+                    self.indent += 1
+                    for i in range(n):
+                        src = a if i < half else b
+                        j = (i % half) * 2
+                        self.w(f"c->v[{di['n']}].{imem}[{i}] = ({ctype})(c->v[{src['n']}].{imem}[{j}] + c->v[{src['n']}].{imem}[{j+1}]);")
+                    self.indent -= 1
+                    self.w("}")
+                    return
+            if mn in ("xtn", "xtn2", "sxtl", "uxtl", "sshll", "ushll"):
+                a = vec_info(segs[1])
+                if a is None:
+                    raise NotImplementedError(mn)
+                aim = {"b": "b", "h": "h", "s": "s", "d": "d"}[a["elem"]]
+                srcbits = {"b": 8, "h": 16, "s": 32, "d": 64}[a["elem"]]
+                if mn.startswith("xtn"):
+                    dstim = {"h": "h", "s": "s", "d": "d"}.get(el)
+                    if dstim is None or srcbits <= 8:
+                        raise NotImplementedError(mn)
+                    off = (n // 2) if mn == "xtn2" else 0
+                    mask = (1 << (srcbits // 2)) - 1
+                    self.w(f"for (int i = 0; i < {n//2}; i++) c->v[{di['n']}].{imem}[{off}+i] = (uint{srcbits//2}_t)(c->v[{a['n']}].{aim}[i] & {mask:#x}ull);")
+                    return
+                # widening: dst lanes are half the source lanes, source element is half dst width
+                shift = ins.operands[2].imm if len(ins.operands) > 2 and ins.operands[2].type == ARM64_OP_IMM else 0
+                dstbits = srcbits * 2
+                signed = mn.startswith(("sxtl", "sshll"))
+                self.w(f"for (int i = 0; i < {n//2}; i++) c->v[{di['n']}].{imem}[i] = ({'int%d_t' % dstbits if signed else 'uint%d_t' % dstbits})(c->v[{a['n']}].{aim}[i] << {shift});")
+                return
+            raise NotImplementedError(mn)
+
         if mn == "mov":
             dst, src = ops[0], ops[1]
-            if is_v(ins, dst):
+            segs = ins.op_str.split(",")
+            if is_v(ins, dst) and src.type == ARM64_OP_REG and not is_v(ins, src):
+                di = vec_info(segs[0])
+                if di and di["idx"] is not None:
+                    lane = {"b": "b", "h": "h", "s": "s", "d": "d"}[di["elem"]]
+                    self.w(f"c->v[{di['n']}].{lane}[{di['idx']}] = ({'uint8_t' if lane=='b' else 'uint16_t' if lane=='h' else 'uint32_t' if lane=='s' else 'uint64_t'}){self.rv(ins, src)};")
+                    return
+            if is_v(ins, dst) and is_v(ins, src):
                 self.vwr(ins, dst, self.vrv(ins, src))
                 return
+            if not is_v(ins, dst) and is_v(ins, src):
+                si = vec_info(segs[1])
+                if si and si["idx"] is not None:
+                    lane = {"b": "b", "h": "h", "s": "s", "d": "d"}[si["elem"]]
+                    self.wr(ins, dst, f"c->v[{si['n']}].{lane}[{si['idx']}]", 32 if si["elem"] in "bhs" else 64)
+                    return
             bits = self.bits_of(ins, dst)
             if src.type == ARM64_OP_FP:
                 self.wr(ins, dst, f"{src.fp}", bits)
@@ -396,7 +701,7 @@ class Emitter:
             self.wr(ins, dst, expr, bits)
             return
 
-        if mn in ("and", "ands", "orr", "eor", "bic", "bics", "tst", "mvn"):
+        if mn in ("and", "ands", "orr", "orn", "eor", "bic", "bics", "tst", "mvn"):
             setflags = mn in ("ands", "tst", "bics")
             if mn == "tst":
                 dst = None; a, b = ops[0], ops[1]; opn = "and"
@@ -414,6 +719,8 @@ class Emitter:
                 expr = f"({av} & {bv})"
             elif opn == "orr":
                 expr = f"({av} | {bv})"
+            elif opn == "orn":
+                expr = f"({av} | ~{bv})"
             elif opn == "eor":
                 expr = f"({av} ^ {bv})"
             elif opn == "bic":
@@ -435,6 +742,18 @@ class Emitter:
             shv = self.rv(ins, b) if b.type == ARM64_OP_REG else f"{b.imm}"
             fn = {"lsl": "nx_lsl", "lsr": "nx_lsr", "asr": "nx_asr", "ror": "nx_ror"}[mn]
             self.wr(ins, dst, f"{fn}({self.rv(ins, a)}, (unsigned)({shv}), {bits})", bits)
+            return
+
+        if mn in ("ubfiz", "sbfiz"):
+            dst, src, lsb, width = ops[0], ops[1], ops[2].imm, ops[3].imm
+            bits = self.bits_of(ins, dst)
+            v = self.rv(ins, src)
+            mask = (1 << width) - 1
+            if mn == "sbfiz":
+                expr = f"(nx_sext({v}, {width}) << {lsb})"
+            else:
+                expr = f"(({v} & {mask:#x}ull) << {lsb})"
+            self.wr(ins, dst, expr, bits)
             return
 
         if mn in ("ubfx", "sbfx"):
@@ -468,12 +787,40 @@ class Emitter:
             self.wr(ins, dst, f"(({self.rv(ins, b)} >> {lsb}) | ({self.rv(ins, a)} << ({bits - lsb})))", bits)
             return
 
+        if mn in ("rev", "rev16", "rev32"):
+            dst, src = ops[0], ops[1]
+            bits = self.bits_of(ins, dst)
+            v = self.rv(ins, src)
+            if mn == "rev":
+                expr = f"(uint64_t)__builtin_bswap{'64' if bits == 64 else '32'}({v})"
+            elif mn == "rev16":
+                if bits == 32:
+                    expr = f"((uint32_t)__builtin_bswap16((uint16_t){v}) | ((uint32_t)__builtin_bswap16((uint16_t)(({v}) >> 16)) << 16))"
+                else:
+                    expr = " | ".join(f"((uint64_t)__builtin_bswap16((uint16_t)(({v}) >> {sh})) << {sh})" for sh in (0, 16, 32, 48))
+            else:
+                expr = f"(uint32_t)__builtin_bswap32({v})"
+            self.wr(ins, dst, expr, bits)
+            return
+
         if mn in ("sxtb", "sxth", "sxtw", "uxtb", "uxth", "uxtw"):
             dst, src = ops[0], ops[1]
             bits = self.bits_of(ins, dst)
             n = {"sxtb": 8, "sxth": 16, "sxtw": 32, "uxtb": 8, "uxth": 16, "uxtw": 32}[mn]
             fn = "nx_sext" if mn.startswith("s") else "nx_zext"
             self.wr(ins, dst, f"{fn}({self.rv(ins, src)}, {n})", bits)
+            return
+
+        if mn in ("smaddl", "umaddl", "smull", "umull"):
+            dst = ops[0]
+            a, b = ops[1], ops[2]
+            add = ops[3] if mn.endswith("addl") else None
+            bits = self.bits_of(ins, dst)
+            signed = mn.startswith("s")
+            ty = "int32_t" if signed else "uint32_t"
+            prod = f"((int64_t)({ty}){self.rv(ins, a)} * (int64_t)({ty}){self.rv(ins, b)})"
+            expr = f"({prod} + {self.rv(ins, add)})" if add is not None else prod
+            self.wr(ins, dst, expr, bits)
             return
 
         if mn in ("umulh", "smulh"):
@@ -637,9 +984,35 @@ class Emitter:
             return
 
         if mn in ("fcmp", "fcmpe"):
-            a = self.rv(ins, ops[0])
-            b = self.rv(ins, ops[1]) if len(ops) > 1 else "0.0"
+            a = self.fval(ins, ops[0])
+            b = self.fval(ins, ops[1]) if len(ops) > 1 else "0.0"
             self.w(f"nx_fcmp(c, (double){a}, (double){b});")
+            return
+
+        if mn in ("fccmp", "fccmpe"):
+            cc = (ins.cc - 1) & 0xF
+            a = self.fval(ins, ops[0])
+            b = self.fval(ins, ops[1])
+            nzcv = ops[2].imm & 0xF
+            self.w(f"if (nx_cond(c, {cc})) nx_fcmp(c, (double){a}, (double){b}); else c->nzcv = {nzcv};")
+            return
+
+        if mn in ("ccmp", "ccmn"):
+            cc = (ins.cc - 1) & 0xF
+            a, b = ops[0], ops[1]
+            bits = self.bits_of(ins, a)
+            av = self.fval(ins, a)
+            bv = self.fval(ins, b)
+            nzcv = ops[2].imm & 0xF
+            fn = ("nx_add%d" if mn == "ccmn" else "nx_sub%d") % bits
+            self.w(f"if (nx_cond(c, {cc})) (void){fn}(c, {av}, {bv}, 1); else c->nzcv = {nzcv};")
+            return
+
+        if mn == "fnmul":
+            dst, a, b = ops[0], ops[1], ops[2]
+            dn = ins.reg_name(dst.reg)
+            lane = "fs" if dn[0] == "s" else "fd"
+            self.w(f"c->v[{int(dn[1:])}].{lane}[0] = -(c->v[{int(ins.reg_name(a.reg)[1:])}].{lane}[0] * c->v[{int(ins.reg_name(b.reg)[1:])}].{lane}[0]);")
             return
 
         if mn in ("scvtf", "ucvtf"):
@@ -732,6 +1105,129 @@ class Emitter:
             return
         raise NotImplementedError("fmov")
 
+
+
+    def emit_vec_mov(self, ins):
+        segs = [x.strip() for x in ins.op_str.split(",")]
+        di = vec_info(segs[0])
+        si = vec_info(segs[1]) if len(segs) > 1 else None
+        if di and si:
+            el = di["elem"]
+            imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
+            if si["idx"] is not None:
+                self.w(f"for (int i = 0; i < {di['lanes']}; i++) c->v[{di['n']}].{imem}[i] = c->v[{si['n']}].{imem}[{si['idx']}];")
+            else:
+                self.w(f"c->v[{di['n']}] = c->v[{si['n']}];")
+            return
+        if di and di["idx"] is not None:
+            src = ins.operands[1]
+            sname = ins.reg_name(src.reg) or ""
+            el = di["elem"]
+            imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
+            self.w(f"c->v[{di['n']}].{imem}[{di['idx']}] = ({'uint32_t' if el=='s' else 'uint64_t' if el=='d' else 'uint16_t' if el=='h' else 'uint8_t'}){self.rv(ins, src)};")
+            return
+        if si and si["idx"] is not None:
+            dst = ins.operands[0]
+            dn = ins.reg_name(dst.reg) or ""
+            el = si["elem"]
+            imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
+            if dn[:1] in "sd":
+                fmem = "fs" if dn[0] == "s" else "fd"
+                self.w(f"c->v[{int(dn[1:])}].{fmem}[0] = c->v[{si['n']}].{fmem}[{si['idx']}];")
+                return
+            self.wr(ins, dst, f"c->v[{si['n']}].{imem}[{si['idx']}]", 32 if el in "bhs" else 64)
+            return
+        raise NotImplementedError("vec mov")
+
+    def emit_vec_fmov(self, ins):
+        segs = [x.strip() for x in ins.op_str.split(",")]
+        di = vec_info(segs[0])
+        if di is None:
+            raise NotImplementedError("fmov vec")
+        el = di["elem"]
+        fmem = {"s": "fs", "d": "fd"}.get(el)
+        if fmem is None:
+            raise NotImplementedError("fmov vec")
+        src = ins.operands[1]
+        if src.type == ARM64_OP_FP:
+            val = repr(float(src.fp))
+        elif is_vec(ins, src):
+            si = vec_info(segs[1])
+            val = f"c->v[{si['n']}].{fmem}[{si['idx'] or 0}]"
+        else:
+            val = f"({ 'float' if el=='s' else 'double'}){self.rv(ins, src)}"
+        self.w(f"for (int i = 0; i < {di['lanes']}; i++) c->v[{di['n']}].{fmem}[i] = {val};")
+
+    def emit_scalar_with_lane(self, ins, mn):
+        segs = [x.strip() for x in ins.op_str.split(",")]
+        dn = ins.reg_name(ins.operands[0].reg) or ""
+        if dn[:1] not in "sd":
+            raise NotImplementedError("scalar lane")
+        fmem = "fs" if dn[0] == "s" else "fd"
+        di = {"n": int(dn[1:]), "elem": dn[0]}
+        a = self.fval(ins, ins.operands[1])
+        bi = vec_info(segs[2])
+        b = f"c->v[{bi['n']}].{fmem}[{bi['idx'] or 0}]" if bi else self.fval(ins, ins.operands[2])
+        op = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/", "fmla": "+", "fmls": "-"}[mn]
+        if mn in ("fmla", "fmls"):
+            self.w(f"c->v[{di['n']}].{fmem}[0] = c->v[{di['n']}].{fmem}[0] {op} ({a} * {b});")
+        else:
+            self.w(f"c->v[{di['n']}].{fmem}[0] = {a} {op} {b};")
+
+    def emit_dup(self, ins):
+        segs = [x.strip() for x in ins.op_str.split(",")]
+        di = vec_info(segs[0])
+        if di is None:
+            raise NotImplementedError("dup")
+        src = vec_info(segs[1])
+        lanes = di["lanes"]
+        el = di["elem"]
+        imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
+        if src and src["idx"] is not None:
+            val = f"c->v[{src['n']}].{imem}[{src['idx']}]"
+        else:
+            # scalar register source: its width follows the element size
+            name = ins.reg_name(ins.operands[1].reg) or ""
+            if name.startswith("w"):
+                val = f"(uint32_t)c->x[{int(name[1:])}]"
+            elif name.startswith("x"):
+                val = f"c->x[{int(name[1:])}]"
+            else:
+                raise NotImplementedError("dup scalar")
+        self.w(f"for (int i = 0; i < {lanes}; i++) c->v[{di['n']}].{imem}[i] = {val};")
+
+    def emit_struct_ldst(self, ins, mn):
+        m = re.search(r"\{v(\d+)\.(\d*)([bhsdq])\}(?:\[(\d+)\])?", ins.op_str)
+        if not m:
+            raise NotImplementedError(mn)
+        n, lanes, el, idx = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+        mem = [o for o in ins.operands if o.type == ARM64_OP_MEM]
+        if not mem:
+            raise NotImplementedError(mn + " no mem")
+        addr = self.mem_addr(ins, mem[-1])
+        self.set_pc(ins.address)
+        if el == "q":
+            if mn == "st1":
+                self.w(f"nx_st128(c, {addr}, c->v[{n}]);")
+            else:
+                self.w(f"c->v[{n}] = nx_ld128(c, {addr});")
+            return
+        bits = {"b": 8, "h": 16, "s": 32, "d": 64}[el]
+        ctype = {8: "uint8_t", 16: "uint16_t", 32: "uint32_t", 64: "uint64_t"}[bits]
+        if idx is not None:
+            li = int(idx)
+            if mn == "st1":
+                self.w(f"nx_st{bits}(c, {addr}, c->v[{n}].{el}[{li}]);")
+            elif mn == "ld1r":
+                self.w(f"for (int i = 0; i < {lanes or 1}; i++) c->v[{n}].{el}[i] = nx_ld{bits}(c, {addr});")
+            else:
+                self.w(f"c->v[{n}].{el}[{li}] = nx_ld{bits}(c, {addr});")
+        else:
+            if mn == "st1":
+                self.w(f"nx_st128(c, {addr}, c->v[{n}]);")
+            else:
+                self.w(f"c->v[{n}] = nx_ld128(c, {addr});")
+
     def emit_sysreg(self, ins, mn):
         s = ins.op_str
         self.set_pc(ins.address)
@@ -783,14 +1279,7 @@ class Emitter:
                 self.w(f"for (int i = 0; i < 16; i++) c->v[{n}].b[i] = {imm & 0xFF:#x};")
             return
         if mn == "dup":
-            dst, src = ops[0], ops[1]
-            dn = int(ins.reg_name(dst.reg)[1:])
-            sn = ins.reg_name(src.reg) or ""
-            if sn[0] in "xw":
-                v = self.rv(ins, src)
-                self.w(f"for (int i = 0; i < 4; i++) c->v[{dn}].s[i] = (uint32_t){v};")
-            else:
-                self.vwr(ins, dst, self.vrv(ins, src))
+            self.emit_dup(ins)
             return
         if mn in ("ins", "umov", "smov"):
             # Keep a conservative subset; unsupported otherwise.
@@ -800,6 +1289,7 @@ class Emitter:
     # ---------- functions ----------
     def emit_function(self, func: Function):
         self.fn_start, self.fn_end = func.start, func.end
+        self.insn_addrs = {i.address for i in func.insns}
         self.cur_pc = -1
         self.w(f"void fn_{self.module}_{func.start:x}(Ctx *c) {{")
         self.indent = 1
@@ -807,7 +1297,7 @@ class Emitter:
         for ins in func.insns:
             if ins.mnemonic in ("b", "bl") or ins.mnemonic.startswith("b.") or ins.mnemonic in ("cbz", "cbnz", "tbz", "tbnz"):
                 t = self.branch_target(ins)
-                if t is not None and func.start <= t < func.end:
+                if t is not None and func.start <= t < func.end and t in self.insn_addrs:
                     targets.add(t)
         for ins in func.insns:
             if ins.address in targets:
