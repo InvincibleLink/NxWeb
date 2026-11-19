@@ -199,7 +199,9 @@ static void applet_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs)
   (void)s;
   if (rq->cmd == 0) {
     uint32_t a = nx_ipc_new_session("appletOE:proxy", generic_handler, NULL);
+    uint32_t b = nx_ipc_new_session("appletOE:proxy", generic_handler, NULL);
     if (a) rs->move[rs->nmove++] = a;
+    if (b) rs->move[rs->nmove++] = b;
   }
   rs->result = 0;
 }
@@ -273,7 +275,9 @@ static void control(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
     case 3: { uint16_t n = POINTER_BUFFER_SIZE; ipc_out(rs, &n, sizeof n); return; }
     case 0: {
       uint32_t a = nx_ipc_new_session(s->name, s->handler, s->state);
+      uint32_t b = nx_ipc_new_session(s->name, s->handler, s->state);
       if (a) rs->move[rs->nmove++] = a;
+      if (b) rs->move[rs->nmove++] = b;
       return;
     }
     case 1: case 2: case 4: {

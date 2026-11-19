@@ -215,10 +215,13 @@ uint64_t nx_module_base(const char *name) {
 
 void nx_run_init_arrays(void *ctxp) {
   Ctx *c = ctxp;
+  fprintf(stderr, "[init] running module initializers\n");
   for (uint32_t i = 0; i < nx_loader.modules; i++) {
     NxModule *m = &nx_loader.mod[i];
     if (!m->init_array || !m->init_size) continue;
     uint64_t addr = m->base + m->init_array;
+    fprintf(stderr, "[init] %s: %llu entries at %#llx\n", m->name,
+            (unsigned long long)(m->init_size / 8), (unsigned long long)addr);
     for (uint64_t off = 0; off + 8 <= m->init_size; off += 8) {
       uint64_t fn = 0;
       if (addr + off + 8 > nx_mem_size) break;
