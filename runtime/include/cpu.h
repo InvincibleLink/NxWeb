@@ -20,6 +20,8 @@ typedef union {
   uint16_t h[8];
   uint32_t s[4];
   uint64_t d[2];
+  float fs[4];
+  double fd[2];
 } V128;
 
 typedef struct Ctx {

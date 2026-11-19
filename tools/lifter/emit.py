@@ -106,9 +106,9 @@ class Emitter:
         if name.startswith("q"):
             return f"(*(V128*)&c->v[{int(name[1:])}])"
         if name.startswith("d"):
-            return f"(c->v[{int(name[1:])}].d[0])"
+            return f"(c->v[{int(name[1:])}].fd[0])"
         if name.startswith("s"):
-            return f"(c->v[{int(name[1:])}].s[0])"
+            return f"(c->v[{int(name[1:])}].fs[0])"
         raise NotImplementedError(f"register {name}")
 
     def vrv(self, ins, op) -> str:
@@ -615,19 +615,21 @@ class Emitter:
             name = ins.reg_name(dst.reg)
             a, b = self.rv(ins, ops[1]), self.rv(ins, ops[2])
             op = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}[mn]
-            self.w(f"c->v[{int(name[1:])}].{'s' if name[0]=='s' else 'd'}[0] = ({a} {op} {b});")
+            self.w(f"c->v[{int(name[1:])}].{'fs' if name[0]=='s' else 'fd'}[0] = ({a} {op} {b});")
             return
 
         if mn in ("fabs", "fneg", "fsqrt"):
             dst = ops[0]
             name = ins.reg_name(dst.reg)
             a = self.rv(ins, ops[1])
-            fn = {"fabs": "__builtin_fabs", "fneg": "-", "fsqrt": "__builtin_sqrt"}[mn]
+            fn = {"fabs": "__builtin_fabsf" if name[0] == 's' else "__builtin_fabs",
+                  "fneg": "-",
+                  "fsqrt": "__builtin_sqrtf" if name[0] == 's' else "__builtin_sqrt"}[mn]
             if fn == "-":
                 expr = f"(-{a})"
             else:
                 expr = f"{fn}({a})"
-            self.w(f"c->v[{int(name[1:])}].{'s' if name[0]=='s' else 'd'}[0] = {expr};")
+            self.w(f"c->v[{int(name[1:])}].{'fs' if name[0]=='s' else 'fd'}[0] = {expr};")
             return
 
         if mn in ("fmov",):
@@ -645,7 +647,7 @@ class Emitter:
             dn = ins.reg_name(dst.reg)
             bits = self.bits_of(ins, src)
             ty = ("int%d_t" if mn == "scvtf" else "uint%d_t") % bits
-            self.w(f"c->v[{int(dn[1:])}].{'s' if dn[0]=='s' else 'd'}[0] = ({'float' if dn[0]=='s' else 'double'})(({ty}){self.rv(ins, src)});")
+            self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0]=='s' else 'fd'}[0] = ({'float' if dn[0]=='s' else 'double'})(({ty}){self.rv(ins, src)});")
             return
 
         if mn.startswith("fcvtzs") or mn.startswith("fcvtzu"):
@@ -660,14 +662,32 @@ class Emitter:
             dn = ins.reg_name(dst.reg)
             fn = {"frinta": "__builtin_round", "frintn": "__builtin_rint", "frintp": "__builtin_ceil",
                   "frintm": "__builtin_floor", "frintz": "__builtin_trunc", "frintx": "__builtin_rint"}[mn]
-            self.w(f"c->v[{int(dn[1:])}].{'s' if dn[0]=='s' else 'd'}[0] = {fn}({self.rv(ins, src)});")
+            self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0]=='s' else 'fd'}[0] = {fn}({self.rv(ins, src)});")
+            return
+
+        if mn == "fcvt":
+            dst, src = ops[0], ops[1]
+            dn, sn = ins.reg_name(dst.reg), ins.reg_name(src.reg)
+            if dn[0] == "s":
+                self.w(f"c->v[{int(dn[1:])}].fs[0] = (float)c->v[{int(sn[1:])}].fd[0];")
+            else:
+                self.w(f"c->v[{int(dn[1:])}].fd[0] = (double)c->v[{int(sn[1:])}].fs[0];")
+            return
+
+        if mn in ("fmin", "fmax", "fminnm", "fmaxnm"):
+            dst = ops[0]
+            dn = ins.reg_name(dst.reg)
+            a, b = self.rv(ins, ops[1]), self.rv(ins, ops[2])
+            lane = "fs" if dn[0] == "s" else "fd"
+            fn = ("fminf" if mn.startswith("fmin") else "fmaxf") if dn[0] == "s" else ("fmin" if mn.startswith("fmin") else "fmax")
+            self.w(f"c->v[{int(dn[1:])}].{lane}[0] = {fn}({a}, {b});")
             return
 
         if mn == "fcsel":
             dst, a, b = ops[0], ops[1], ops[2]
             dn = ins.reg_name(dst.reg)
             cc = (ins.cc - 1) & 0xF
-            self.w(f"c->v[{int(dn[1:])}].{'s' if dn[0]=='s' else 'd'}[0] = nx_cond(c, {cc}) ? {self.rv(ins, a)} : {self.rv(ins, b)};")
+            self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0]=='s' else 'fd'}[0] = nx_cond(c, {cc}) ? {self.rv(ins, a)} : {self.rv(ins, b)};")
             return
 
         # ---------- basic SIMD ----------
@@ -687,26 +707,30 @@ class Emitter:
         dst, src = ops[0], ops[1]
         dn = ins.reg_name(dst.reg) or ""
         if src.type == ARM64_OP_FP:
-            self.w(f"c->v[{int(dn[1:])}].{'s' if dn[0]=='s' else 'd'}[0] = {src.fp};")
+            self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0]=='s' else 'fd'}[0] = {src.fp};")
             return
         sn = ins.reg_name(src.reg) or ""
-        if sn in ("xzr", "wzr"):
-            val = "0"
-        elif sn[0] in "xw":
-            val = self.rv(ins, src)
-        else:
-            val = self.rv(ins, src)
-        if dn[0] in "sd":
-            self.w(f"c->v[{int(dn[1:])}].{'s' if dn[0]=='s' else 'd'}[0] = ({'float' if dn[0]=='s' else 'double'})({val});")
-        elif dn[0] in "xw":
-            # FP -> GPR bit pattern: use memcpy for s/d -> w/x or reinterpret.
-            if sn[0] in "sd":
-                bits = 32 if sn[0] == "s" else 64
-                self.wr(ins, dst, f"c->v[{int(sn[1:])}].{'s' if bits==32 else 'd'}[0] /*reinterpret*/", bits)
-            else:
-                self.wr(ins, dst, val, 64 if dn[0] == "x" else 32)
-        else:
-            raise NotImplementedError("fmov")
+        if dn[0] in "sd" and sn in ("xzr", "wzr"):
+            self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0]=='s' else 'fd'}[0] = 0;")
+            return
+        if dn[0] in "xw" and sn[0] in "sd":
+            fn = "nx_fmov_s_to_w" if sn[0] == "s" else "nx_fmov_d_to_x"
+            lane = "fs" if sn[0] == "s" else "fd"
+            bits = 32 if sn[0] == "s" else 64
+            self.wr(ins, dst, f"{fn}(c->v[{int(sn[1:])}].{lane}[0])", bits)
+            return
+        if dn[0] in "sd" and sn[0] in "xw":
+            fn = "nx_fmov_w_to_s" if dn[0] == "s" else "nx_fmov_x_to_d"
+            lane = "fs" if dn[0] == "s" else "fd"
+            self.w(f"c->v[{int(dn[1:])}].{lane}[0] = {fn}({self.rv(ins, src)});")
+            return
+        if dn[0] in "sd" and sn[0] in "sd":
+            self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0]=='s' else 'fd'}[0] = c->v[{int(sn[1:])}].{'fs' if sn[0]=='s' else 'fd'}[0];")
+            return
+        if dn[0] in "xw" and sn[0] in "xw":
+            self.wr(ins, dst, self.rv(ins, src), 64 if dn[0] == "x" else 32)
+            return
+        raise NotImplementedError("fmov")
 
     def emit_sysreg(self, ins, mn):
         s = ins.op_str
