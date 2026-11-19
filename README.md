@@ -4,7 +4,7 @@ Run Nintendo Switch games in a desktop browser through **WebAssembly**, built on
 static-recompilation ideas of [MacNativeGames](https://github.com/InvincibleLink/MacNativeGames) and
 [NX2Apple](https://github.com/LNPANDY/NX2Apple) (both MIT).
 
-> Status: **R0 — bootstrap & go/no-go**. Nothing playable yet. See
+> Status: **R3 — wasm loader and first guest execution**. BOTW `nn::init::Start` runs in Chrome and reaches the `sm:` IPC; see
 > [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/ITERATIONS.md](docs/ITERATIONS.md).
 
 ## How it works

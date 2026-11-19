@@ -87,10 +87,11 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 
 **Blocker / next:**
 - The SDK's `sm:` connection gets a synthetic success but no real IPC reply, so it hits `svcBreak` (reason 0) at `sdk+0x37eba4`. **R4 starts here**: port the HIPC/CMIF IPC server and the services the SDK asks for (sm, set, fs, hid, account, applet, os).
+- Captured first HIPC request (TLS at `0x0E000000`): type `6` (REQUEST_CTX), `ndata=10` with the special-handle bit, CMIF `SFCI` header at message `+0x20`, command `0` = sm `Initialize`. The CMIF response header belongs at `+0x10` (see the reference `respond()`); port `ipc.c`'s `parse/respond/dispatch` and start with sm command 0, then command 1 (`GetServiceHandle`) returning move handles.
 - `main`/`subsdk0` are not in the boot build yet. Branch-target expansion makes naive lifting ~5× the eh_frame count; refine to **extra entry copies** for cross-function targets (keep eh_frame functions intact) before lifting main.
 - Threads: CreateThread returns a handle but no worker runs yet; needed before `nnMain`.
 
-**Evidence:** `npx playwright test tests/browser/r3.spec.mjs` (pass), `build/wasm/botw_sdk.{js,wasm,data}`, `build/lift/build-sdk.log`.
+**Evidence:** `npx playwright test tests/browser/r3.spec.mjs` (pass), `build/wasm/botw_sdk.{js,wasm,data}`, `build/lift/build-sdk.log`; full suite 5/5 passing. TLS initialization added (`tpidr_el0`/`tpidrro_el0 = 0x0E000000`) and HIPC logging shows the first `sm: Initialize` request.
 
 ---
 

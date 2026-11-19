@@ -73,7 +73,25 @@ void nx_svc(Ctx *c, uint32_t imm) {
       fprintf(stderr, "[svc] ConnectToNamedPort %s\n", name);
       c->x[0] = 0; c->x[1] = next_handle++; break;
     }
-    case 0x21: case 0x22: case 0x23: c->x[0] = 0; break;  /* IPC */
+    case 0x21: case 0x22: case 0x23: {  /* SendSyncRequest */
+      uint64_t tls = c->tpidrro_el0;
+      fprintf(stderr, "[ipc] SendSyncRequest handle=%#x tls=%#llx\n",
+              (unsigned)x0, (unsigned long long)tls);
+      for (int base = 0; base <= 0x180; base += 0x180) {
+        uint64_t a = tls + (uint64_t)base;
+        if (!tls || a + 64 > nx_mem_size) continue;
+        uint32_t *m = (uint32_t *)(nx_mem + a);
+        fprintf(stderr, "[ipc] +%#x:", base);
+        for (int i = 0; i < 16; i++) fprintf(stderr, " %08x", m[i]);
+        fprintf(stderr, "  | ");
+        for (int i = 0; i < 64; i++) {
+          char ch = (char)((const uint8_t *)m)[i];
+          fputc(ch >= 32 && ch < 127 ? ch : '.', stderr);
+        }
+        fputc('\n', stderr);
+      }
+      c->x[0] = 0; break;
+    }
     case 0x24: c->x[0] = 0; c->x[1] = 1; break;
     case 0x25: c->x[0] = 0; c->x[1] = 1; break;
     case 0x26: {                        /* Break */
@@ -149,6 +167,10 @@ int nx_boot(const char *data_dir) {
            (unsigned long long)nx_loader.cross,
            (unsigned long long)nx_loader.unresolved);
   memset(&g, 0, sizeof g);
+  // Kernel-provided TLS: ThreadLocalRegion at 0x0E000000 (below the alias region).
+  memset(nx_mem + 0x0E000000ull, 0, 0x1000);
+  g.tpidr_el0 = 0x0E000000ull;
+  g.tpidrro_el0 = 0x0E000000ull;
   g.sp = 0x1F000000ull;  // top of the 256 MiB guest stack region
   g.x[0] = 1;            // main module handle
   g.x[1] = 0;
