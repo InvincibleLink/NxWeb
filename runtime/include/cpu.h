@@ -1,0 +1,128 @@
+// NxWeb guest CPU state and memory interface.
+// Guest VAs are identity-mapped into wasm linear memory for the compact layout;
+// the alias region goes through a 4 KiB page table (see mem.c).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NX_MEM_BYTES 0x100000000ull  // 4 GiB wasm32 address space
+#define NX_ALIAS_BASE 0xF0000000ull
+#define NX_ALIAS_SIZE 0x10000000ull  // 256 MiB
+#define NX_ALIAS_PAGES (NX_ALIAS_SIZE >> 12)
+#define NX_PAGE_UNMAPPED 0xFFFFFFFFu
+
+typedef union {
+  uint8_t b[16];
+  uint16_t h[8];
+  uint32_t s[4];
+  uint64_t d[2];
+} V128;
+
+typedef struct Ctx {
+  uint64_t x[31];  // x0..x30; x31 is sp (or zr depending on context)
+  uint64_t sp;
+  uint64_t pc;
+  uint64_t nzcv;  // bit3 N, bit2 Z, bit1 C, bit0 V
+  uint64_t fpcr;
+  uint32_t fpsr;
+  uint64_t tpidr_el0;
+  uint64_t tpidrro_el0;
+  V128 v[32];
+  void *thread;
+} Ctx;
+
+extern uint8_t *nx_mem;
+extern uint64_t nx_mem_size;
+extern uint32_t *nx_alias_map;  // page -> physical offset, or NX_PAGE_UNMAPPED
+
+void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) __attribute__((noreturn));
+void nx_unsupported(Ctx *c, uint64_t pc, uint32_t word, const char *what) __attribute__((noreturn));
+void nx_dispatch(Ctx *c, uint64_t target);
+void nx_svc(Ctx *c, uint32_t imm);
+void nx_break(Ctx *c, uint32_t imm);
+uint64_t nx_read_counter(void);
+
+// Allocate/zero the physical arena (native test harness; wasm uses its memory).
+int nx_mem_init(size_t bytes);
+void nx_mem_free(void);
+
+static inline uint8_t nx_phys8(uint64_t a) {
+  if (a >= nx_mem_size) nx_fault(a, 1, 0, "load8");
+  return nx_mem[a];
+}
+static inline uint16_t nx_phys16(uint64_t a) {
+  if (a > nx_mem_size - 2) nx_fault(a, 2, 0, "load16");
+  uint16_t v; memcpy(&v, nx_mem + a, 2); return v;
+}
+static inline uint32_t nx_phys32(uint64_t a) {
+  if (a > nx_mem_size - 4) nx_fault(a, 4, 0, "load32");
+  uint32_t v; memcpy(&v, nx_mem + a, 4); return v;
+}
+static inline uint64_t nx_phys64(uint64_t a) {
+  if (a > nx_mem_size - 8) nx_fault(a, 8, 0, "load64");
+  uint64_t v; memcpy(&v, nx_mem + a, 8); return v;
+}
+static inline void nx_pst8(uint64_t a, uint8_t v) {
+  if (a >= nx_mem_size) nx_fault(a, 1, 0, "store8");
+  nx_mem[a] = v;
+}
+static inline void nx_pst16(uint64_t a, uint16_t v) {
+  if (a > nx_mem_size - 2) nx_fault(a, 2, 0, "store16");
+  memcpy(nx_mem + a, &v, 2);
+}
+static inline void nx_pst32(uint64_t a, uint32_t v) {
+  if (a > nx_mem_size - 4) nx_fault(a, 4, 0, "store32");
+  memcpy(nx_mem + a, &v, 4);
+}
+static inline void nx_pst64(uint64_t a, uint64_t v) {
+  if (a > nx_mem_size - 8) nx_fault(a, 8, 0, "store64");
+  memcpy(nx_mem + a, &v, 8);
+}
+
+// Resolve a guest address; alias-region pages are redirected to their physical page.
+static inline uint64_t nx_g2p(uint64_t addr, size_t size, uint64_t pc) {
+  if (addr >= NX_ALIAS_BASE && addr < NX_ALIAS_BASE + NX_ALIAS_SIZE) {
+    uint32_t phys = nx_alias_map[(addr - NX_ALIAS_BASE) >> 12];
+    if (phys == NX_PAGE_UNMAPPED) nx_fault(addr, size, pc, "alias unmapped");
+    uint64_t p = (uint64_t)phys + (addr & 0xFFF);
+    if (p > nx_mem_size || size > nx_mem_size - p) nx_fault(addr, size, pc, "alias out of range");
+    return p;
+  }
+  if (addr > nx_mem_size || size > nx_mem_size - addr) nx_fault(addr, size, pc, "guest out of range");
+  return addr;
+}
+
+static inline uint8_t nx_ld8(Ctx *c, uint64_t a) { return nx_phys8(nx_g2p(a, 1, c->pc)); }
+static inline uint16_t nx_ld16(Ctx *c, uint64_t a) { return nx_phys16(nx_g2p(a, 2, c->pc)); }
+static inline uint32_t nx_ld32(Ctx *c, uint64_t a) { return nx_phys32(nx_g2p(a, 4, c->pc)); }
+static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { return nx_phys64(nx_g2p(a, 8, c->pc)); }
+static inline V128 nx_ld128(Ctx *c, uint64_t a) {
+  V128 v;
+  uint64_t p = nx_g2p(a, 16, c->pc);
+  memcpy(&v, nx_mem + p, 16);
+  return v;
+}
+static inline void nx_st8(Ctx *c, uint64_t a, uint8_t v) { nx_pst8(nx_g2p(a, 1, c->pc), v); }
+static inline void nx_st16(Ctx *c, uint64_t a, uint16_t v) { nx_pst16(nx_g2p(a, 2, c->pc), v); }
+static inline void nx_st32(Ctx *c, uint64_t a, uint32_t v) { nx_pst32(nx_g2p(a, 4, c->pc), v); }
+static inline void nx_st64(Ctx *c, uint64_t a, uint64_t v) { nx_pst64(nx_g2p(a, 8, c->pc), v); }
+static inline void nx_st128(Ctx *c, uint64_t a, V128 v) {
+  uint64_t p = nx_g2p(a, 16, c->pc);
+  memcpy(nx_mem + p, &v, 16);
+}
+static inline uint8_t *nx_g2h(Ctx *c, uint64_t a, size_t n) { return nx_mem + nx_g2p(a, n, c->pc); }
+
+static inline void nx_alias_bind(uint64_t va, uint64_t phys_off, size_t bytes) {
+  uint64_t page = (va - NX_ALIAS_BASE) >> 12;
+  size_t pages = (bytes + 0xFFF) >> 12;
+  for (size_t i = 0; i < pages; i++) nx_alias_map[page + i] = (uint32_t)(phys_off + (i << 12));
+}
+static inline void nx_alias_unbind(uint64_t va, size_t bytes) {
+  uint64_t page = (va - NX_ALIAS_BASE) >> 12;
+  size_t pages = (bytes + 0xFFF) >> 12;
+  for (size_t i = 0; i < pages; i++) nx_alias_map[page + i] = NX_PAGE_UNMAPPED;
+}
