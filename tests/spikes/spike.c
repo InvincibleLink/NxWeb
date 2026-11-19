@@ -16,6 +16,17 @@
 
 static _Atomic uint64_t g_counter;
 
+// Triangle authored on the wasm side and uploaded to WebGPU by the JS host.
+// x, y, r, g, b, a per vertex.
+static const float g_triangle[18] = {
+   0.0f, -0.8f, 1.0f, 0.15f, 0.15f, 1.0f,
+   0.8f,  0.6f, 0.15f, 1.0f, 0.3f,  1.0f,
+  -0.8f,  0.6f, 0.2f,  0.4f, 1.0f,  1.0f,
+};
+
+EMSCRIPTEN_KEEPALIVE const float *spike_triangle_data(void) { return g_triangle; }
+EMSCRIPTEN_KEEPALIVE int spike_triangle_floats(void) { return 18; }
+
 static void *worker(void *arg) {
   (void)arg;
   for (int i = 0; i < ITERS; i++) atomic_fetch_add_explicit(&g_counter, 1, memory_order_relaxed);

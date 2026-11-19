@@ -21,7 +21,7 @@ emcc tests/spikes/spike.c \
   -sEXPORT_ES6=1 \
   -sEXPORT_NAME=createNxSpike \
   -sENVIRONMENT=web,worker \
-  -sEXPORTED_FUNCTIONS=_spike_run \
+  -sEXPORTED_FUNCTIONS=_spike_run,_spike_triangle_data,_spike_triangle_floats \
   -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString \
   -o build/spike/spike.js
 

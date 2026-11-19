@@ -46,15 +46,16 @@ async function runSpikeA() {
   const { default: createNxSpike } = await import('/build/spike/spike.js');
   const mod = await createNxSpike();
   const ptr = mod._spike_run();
-  return JSON.parse(mod.UTF8ToString(ptr));
+  return [JSON.parse(mod.UTF8ToString(ptr)), mod];
 }
 
 async function run() {
   S.coi.textContent = String(crossOriginIsolated);
   S.coi.className = crossOriginIsolated ? 'ok' : 'bad';
 
+  let wasmModule = null;
   try {
-    result.spikeA = await runSpikeA();
+    [result.spikeA, wasmModule] = await runSpikeA();
     const a = result.spikeA;
     mark(S.simd, a.simd_ok, a.simd_ok ? `ok (${a.lanes.join(',')})` : 'FAILED');
     mark(S.threads, a.threads_ok, a.threads_ok ? `ok (${a.threads_created} threads, sum ${a.thread_sum})` : `FAILED (created ${a.threads_created}, sum ${a.thread_sum})`);
@@ -66,7 +67,7 @@ async function run() {
 
   try {
     const { runGpuSpike } = await import('/runtime/web/spike-gpu.js');
-    result.spikeB = await runGpuSpike(document.getElementById('canvas'));
+    result.spikeB = await runGpuSpike(document.getElementById('canvas'), wasmModule);
     mark(S.gpu, result.spikeB.ok, result.spikeB.ok
       ? `ok (${result.spikeB.adapter}, ${result.spikeB.non_clear_pixels} lit pixels)`
       : 'FAILED: ' + result.spikeB.error);

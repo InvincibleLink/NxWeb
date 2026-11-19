@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>NxWeb — RomFS bridge test</title>
+<style>body{font:14px/1.5 ui-monospace,Menlo,monospace;background:#0b0d12;color:#d7dce5;margin:24px}
+.ok{color:#6ee7a8}.bad{color:#ff7b7b}pre{white-space:pre-wrap;background:#121722;padding:12px}</style>
+</head>
+<body>
+<h1>NxWeb — RomFS blocking read bridge</h1>
+<div id="status">starting…</div>
+<pre id="out">—</pre>
+<script type="module">
+const worker = new Worker('/runtime/web/romfs-test-worker.js');
+const status = document.getElementById('status');
+worker.onmessage = (e) => {
+  const r = e.data;
+  document.getElementById('out').textContent = JSON.stringify(r, null, 2);
+  status.textContent = r.ok ? 'ok' : 'FAILED';
+  status.className = r.ok ? 'ok' : 'bad';
+  window.__romfs = r;
+  window.__romfsDone = true;
+};
+worker.onerror = (e) => {
+  window.__romfs = { ok: false, error: e.message };
+  window.__romfsDone = true;
+  status.textContent = 'FAILED: ' + e.message;
+  status.className = 'bad';
+};
+</script>
+</body>
+</html>

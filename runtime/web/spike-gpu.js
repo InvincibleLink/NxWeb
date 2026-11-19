@@ -1,15 +1,17 @@
 // R0 spike: render a triangle with WebGPU and read back the pixels.
 // The vertex data is fixed here; the real backend will be driven from the wasm NVN layer.
 const WGSL = /* wgsl */ `
+struct VIn {
+  @location(0) pos: vec2f,
+  @location(1) color: vec4f,
+};
 struct VOut {
   @builtin(position) pos: vec4f,
   @location(0) color: vec3f,
 };
 @vertex
-fn vs(@builtin(vertex_index) i: u32) -> VOut {
-  var p = array<vec2f, 3>(vec2f(0.0, -0.8), vec2f(0.8, 0.6), vec2f(-0.8, 0.6));
-  var c = array<vec3f, 3>(vec3f(1.0, 0.15, 0.15), vec3f(0.15, 1.0, 0.3), vec3f(0.2, 0.4, 1.0));
-  return VOut(vec4f(p[i], 0.0, 1.0), c[i]);
+fn vs(in: VIn) -> VOut {
+  return VOut(vec4f(in.pos, 0.0, 1.0), in.color.rgb);
 }
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
@@ -19,8 +21,8 @@ fn fs(in: VOut) -> @location(0) vec4f {
 
 const CLEAR = { r: 0.02, g: 0.02, b: 0.05, a: 1.0 };
 
-export async function runGpuSpike(canvas) {
-  const out = { ok: false, error: null, adapter: null, non_clear_pixels: 0, avg: 0, format: null };
+export async function runGpuSpike(canvas, wasmModule = null) {
+  const out = { ok: false, error: null, adapter: null, non_clear_pixels: 0, avg: 0, format: null, source: null };
   if (!('gpu' in navigator)) { out.error = 'navigator.gpu is missing'; return out; }
   let adapter;
   try {
@@ -51,10 +53,43 @@ export async function runGpuSpike(canvas) {
   const module = device.createShaderModule({ code: WGSL });
   const pipeline = device.createRenderPipeline({
     layout: 'auto',
-    vertex: { module, entryPoint: 'vs' },
+    vertex: {
+      module,
+      entryPoint: 'vs',
+      buffers: [{
+        arrayStride: 24,
+        attributes: [
+          { shaderLocation: 0, offset: 0, format: 'float32x2' },
+          { shaderLocation: 1, offset: 8, format: 'float32x4' },
+        ],
+      }],
+    },
     fragment: { module, entryPoint: 'fs', targets: [{ format }] },
     primitive: { topology: 'triangle-list' },
   });
+
+  let source = 'js';
+  let floats;
+  if (wasmModule && wasmModule._spike_triangle_data) {
+    const ptr = wasmModule._spike_triangle_data();
+    const n = wasmModule._spike_triangle_floats();
+    floats = wasmModule.HEAPF32.subarray(ptr >> 2, (ptr >> 2) + n);
+    source = 'wasm';
+  } else {
+    floats = new Float32Array([
+      0.0, -0.8, 1.0, 0.15, 0.15, 1.0,
+      0.8, 0.6, 0.15, 1.0, 0.3, 1.0,
+      -0.8, 0.6, 0.2, 0.4, 1.0, 1.0,
+    ]);
+  }
+  const vertexBuffer = device.createBuffer({
+    size: floats.byteLength,
+    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    mappedAtCreation: true,
+  });
+  new Float32Array(vertexBuffer.getMappedRange()).set(floats);
+  vertexBuffer.unmap();
+  out.source = source;
 
   const texture = context.getCurrentTexture();
   const bytesPerRow = Math.ceil((width * 4) / 256) * 256;
@@ -73,6 +108,7 @@ export async function runGpuSpike(canvas) {
     }],
   });
   pass.setPipeline(pipeline);
+  pass.setVertexBuffer(0, vertexBuffer);
   pass.draw(3);
   pass.end();
   encoder.copyTextureToBuffer(

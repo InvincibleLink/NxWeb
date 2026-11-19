@@ -3,3 +3,5 @@ unicorn==2.1.4
 lz4==4.4.5
 pyelftools==0.32
 Pillow==11.3.0
+cmake>=3.30
+ninja>=1.12

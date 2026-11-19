@@ -26,6 +26,7 @@ test('R0 go/no-go: COOP/COEP, SIMD, pthreads, 4 GB memory, WebGPU', async ({ pag
 
   expect(result.spikeB, 'spike B ran').toBeTruthy();
   expect(result.spikeB.ok, `WebGPU triangle: ${result.spikeB.error || ''}`).toBe(true);
+  expect(result.spikeB.source, 'vertex data came from wasm').toBe('wasm');
   expect(result.spikeB.non_clear_pixels, 'triangle pixels').toBeGreaterThan(1000);
 
   await page.screenshot({ path: 'tests/browser/screenshots/r0.png', fullPage: true });
