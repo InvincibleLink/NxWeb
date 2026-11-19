@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Combine lifted module manifests into one guest-PC dispatch table."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manifest", type=Path, action="append", required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    entries = [
+        (0x08000000, "nx_cb_ready"),
+        (0x08000010, "nx_cb_inits"),
+        (0x08000020, "nx_cb_finis"),
+    ]
+    by_mod = {}
+    for mp in args.manifest:
+        man = json.loads(mp.read_text())
+        mod, base = man["module"], man["base"]
+        by_mod[mod] = {"base": base, "count": len(man["functions"])}
+        for off in man["functions"]:
+            entries.append((base + off, f"fn_{mod}_{off:x}"))
+    entries.sort()
+
+    lines = ['#include "cpu.h"', '#include "loader.h"', ""]
+    for mod, info in by_mod.items():
+        lines.append(f"/* {mod}: {info['count']} functions at base {info['base']:#x} */")
+    for _, name in entries:
+        lines.append(f"void {name}(Ctx *c);")
+    lines += [
+        "void nx_cb_ready(Ctx *c);",
+        "void nx_cb_inits(Ctx *c);",
+        "void nx_cb_finis(Ctx *c);",
+        "void nx_hle_unresolved(Ctx *c, uint64_t addr);",
+        "",
+        "typedef struct { uint64_t a; void (*f)(Ctx *); } NxEnt;",
+        "static const NxEnt nx_ents[] = {",
+        "  { 0x08000000ull, nx_cb_ready },",
+        "  { 0x08000010ull, nx_cb_inits },",
+        "  { 0x08000020ull, nx_cb_finis },",
+    ]
+    for addr, name in entries:
+        lines.append(f"  {{ {addr:#x}ull, {name} }},")
+    lines += [
+        "};",
+        "",
+        "void nx_dispatch(Ctx *c, uint64_t a) {",
+        "  size_t lo = 0, hi = sizeof(nx_ents) / sizeof(nx_ents[0]);",
+        "  while (lo < hi) {",
+        "    size_t m = (lo + hi) / 2;",
+        "    if (nx_ents[m].a < a) lo = m + 1;",
+        "    else if (nx_ents[m].a > a) hi = m;",
+        "    else { nx_ents[m].f(c); return; }",
+        "  }",
+        "  if (a >= NX_STUB_BASE && a < NX_STUB_BASE + 512 * NX_STUB_STRIDE) {",
+        "    nx_hle_unresolved(c, a); return;",
+        "  }",
+        '  nx_fault(a, 0, c->pc, "unlifted target");',
+        "}",
+    ]
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text("\n".join(lines) + "\n")
+    print(json.dumps({"entries": len(entries), "modules": by_mod, "out": str(args.out)}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

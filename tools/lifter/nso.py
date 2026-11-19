@@ -96,6 +96,29 @@ def func_starts(img: bytes, text_end: int) -> list[int]:
     return sorted(starts)
 
 
+def add_call_targets(img: bytes, text_end: int, starts: list[int]) -> list[int]:
+    """Add direct BL targets that eh_frame does not list (PLT stubs, leaf asm)."""
+    from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+    md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    md.detail = True
+    md.skipdata = True
+    out = set(starts)
+    for ins in md.disasm(img[:text_end], 0):
+        mn = ins.mnemonic
+        if not (mn in ("b", "bl", "cbz", "cbnz", "tbz", "tbnz") or mn.startswith("b.")):
+            continue
+        ops = ins.operands
+        t = None
+        if mn in ("tbz", "tbnz") and len(ops) >= 3:
+            t = ops[2].imm
+        elif ops and ops[-1].type == 2 and (mn in ("b", "bl") or mn.startswith("b.") or mn in ("cbz", "cbnz")):
+            t = ops[-1].imm
+        if t is not None:
+            if 0 < t < text_end and t % 4 == 0:
+                out.add(t)
+    return sorted(out)
+
+
 def init_array(img: bytes) -> tuple[int, int]:
     """MOD0 -> DT_INIT_ARRAY offset and size (module-relative)."""
     m0 = mod0(img)

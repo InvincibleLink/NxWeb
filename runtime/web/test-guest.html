@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>NxWeb — lifted guest wasm</title>
+<style>body{font:14px/1.6 ui-monospace,Menlo,monospace;background:#0b0d12;color:#d7dce5;margin:24px}
+.ok{color:#6ee7a8}.bad{color:#ff7b7b}pre{white-space:pre-wrap;background:#121722;padding:12px}</style></head>
+<body><h1>Lifted AArch64 fixture in WebAssembly</h1><div id="status">running…</div><pre id="out">—</pre>
+<script type="module">
+try {
+  const { default: createNxGuest } = await import('/build/wasm/guest.js');
+  const m = await createNxGuest();
+  const fails = m._nx_selftest();
+  const json = JSON.parse(m.UTF8ToString(m._nx_selftest_json()));
+  document.getElementById('out').textContent = JSON.stringify(json, null, 2);
+  const s = document.getElementById('status');
+  s.textContent = fails === 0 ? 'all lifted-wasm cases passed' : fails + ' failures';
+  s.className = fails === 0 ? 'ok' : 'bad';
+  window.__guest = { fails, json };
+} catch (e) {
+  document.getElementById('status').textContent = 'ERROR: ' + e.message;
+  document.getElementById('status').className = 'bad';
+  window.__guest = { fails: 1, error: String(e.stack || e) };
+}
+window.__guestDone = true;
+</script></body></html>

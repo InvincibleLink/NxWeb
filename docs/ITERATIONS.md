@@ -74,6 +74,24 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 
 ---
 
+## R3 — Wasm loader, module execution, first SVCs (milestone)
+
+**Completed:**
+- [x] Chunked NSO lifting (`part_NNNN.c`, 1000 functions each) + `make_dispatch.py`.
+- [x] BL/branch-target discovery (PLT stubs and local subroutines), transactional instruction emission, fallthrough dispatch at split boundaries.
+- [x] sdk module: **133,962 entries**, 102 MB C, **84 MB wasm** + 76 MB preloaded data.
+- [x] `runtime/src/loader.c` runs in wasm: 262,781 relocations, 7,953 cross-module, 22 stubs; raw images/tables preloaded at `/data`.
+- [x] `nx_boot` enters `_ZN2nn4init5StartEmmPFvvES2_` at `0x4296c50` with guest stack `0x1F000000`.
+- [x] SVCs exercised: GetInfo 0x29, QueryMemory 0x06, GetPriority 0x0C, GetThreadId 0x25, ConnectToNamedPort 0x1F (`sm:`), SendSyncRequest 0x21, SignalProcessWideKey 0x1D, Break 0x26.
+- [x] Playwright `r3.spec.mjs` asserts the milestone; boot completes in ~2 s.
+
+**Blocker / next:**
+- The SDK's `sm:` connection gets a synthetic success but no real IPC reply, so it hits `svcBreak` (reason 0) at `sdk+0x37eba4`. **R4 starts here**: port the HIPC/CMIF IPC server and the services the SDK asks for (sm, set, fs, hid, account, applet, os).
+- `main`/`subsdk0` are not in the boot build yet. Branch-target expansion makes naive lifting ~5× the eh_frame count; refine to **extra entry copies** for cross-function targets (keep eh_frame functions intact) before lifting main.
+- Threads: CreateThread returns a handle but no worker runs yet; needed before `nnMain`.
+
+**Evidence:** `npx playwright test tests/browser/r3.spec.mjs` (pass), `build/wasm/botw_sdk.{js,wasm,data}`, `build/lift/build-sdk.log`.
+
 ---
 
 ## Template for later rounds

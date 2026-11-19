@@ -48,6 +48,8 @@ void nx_dispatch(Ctx *c, uint64_t target);
 void nx_svc(Ctx *c, uint32_t imm);
 void nx_break(Ctx *c, uint32_t imm);
 uint64_t nx_read_counter(void);
+void nx_tick(Ctx *c, uint64_t pc);
+extern uint64_t nx_steps, nx_step_limit;
 
 // Allocate/zero the physical arena (native test harness; wasm uses its memory).
 int nx_mem_init(size_t bytes);

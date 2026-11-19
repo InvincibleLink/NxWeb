@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "lifter"))
 
 from emit import lift_module  # noqa: E402
-from nso import func_starts, load  # noqa: E402
+from nso import add_call_targets, func_starts, load  # noqa: E402
 
 BASE = {"main": 0x01000000, "sdk": 0x04000000, "subsdk0": 0x05000000}
 
@@ -20,16 +20,48 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", type=Path, default=ROOT / "data" / "botw160")
     ap.add_argument("--module", default="main")
-    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--out", type=Path)
     ap.add_argument("--manifest", type=Path)
     ap.add_argument("--limit", type=int)
     ap.add_argument("--function", type=lambda s: int(s, 0))
     ap.add_argument("--base", type=lambda s: int(s, 0))
+    ap.add_argument("--out-dir", type=Path)
+    ap.add_argument("--chunk-size", type=int, default=1000)
     args = ap.parse_args()
 
     n = load(str(args.data / "exefs" / args.module))
-    starts = func_starts(n.image, n.text_end)
+    starts = add_call_targets(n.image, n.text_end, func_starts(n.image, n.text_end))
     base = args.base if args.base is not None else BASE[args.module]
+    if args.out_dir:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        all_lifted = []
+        parts = []
+        idx = 0
+        part_no = 0
+        while idx < len(starts) and (args.limit is None or len(all_lifted) < args.limit):
+            count = args.chunk_size
+            if args.limit is not None:
+                count = min(count, args.limit - len(all_lifted))
+            body, lifted = lift_module(args.module, base, n.image, starts, n.text_end,
+                                       limit=count, start_index=idx)
+            if not lifted:
+                break
+            part = args.out_dir / f"part_{part_no:04d}.c"
+            part.write_text('#include "cpu.h"\n#include "nx_ops.h"\n\n' + body)
+            parts.append(str(part))
+            all_lifted.extend(lifted)
+            idx = starts.index(lifted[-1]) + 1
+            part_no += 1
+        manifest = {"module": args.module, "base": base, "text_end": n.text_end,
+                    "functions_total": len(starts), "functions_lifted": len(all_lifted),
+                    "functions": all_lifted, "parts": parts}
+        mpath = args.manifest or (args.out_dir / "manifest.json")
+        mpath.write_text(json.dumps(manifest, indent=2) + "\n")
+        print(json.dumps({k: v for k, v in manifest.items() if k != "functions" and k != "parts"}, indent=2))
+        print(f"{len(parts)} parts -> {args.out_dir}")
+        return 0
+    if not args.out:
+        raise SystemExit("--out is required unless --out-dir is used")
     body, lifted = lift_module(args.module, base, n.image, starts, n.text_end,
                                limit=args.limit, only=args.function)
     out = []

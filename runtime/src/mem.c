@@ -48,6 +48,21 @@ uint64_t nx_read_counter(void) {
   return ns * 192ull / 10000ull;
 }
 
+uint64_t nx_steps = 0;
+uint64_t nx_step_limit = 20000000ull;
+
+void nx_tick(Ctx *c, uint64_t pc) {
+  if ((++nx_steps & 0xFFFFF) == 0)
+    fprintf(stderr, "[tick] %llu steps pc=%#llx sp=%#llx\n",
+            (unsigned long long)nx_steps, (unsigned long long)pc, (unsigned long long)c->sp);
+  if (nx_steps > nx_step_limit) {
+    fprintf(stderr, "[tick] instruction budget exhausted at pc=%#llx sp=%#llx x0=%#llx x1=%#llx\n",
+            (unsigned long long)pc, (unsigned long long)c->sp,
+            (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
+    abort();
+  }
+}
+
 __attribute__((weak)) void nx_svc(Ctx *c, uint32_t imm) {
   fprintf(stderr, "[nx] unimplemented SVC %#x at pc=%#llx x0=%#llx x1=%#llx x2=%#llx\n",
           imm, (unsigned long long)c->pc, (unsigned long long)c->x[0],

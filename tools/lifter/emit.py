@@ -29,6 +29,7 @@ EXT = {
 }
 
 FUNC_REGS = {"fp": 29, "lr": 30}
+_EMIT_ERRORS = 0
 
 
 _VEC = re.compile(r"v(\d+)\.(\d+)?([bhsdq])(?:\[(\d+)\])?")
@@ -104,6 +105,7 @@ class Emitter:
         self.fn_start = 0
         self.fn_end = 0
         self.insn_addrs: set[int] = set()
+        self.terminated = False
 
     # ---------- output helpers ----------
     def w(self, s: str, ind: int | None = None):
@@ -206,6 +208,8 @@ class Emitter:
         return self.fn_start <= target < self.fn_end and target in self.insn_addrs
 
     def emit_branch(self, ins, target: int, conditional: str | None = None):
+        if target < ins.address:
+            self.w(f"nx_tick(c, {self.base + ins.address:#x}ull);")
         if self.inside(target):
             cond = f"if ({conditional}) " if conditional else ""
             self.w(f"{cond}goto L_{target:x};")
@@ -215,6 +219,7 @@ class Emitter:
                 self.w(f"if ({conditional}) {{ nx_dispatch(c, {self.base + target:#x}ull); return; }}")
             else:
                 self.w(f"nx_dispatch(c, {self.base + target:#x}ull); return;")
+                self.terminated = True
 
     # ---------- memory ----------
     def mem_addr(self, ins, op) -> str:
@@ -231,8 +236,15 @@ class Emitter:
         disp = op.mem.disp
         expr = f"({base} + {disp})" if disp else base
         if op.mem.index:
-            nm = ins.reg_name(op.mem.index)
-            idx = f"c->x[{int(nm[1:])}]" if nm and nm[0] == "x" else f"((uint32_t)c->x[{int(nm[1:])}])"
+            nm = ins.reg_name(op.mem.index) or ""
+            if nm in ("xzr", "wzr"):
+                idx = "0"
+            elif nm[:1] == "x" and nm[1:].isdigit():
+                idx = f"c->x[{int(nm[1:])}]"
+            elif nm[:1] == "w" and nm[1:].isdigit():
+                idx = f"((uint32_t)c->x[{int(nm[1:])}])"
+            else:
+                raise NotImplementedError("mem index " + nm)
             sh = getattr(op, "shift", None)
             sv = getattr(sh, "value", 0) if sh else 0
             if sv:
@@ -403,10 +415,26 @@ class Emitter:
             self.w("return;")
             return
         ops = ins.operands
+        snapshot = (len(self.out), self.indent)
         try:
             self._emit(ins, mn, ops)
         except NotImplementedError:
+            del self.out[snapshot[0]:]
+            self.indent = snapshot[1]
             self.w(f'nx_unsupported(c, {ins.address:#x}ull, 0, "{mn}");')
+            self.w("return;")
+        except Exception as exc:  # keep the build going; report emitter bugs
+            del self.out[snapshot[0]:]
+            self.indent = snapshot[1]
+            global _EMIT_ERRORS
+            try:
+                _EMIT_ERRORS += 1
+                if _EMIT_ERRORS <= 30:
+                    import sys as _sys
+                    print(f"[lift] {mn} at {ins.address:#x}: {type(exc).__name__}: {exc}", file=_sys.stderr)
+            except Exception:
+                pass
+            self.w(f'nx_unsupported(c, {ins.address:#x}ull, 0, "{mn}:error");')
             self.w("return;")
 
     def _emit(self, ins, mn, ops):
@@ -448,6 +476,12 @@ class Emitter:
                 raise NotImplementedError(mn)
             n = di["lanes"]
             el = di["elem"]
+            if el == "q":
+                if mn == "mov":
+                    si = vec_info(segs[1])
+                    self.w(f"c->v[{di['n']}] = c->v[{si['n']}];")
+                    return
+                el, n = "b", 16
             imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
             fmem = {"s": "fs", "d": "fd"}.get(el)
             ctype = {"b": "uint8_t", "h": "uint16_t", "s": "uint32_t", "d": "uint64_t"}[el]
@@ -908,12 +942,14 @@ class Emitter:
 
         if mn == "bl":
             self.set_pc(ins.address)
+            self.w(f"nx_tick(c, {self.base + ins.address:#x}ull);")
             self.w(f"c->x[30] = {self.base + ins.address + 4:#x}ull;")
             self.w(f"nx_dispatch(c, {self.base + ops[0].imm:#x}ull);")
             return
 
         if mn == "blr":
             self.set_pc(ins.address)
+            self.w(f"nx_tick(c, {self.base + ins.address:#x}ull);")
             self.w(f"c->x[30] = {self.base + ins.address + 4:#x}ull;")
             self.w(f"nx_dispatch(c, {self.rv(ins, ops[0])});")
             return
@@ -922,10 +958,12 @@ class Emitter:
             self.set_pc(ins.address)
             self.w(f"nx_dispatch(c, {self.rv(ins, ops[0])});")
             self.w("return;")
+            self.terminated = True
             return
 
         if mn == "ret":
             self.w("return;")
+            self.terminated = True
             return
 
         if mn in ("adr", "adrp"):
@@ -1252,16 +1290,17 @@ class Emitter:
                 self.w("return;")
         else:
             sys, src = [x.strip() for x in s.split(",", 1)]
+            val = self.rv(ins, ins.operands[-1])
             if sys == "tpidr_el0":
-                self.w(f"c->tpidr_el0 = {self.rv(ins, ins.operands[0])};")
+                self.w(f"c->tpidr_el0 = {val};")
             elif sys == "tpidrro_el0":
-                self.w(f"c->tpidrro_el0 = {self.rv(ins, ins.operands[0])};")
+                self.w(f"c->tpidrro_el0 = {val};")
             elif sys == "fpcr":
-                self.w(f"c->fpcr = {self.rv(ins, ins.operands[0])};")
+                self.w(f"c->fpcr = {val};")
             elif sys == "fpsr":
-                self.w(f"c->fpsr = (uint32_t){self.rv(ins, ins.operands[0])};")
+                self.w(f"c->fpsr = (uint32_t){val};")
             elif sys == "nzcv":
-                self.w(f"c->nzcv = {self.rv(ins, ins.operands[0])} & 0xF;")
+                self.w(f"c->nzcv = {val} & 0xF;")
             else:
                 self.w(f'/* msr {sys} ignored */')
 
@@ -1290,6 +1329,7 @@ class Emitter:
     def emit_function(self, func: Function):
         self.fn_start, self.fn_end = func.start, func.end
         self.insn_addrs = {i.address for i in func.insns}
+        self.terminated = False
         self.cur_pc = -1
         self.w(f"void fn_{self.module}_{func.start:x}(Ctx *c) {{")
         self.indent = 1
@@ -1303,15 +1343,21 @@ class Emitter:
             if ins.address in targets:
                 self.w(f"L_{ins.address:x}:;")
             self.emit_insn(ins)
+        if not self.terminated and func.end < self.text_end:
+            self.set_pc(func.end)
+            self.w(f"nx_dispatch(c, {self.base + func.end:#x}ull); return;")
         self.w("}")
         self.w("")
 
 
 def lift_module(module: str, base: int, image: bytes, starts: list[int], text_end: int,
-                limit: int | None = None, only: int | None = None) -> tuple[str, list[int]]:
+                limit: int | None = None, only: int | None = None,
+                start_index: int = 0) -> tuple[str, list[int]]:
     em = Emitter(module, base, image, set(starts), text_end)
     funcs: list[int] = []
     for i, st in enumerate(starts):
+        if i < start_index:
+            continue
         if only is not None and st != only:
             continue
         end = starts[i + 1] if i + 1 < len(starts) else text_end
