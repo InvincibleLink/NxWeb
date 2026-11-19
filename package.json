@@ -1,0 +1,18 @@
+{
+  "name": "nxweb",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "description": "Switch games in the browser via WebAssembly",
+  "scripts": {
+    "bootstrap": "bash tools/bootstrap.sh",
+    "build:spike": "bash tools/build-spike.sh",
+    "serve": "node tools/serve.mjs",
+    "test": "playwright test",
+    "test:e2e": "playwright test",
+    "spike": "npm run build:spike && npm test"
+  },
+  "devDependencies": {
+    "@playwright/test": "latest"
+  }
+}

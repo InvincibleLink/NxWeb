@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NxWeb R0 spike</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+         background: #0b0d12; color: #d7dce5; }
+  main { max-width: 900px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; color: #8fd3ff; }
+  .row { padding: 6px 0; border-bottom: 1px solid #1c2230; }
+  .ok { color: #6ee7a8; } .bad { color: #ff7b7b; } .muted { color: #7a8699; }
+  canvas { width: 320px; height: 240px; border: 1px solid #2a3448; background: #05060a; }
+  pre { white-space: pre-wrap; background: #121722; padding: 12px; border: 1px solid #1c2230; }
+</style>
+</head>
+<body>
+<main>
+  <h1>NxWeb — R0 go/no-go spike</h1>
+  <div id="status" class="muted">starting…</div>
+  <div class="row">crossOriginIsolated: <span id="coi">?</span></div>
+  <div class="row">wasm SIMD: <span id="simd">?</span></div>
+  <div class="row">pthreads: <span id="threads">?</span></div>
+  <div class="row">large allocation: <span id="mem">?</span></div>
+  <div class="row">WebGPU: <span id="gpu">?</span></div>
+  <canvas id="canvas" width="320" height="240"></canvas>
+  <pre id="json">—</pre>
+</main>
+<script type="module">
+const S = {
+  coi: document.getElementById('coi'),
+  simd: document.getElementById('simd'),
+  threads: document.getElementById('threads'),
+  mem: document.getElementById('mem'),
+  gpu: document.getElementById('gpu'),
+  status: document.getElementById('status'),
+  json: document.getElementById('json'),
+};
+const mark = (el, ok, text) => { el.textContent = text; el.className = ok ? 'ok' : 'bad'; };
+
+const result = { spikeA: null, spikeB: null, errors: [] };
+
+async function runSpikeA() {
+  const { default: createNxSpike } = await import('/build/spike/spike.js');
+  const mod = await createNxSpike();
+  const ptr = mod._spike_run();
+  return JSON.parse(mod.UTF8ToString(ptr));
+}
+
+async function run() {
+  S.coi.textContent = String(crossOriginIsolated);
+  S.coi.className = crossOriginIsolated ? 'ok' : 'bad';
+
+  try {
+    result.spikeA = await runSpikeA();
+    const a = result.spikeA;
+    mark(S.simd, a.simd_ok, a.simd_ok ? `ok (${a.lanes.join(',')})` : 'FAILED');
+    mark(S.threads, a.threads_ok, a.threads_ok ? `ok (${a.threads_created} threads, sum ${a.thread_sum})` : `FAILED (created ${a.threads_created}, sum ${a.thread_sum})`);
+    mark(S.mem, a.malloc_mb >= 3250, `${a.malloc_mb} MiB${a.malloc_mb < 3250 ? ' (BOTW pool is 3250)' : ''}`);
+  } catch (e) {
+    result.errors.push('spikeA: ' + (e?.stack || e));
+    mark(S.simd, false, 'ERROR'); mark(S.threads, false, 'ERROR'); mark(S.mem, false, 'ERROR');
+  }
+
+  try {
+    const { runGpuSpike } = await import('/runtime/web/spike-gpu.js');
+    result.spikeB = await runGpuSpike(document.getElementById('canvas'));
+    mark(S.gpu, result.spikeB.ok, result.spikeB.ok
+      ? `ok (${result.spikeB.adapter}, ${result.spikeB.non_clear_pixels} lit pixels)`
+      : 'FAILED: ' + result.spikeB.error);
+  } catch (e) {
+    result.errors.push('spikeB: ' + (e?.stack || e));
+    mark(S.gpu, false, 'ERROR: ' + e.message);
+  }
+
+  S.json.textContent = JSON.stringify(result, null, 2);
+  S.status.textContent = result.errors.length ? 'finished with errors' : 'finished';
+  S.status.className = result.errors.length ? 'bad' : 'ok';
+  window.__nxweb = { ready: true, ...result };
+  window.__nxwebDone = true;
+}
+run();
+</script>
+</body>
+</html>

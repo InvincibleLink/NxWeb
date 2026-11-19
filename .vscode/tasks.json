@@ -1,0 +1,36 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "NxWeb: Bootstrap toolchain",
+      "type": "shell",
+      "command": "bash tools/bootstrap.sh",
+      "problemMatcher": []
+    },
+    {
+      "label": "NxWeb: Build R0 spike",
+      "type": "shell",
+      "command": "bash tools/build-spike.sh",
+      "problemMatcher": []
+    },
+    {
+      "label": "NxWeb: Serve",
+      "type": "shell",
+      "command": "node tools/serve.mjs",
+      "isBackground": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "NxWeb: Test (Playwright)",
+      "type": "shell",
+      "command": "npx playwright test",
+      "problemMatcher": []
+    },
+    {
+      "label": "NxWeb: Open in Simple Browser",
+      "type": "shell",
+      "command": "open 'vscode://command/simpleBrowser.show?url=http%3A%2F%2F127.0.0.1%3A8080%2Fruntime%2Fweb%2Findex.html'",
+      "problemMatcher": []
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+# Game data, keys and extracted assets: never commit
+data/
+*.nsp
+*.xci
+*.nsz
+*.xcz
+*.nro
+*.nso
+*.npdm
+prod.keys
+*.keys
+*.kek
+*.tik
+*.cert
+
+# Build outputs and generated artefacts
+build/
+out/
+generated/
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.wasm
+*.wasm.map
+*.wat
+*.wast
+
+# Toolchains installed locally
+.emsdk/
+emsdk/
+
+# Logs, caches, screenshots that can contain game content
+*.log
+.DS_Store
+tests/browser/screenshots/
+tests/browser/test-results/
+playwright-report/
+blob-report/
+shader-cache/
+
+# Local editor state
+.vscode/*.local.json
