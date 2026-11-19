@@ -213,6 +213,35 @@ uint64_t nx_module_base(const char *name) {
   return 0;
 }
 
+void nx_run_init_arrays(void *ctxp) {
+  Ctx *c = ctxp;
+  for (uint32_t i = 0; i < nx_loader.modules; i++) {
+    NxModule *m = &nx_loader.mod[i];
+    if (!m->init_array || !m->init_size) continue;
+    uint64_t addr = m->base + m->init_array;
+    for (uint64_t off = 0; off + 8 <= m->init_size; off += 8) {
+      uint64_t fn = 0;
+      if (addr + off + 8 > nx_mem_size) break;
+      memcpy(&fn, nx_mem + addr + off, 8);
+      if (fn) nx_dispatch(c, fn);
+    }
+  }
+}
+
+void nx_run_fini_arrays(void *ctxp) {
+  Ctx *c = ctxp;
+  for (int i = (int)nx_loader.modules - 1; i >= 0; i--) {
+    NxModule *m = &nx_loader.mod[i];
+    if (!m->init_array || !m->init_size) continue;
+    uint64_t addr = m->base + m->init_array;
+    for (int64_t off = (int64_t)m->init_size - 8; off >= 0; off -= 8) {
+      uint64_t fn = 0;
+      memcpy(&fn, nx_mem + addr + (uint64_t)off, 8);
+      if (fn) nx_dispatch(c, fn);
+    }
+  }
+}
+
 uint64_t nx_symbol_addr(const char *symbol) {
   SymEnt *e = hash_get(symbol);
   return (e && e->name) ? nx_loader.mod[e->module].base + e->value : 0;

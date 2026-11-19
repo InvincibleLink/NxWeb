@@ -74,6 +74,29 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 
 ---
 
+## R4 — HIPC/CMIF services (in progress; 2026-11-20)
+
+**Completed:**
+- [x] HIPC/CMIF server ported (`runtime/src/ipc.c`): parse/respond, CMIF control, context requests, TIPC basics, move/copy handles, handle table.
+- [x] `sm:` Initialize + GetServiceHandle; services `lm`, `apm`, `appletOE`, `aoc:u`, `pctl`, `set` (language/region queries).
+- [x] Context-aware CMIF: requests carrying a 16-byte context (SFCI at `+0x30`) are parsed by scanning for the magic; responses mirror the context (SFCO at `+0x20`).
+- [x] Guest threads (CreateThread/StartThread/Wait/Close) over Emscripten pthreads; per-thread guest TLS.
+- [x] Atomic exclusive loads/stores (`LDXR/STXR`, 32/64-bit CAS) so guest spinlocks work with real threads.
+- [x] Block-level AOT for large functions (one C function per basic block) to keep wasm locals under the engine limit; full build is 551 MB wasm / ~800k functions and **loads in Chrome**.
+- [x] Boot sequence now: `nn::init::Start` → SVCs → sm Initialize → GetServiceHandle(lm/apm/appletOE) → appletOE control/request handling.
+
+**Current blocker:**
+- After the appletOE application-proxy response, the SDK calls a **null guest function pointer** at `sdk+0x54c48` (fault addr 0). The proxy object needs a real host-side implementation (vtable/session ABI), not a generic IPC session. Next: implement the applet proxy and stop returning generic sessions; port `applet`/`oe` HLE from the reference `applet_host.c`/`services.c`.
+
+**Not completed:**
+- [ ] applet/oe proxy ABI; fs (`fsp-srv`) and the remaining boot services.
+- [ ] `nnMain` entry (main module now loaded/lifted but not yet reached).
+- [ ] NVN/WebGPU, shaders, audio, input, saves (R5+).
+
+**Evidence:** `build/wasm/botw_main.{js,wasm,data}` (551 MB wasm), `tests/browser/r3.spec.mjs` (milestone pass), `build/lift/build-all.log`.
+
+---
+
 ## R3 — Wasm loader, module execution, first SVCs (milestone)
 
 **Completed:**

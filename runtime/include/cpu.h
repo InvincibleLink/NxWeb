@@ -36,6 +36,13 @@ typedef struct Ctx {
   uint64_t tpidrro_el0;
   V128 v[32];
   void *thread;
+  int nx_i;          /* emitter temporaries: constant locals per lifted function */
+  int64_t nx_k;
+  uint8_t nx_b0, nx_b1, nx_b2;
+  uint64_t excl_addr, excl_val;
+  int excl_size;
+  V128 nx_t;
+  double nx_fa, nx_fb;
 } Ctx;
 
 extern uint8_t *nx_mem;

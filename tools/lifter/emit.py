@@ -175,6 +175,14 @@ class Emitter:
     def bits_of(self, ins, op) -> int:
         return 32 if is_w(ins, op) else 64
 
+    def pair_stride(self, ins, op) -> int:
+        name = ins.reg_name(op.reg) or ""
+        if name.startswith("q"):
+            return 16
+        if name.startswith(("w", "s")):
+            return 4
+        return 8
+
     def shifted(self, ins, op, bits: int) -> str:
         base = self.rv(ins, op)
         ext = getattr(op, "ext", 0)
@@ -306,18 +314,19 @@ class Emitter:
             base_lv = "0"
         addr_expr = self.mem_addr(ins, mem)
         if writeback:
-            self.w(f"uint64_t a = {addr_expr};")
+            self.w(f"a = {addr_expr};")
             addr_expr = "a"
 
+        stride = self.pair_stride(ins, ops[0])
         if mn == "ldpsw":
             for i, d in enumerate((ops[0], ops[1])):
                 self.wr(ins, d, f"(uint64_t)(int64_t)(int32_t)nx_ld32(c, ({addr_expr} + {i * 4}))", 64)
         elif pair and base_mn.startswith("ld"):
             for i, d in enumerate((ops[0], ops[1])):
-                self.emit_one_load(ins, d, f"({addr_expr} + {i * 8})", "ldr")
+                self.emit_one_load(ins, d, f"({addr_expr} + {i * stride})", "ldr")
         elif pair:
             for i, s in enumerate((ops[0], ops[1])):
-                self.emit_one_store(ins, s, f"({addr_expr} + {i * 8})", "str")
+                self.emit_one_store(ins, s, f"({addr_expr} + {i * stride})", "str")
         elif base_mn.startswith("ld"):
             self.emit_one_load(ins, ops[0], addr_expr, base_mn)
         else:
@@ -334,31 +343,26 @@ class Emitter:
 
     def emit_exclusive(self, ins, mn, ops):
         self.set_pc(ins.address)
-        self.w("{")
-        self.indent += 1
         load = mn.startswith(("ldx", "ldax"))
         if load:
             dst = ops[0]
             mem = ops[-1]
             addr = self.mem_addr(ins, mem)
-            base_mn = "ldrb" if "b" in mn else ("ldrh" if "h" in mn else "ldr")
-            self.emit_one_load(ins, dst, addr, base_mn)
+            name = ins.reg_name(dst.reg) or ""
+            size = 1 if "b" in mn else 2 if "h" in mn else (8 if name.startswith("x") else 4)
+            expr = f"nx_excl_load(c, {addr}, {size})"
+            self.wr(ins, dst, expr, 32 if size <= 4 else 64)
             if mn.startswith("ldax"):
                 self.w("__atomic_thread_fence(__ATOMIC_ACQUIRE);")
         else:
-            status = ops[0]
-            src = ops[1]
-            mem = ops[-1]
+            status, src, mem = ops[0], ops[1], ops[-1]
             addr = self.mem_addr(ins, mem)
-            base_mn = "strb" if "b" in mn else ("strh" if "h" in mn else "str")
-            self.emit_one_store(ins, src, addr, base_mn)
-            name = ins.reg_name(status.reg)
-            bits = 32 if name.startswith("w") else 64
-            self.wr(ins, status, "0", bits)
+            name = ins.reg_name(src.reg) or ""
+            size = 1 if "b" in mn else 2 if "h" in mn else (8 if name.startswith("x") else 4)
+            st = f"nx_excl_store(c, {addr}, {self.rv(ins, src)}, {size})"
+            self.wr(ins, status, st, 32)
             if mn.startswith("stlx"):
                 self.w("__atomic_thread_fence(__ATOMIC_RELEASE);")
-        self.indent -= 1
-        self.w("}")
 
     def emit_one_load(self, ins, dst, addr, mn):
         name = ins.reg_name(dst.reg) or ""
@@ -487,40 +491,40 @@ class Emitter:
             ctype = {"b": "uint8_t", "h": "uint16_t", "s": "uint32_t", "d": "uint64_t"}[el]
             if mn in ("fadd", "fsub", "fmul", "fdiv") and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
-                b_expr = f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{fmem}[i]"
+                b_expr = f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{fmem}[c->nx_i]"
                 op = {"fadd": "+", "fsub": "-", "fmul": "*", "fdiv": "/"}[mn]
-                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] = c->v[{a['n']}].{fmem}[i] {op} {b_expr};")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{fmem}[c->nx_i] = c->v[{a['n']}].{fmem}[c->nx_i] {op} {b_expr};")
                 return
             if mn in ("fmla", "fmls") and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
-                b_expr = f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{fmem}[i]"
+                b_expr = f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{fmem}[c->nx_i]"
                 op = "+=" if mn == "fmla" else "-="
-                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] {op} c->v[{a['n']}].{fmem}[i] * {b_expr};")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{fmem}[c->nx_i] {op} c->v[{a['n']}].{fmem}[c->nx_i] * {b_expr};")
                 return
             if mn in ("fneg", "fabs") and fmem:
                 a = vec_info(segs[1])
-                expr = f"-c->v[{a['n']}].{fmem}[i]" if mn == "fneg" else f"__builtin_fabs{'f' if el=='s' else ''}(c->v[{a['n']}].{fmem}[i])"
-                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] = {expr};")
+                expr = f"-c->v[{a['n']}].{fmem}[c->nx_i]" if mn == "fneg" else f"__builtin_fabs{'f' if el=='s' else ''}(c->v[{a['n']}].{fmem}[c->nx_i])"
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{fmem}[c->nx_i] = {expr};")
                 return
             if mn in ("fmax", "fmin", "fmaxnm", "fminnm") and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
                 fn = ("fmaxf" if mn.startswith("fmax") else "fminf") if el == "s" else ("fmax" if mn.startswith("fmax") else "fmin")
-                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{fmem}[i] = {fn}(c->v[{a['n']}].{fmem}[i], c->v[{b['n']}].{fmem}[i]);")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{fmem}[c->nx_i] = {fn}(c->v[{a['n']}].{fmem}[c->nx_i], c->v[{b['n']}].{fmem}[c->nx_i]);")
                 return
             if mn in ("add", "sub", "mul") and not fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
-                b_expr = f"c->v[{b['n']}].{imem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{imem}[i]"
+                b_expr = f"c->v[{b['n']}].{imem}[{b['idx']}]" if b["idx"] is not None else f"c->v[{b['n']}].{imem}[c->nx_i]"
                 op = {"add": "+", "sub": "-", "mul": "*"}[mn]
-                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{imem}[i] = ({ctype})(c->v[{a['n']}].{imem}[i] {op} {b_expr});")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = ({ctype})(c->v[{a['n']}].{imem}[c->nx_i] {op} {b_expr});")
                 return
             if mn in ("and", "orr", "eor", "bic"):
                 a = vec_info(segs[1]); b = vec_info(segs[2])
                 op = {"and": "&", "orr": "|", "eor": "^", "bic": "&~"}[mn]
-                self.w(f"for (int i = 0; i < 16; i++) c->v[{di['n']}].b[i] = c->v[{a['n']}].b[i] {op} c->v[{b['n']}].b[i];")
+                self.w(f"for (c->nx_i = 0; c->nx_i < 16; c->nx_i++) c->v[{di['n']}].b[c->nx_i] = c->v[{a['n']}].b[c->nx_i] {op} c->v[{b['n']}].b[c->nx_i];")
                 return
             if mn == "ext":
                 a = vec_info(segs[1]); b = vec_info(segs[2]); imm = ops[3].imm
-                self.w(f"{{ V128 t; for (int i = 0; i < 16; i++) {{ int k = i + {imm}; t.b[i] = (k < 16) ? c->v[{a['n']}].b[k] : c->v[{b['n']}].b[k - 16]; }} c->v[{di['n']}] = t; }}")
+                self.w(f"{{ /*c->nx_t*/ for (c->nx_i = 0; c->nx_i < 16; c->nx_i++) {{ c->nx_k = c->nx_i + {imm}; c->nx_t.b[c->nx_i] = (c->nx_k < 16) ? c->v[{a['n']}].b[c->nx_k] : c->v[{b['n']}].b[c->nx_k - 16]; }} c->v[{di['n']}] = c->nx_t; }}")
                 return
             if mn in ("zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2"):
                 a = vec_info(segs[1]); b = vec_info(segs[2])
@@ -556,18 +560,18 @@ class Emitter:
             if mn == "faddp" and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
                 if el == "s":
-                    self.w(f"{{ V128 t; for (int i = 0; i < {n//2}; i++) t.fs[i] = c->v[{a['n']}].fs[2*i] + c->v[{a['n']}].fs[2*i+1]; for (int i = 0; i < {n//2}; i++) t.fs[{n//2}+i] = c->v[{b['n']}].fs[2*i] + c->v[{b['n']}].fs[2*i+1]; c->v[{di['n']}] = t; }}")
+                    self.w(f"{{ /*c->nx_t*/ for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fs[c->nx_i] = c->v[{a['n']}].fs[2*c->nx_i] + c->v[{a['n']}].fs[2*c->nx_i+1]; for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fs[{n//2}+c->nx_i] = c->v[{b['n']}].fs[2*c->nx_i] + c->v[{b['n']}].fs[2*c->nx_i+1]; c->v[{di['n']}] = c->nx_t; }}")
                 else:
-                    self.w(f"{{ V128 t; for (int i = 0; i < {n//2}; i++) t.fd[i] = c->v[{a['n']}].fd[2*i] + c->v[{a['n']}].fd[2*i+1]; for (int i = 0; i < {n//2}; i++) t.fd[{n//2}+i] = c->v[{b['n']}].fd[2*i] + c->v[{b['n']}].fd[2*i+1]; c->v[{di['n']}] = t; }}")
+                    self.w(f"{{ /*c->nx_t*/ for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fd[c->nx_i] = c->v[{a['n']}].fd[2*c->nx_i] + c->v[{a['n']}].fd[2*c->nx_i+1]; for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fd[{n//2}+c->nx_i] = c->v[{b['n']}].fd[2*c->nx_i] + c->v[{b['n']}].fd[2*c->nx_i+1]; c->v[{di['n']}] = c->nx_t; }}")
                 return
             if mn in ("bsl", "bit", "bif"):
                 a = vec_info(segs[1]); b = vec_info(segs[2])
                 expr = {
-                    "bsl": "(uint8_t)((d & n) | (~d & m))",
-                    "bit": "(uint8_t)((d & ~n) | (m & n))",
-                    "bif": "(uint8_t)((d & n) | (m & ~n))",
+                    "bsl": "(uint8_t)((c->nx_b0 & c->nx_b1) | (~c->nx_b0 & c->nx_b2))",
+                    "bit": "(uint8_t)((c->nx_b0 & ~c->nx_b1) | (c->nx_b2 & c->nx_b1))",
+                    "bif": "(uint8_t)((c->nx_b0 & c->nx_b1) | (c->nx_b2 & ~c->nx_b1))",
                 }[mn]
-                self.w(f"for (int i = 0; i < 16; i++) {{ uint8_t d = c->v[{di['n']}].b[i], n = c->v[{a['n']}].b[i], m = c->v[{b['n']}].b[i]; c->v[{di['n']}].b[i] = {expr}; }}")
+                self.w(f"for (c->nx_i = 0; c->nx_i < 16; c->nx_i++) {{ c->nx_b0 = c->v[{di['n']}].b[c->nx_i]; c->nx_b1 = c->v[{a['n']}].b[c->nx_i]; c->nx_b2 = c->v[{b['n']}].b[c->nx_i]; c->v[{di['n']}].b[c->nx_i] = {expr}; }}")
                 return
             if mn in ("scvtf", "ucvtf"):
                 a = vec_info(segs[1])
@@ -575,31 +579,33 @@ class Emitter:
                     raise NotImplementedError(mn)
                 signed = mn == "scvtf"
                 if el == "s":
-                    self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].fs[i] = (float)(({'int32_t' if signed else 'uint32_t'})c->v[{a['n']}].s[i]);")
+                    self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].fs[c->nx_i] = (float)(({'int32_t' if signed else 'uint32_t'})c->v[{a['n']}].s[c->nx_i]);")
                 elif el == "d":
-                    self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].fd[i] = (double)(({'int64_t' if signed else 'uint64_t'})c->v[{a['n']}].d[i]);")
+                    self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].fd[c->nx_i] = (double)(({'int64_t' if signed else 'uint64_t'})c->v[{a['n']}].d[c->nx_i]);")
                 else:
                     raise NotImplementedError(mn)
                 return
             if mn in ("fcmgt", "fcmge", "fcmeq", "fcmle", "fcmlt") and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2]) if len(segs) > 2 else None
                 cmp = {"fcmgt": ">", "fcmge": ">=", "fcmeq": "==", "fcmle": "<=", "fcmlt": "<"}[mn]
-                rhs = f"c->v[{b['n']}].{fmem}[i]" if b and b["idx"] is None else (f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b and b["idx"] is not None else "0.0")
-                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{imem}[i] = (c->v[{a['n']}].{fmem}[i] {cmp} {rhs}) ? ~0ull : 0;")
+                rhs = f"c->v[{b['n']}].{fmem}[c->nx_i]" if b and b["idx"] is None else (f"c->v[{b['n']}].{fmem}[{b['idx']}]" if b and b["idx"] is not None else "0.0")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = (c->v[{a['n']}].{fmem}[c->nx_i] {cmp} {rhs}) ? ~0ull : 0;")
                 return
             if mn == "tbl":
                 a = vec_info(segs[1].replace("{", "").replace("}", "")); b = vec_info(segs[2])
-                self.w(f"for (int i = 0; i < {n}; i++) {{ int k = c->v[{b['n']}].b[i]; c->v[{di['n']}].b[i] = (k < 16) ? c->v[{a['n']}].b[k] : 0; }}")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) {{ c->nx_k = c->v[{b['n']}].b[c->nx_i]; c->v[{di['n']}].b[c->nx_i] = (c->nx_k < 16) ? c->v[{a['n']}].b[c->nx_k] : 0; }}")
                 return
             if mn in ("frecps", "frsqrts") and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
                 expr = "2.0 - a * b" if mn == "frecps" else "(3.0 - a * b) / 2.0"
-                self.w(f"for (int i = 0; i < {n}; i++) {{ double a = c->v[{a['n']}].{fmem}[i], b = c->v[{b['n']}].{fmem}[i]; c->v[{di['n']}].{fmem}[i] = ({'float' if el=='s' else 'double'})({expr}); }}")
+                expr2 = expr.replace('a', 'c->nx_fa').replace('b', 'c->nx_fb')
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) {{ c->nx_fa = c->v[{a['n']}].{fmem}[c->nx_i]; c->nx_fb = c->v[{b['n']}].{fmem}[c->nx_i]; c->v[{di['n']}].{fmem}[c->nx_i] = ({'float' if el=='s' else 'double'})({expr2}); }}")
                 return
             if mn in ("frecpe", "frsqrte") and fmem:
                 a = vec_info(segs[1])
                 expr = "1.0 / a" if mn == "frecpe" else "1.0 / sqrt(a)"
-                self.w(f"for (int i = 0; i < {n}; i++) {{ double a = c->v[{a['n']}].{fmem}[i]; c->v[{di['n']}].{fmem}[i] = ({'float' if el=='s' else 'double'})({expr}); }}")
+                expr3 = expr.replace('a', 'c->nx_fa')
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) {{ c->nx_fa = c->v[{a['n']}].{fmem}[c->nx_i]; c->v[{di['n']}].{fmem}[c->nx_i] = ({'float' if el=='s' else 'double'})({expr3}); }}")
                 return
             if mn in ("shl", "shr", "sshr", "ushr"):
                 a = vec_info(segs[1])
@@ -607,12 +613,12 @@ class Emitter:
                 cty = {"b": "uint8_t", "h": "uint16_t", "s": "uint32_t", "d": "uint64_t"}[el]
                 sty = {"b": "int8_t", "h": "int16_t", "s": "int32_t", "d": "int64_t"}[el]
                 if mn == "shl":
-                    expr = f"({cty})(c->v[{a['n']}].{imem}[i] << {imm})"
+                    expr = f"({cty})(c->v[{a['n']}].{imem}[c->nx_i] << {imm})"
                 elif mn == "sshr":
-                    expr = f"({cty})((({sty})c->v[{a['n']}].{imem}[i]) >> {imm})"
+                    expr = f"({cty})((({sty})c->v[{a['n']}].{imem}[c->nx_i]) >> {imm})"
                 else:
-                    expr = f"({cty})(c->v[{a['n']}].{imem}[i] >> {imm})"
-                self.w(f"for (int i = 0; i < {n}; i++) c->v[{di['n']}].{imem}[i] = {expr};")
+                    expr = f"({cty})(c->v[{a['n']}].{imem}[c->nx_i] >> {imm})"
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = {expr};")
                 return
             if mn in ("addp", "addv"):
                 a = vec_info(segs[1])
@@ -640,13 +646,13 @@ class Emitter:
                         raise NotImplementedError(mn)
                     off = (n // 2) if mn == "xtn2" else 0
                     mask = (1 << (srcbits // 2)) - 1
-                    self.w(f"for (int i = 0; i < {n//2}; i++) c->v[{di['n']}].{imem}[{off}+i] = (uint{srcbits//2}_t)(c->v[{a['n']}].{aim}[i] & {mask:#x}ull);")
+                    self.w(f"for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->v[{di['n']}].{imem}[{off}+c->nx_i] = (uint{srcbits//2}_t)(c->v[{a['n']}].{aim}[c->nx_i] & {mask:#x}ull);")
                     return
                 # widening: dst lanes are half the source lanes, source element is half dst width
                 shift = ins.operands[2].imm if len(ins.operands) > 2 and ins.operands[2].type == ARM64_OP_IMM else 0
                 dstbits = srcbits * 2
                 signed = mn.startswith(("sxtl", "sshll"))
-                self.w(f"for (int i = 0; i < {n//2}; i++) c->v[{di['n']}].{imem}[i] = ({'int%d_t' % dstbits if signed else 'uint%d_t' % dstbits})(c->v[{a['n']}].{aim}[i] << {shift});")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = ({'int%d_t' % dstbits if signed else 'uint%d_t' % dstbits})(c->v[{a['n']}].{aim}[c->nx_i] << {shift});")
                 return
             raise NotImplementedError(mn)
 
@@ -956,8 +962,19 @@ class Emitter:
 
         if mn == "br":
             self.set_pc(ins.address)
-            self.w(f"nx_dispatch(c, {self.rv(ins, ops[0])});")
-            self.w("return;")
+            t = self.rv(ins, ops[0])
+            if self.all_labels:
+                self.w(f"switch ({t}) {{")
+                self.indent += 1
+                for a in sorted(self.block_starts):
+                    self.w(f"case {self.base + a:#x}ull: goto L_{a:x};")
+                self.w(f"default: nx_dispatch(c, {t}); return;")
+                self.indent -= 1
+                self.w("}")
+                self.w("return;")
+            else:
+                self.w(f"nx_dispatch(c, {t});")
+                self.w("return;")
             self.terminated = True
             return
 
@@ -1153,7 +1170,7 @@ class Emitter:
             el = di["elem"]
             imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
             if si["idx"] is not None:
-                self.w(f"for (int i = 0; i < {di['lanes']}; i++) c->v[{di['n']}].{imem}[i] = c->v[{si['n']}].{imem}[{si['idx']}];")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {di['lanes']}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = c->v[{si['n']}].{imem}[{si['idx']}];")
             else:
                 self.w(f"c->v[{di['n']}] = c->v[{si['n']}];")
             return
@@ -1194,7 +1211,7 @@ class Emitter:
             val = f"c->v[{si['n']}].{fmem}[{si['idx'] or 0}]"
         else:
             val = f"({ 'float' if el=='s' else 'double'}){self.rv(ins, src)}"
-        self.w(f"for (int i = 0; i < {di['lanes']}; i++) c->v[{di['n']}].{fmem}[i] = {val};")
+        self.w(f"for (c->nx_i = 0; c->nx_i < {di['lanes']}; c->nx_i++) c->v[{di['n']}].{fmem}[c->nx_i] = {val};")
 
     def emit_scalar_with_lane(self, ins, mn):
         segs = [x.strip() for x in ins.op_str.split(",")]
@@ -1226,13 +1243,15 @@ class Emitter:
         else:
             # scalar register source: its width follows the element size
             name = ins.reg_name(ins.operands[1].reg) or ""
-            if name.startswith("w"):
+            if name in ("wzr", "xzr"):
+                val = "0"
+            elif name.startswith("w"):
                 val = f"(uint32_t)c->x[{int(name[1:])}]"
             elif name.startswith("x"):
                 val = f"c->x[{int(name[1:])}]"
             else:
                 raise NotImplementedError("dup scalar")
-        self.w(f"for (int i = 0; i < {lanes}; i++) c->v[{di['n']}].{imem}[i] = {val};")
+        self.w(f"for (c->nx_i = 0; c->nx_i < {lanes}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = {val};")
 
     def emit_struct_ldst(self, ins, mn):
         m = re.search(r"\{v(\d+)\.(\d*)([bhsdq])\}(?:\[(\d+)\])?", ins.op_str)
@@ -1257,7 +1276,7 @@ class Emitter:
             if mn == "st1":
                 self.w(f"nx_st{bits}(c, {addr}, c->v[{n}].{el}[{li}]);")
             elif mn == "ld1r":
-                self.w(f"for (int i = 0; i < {lanes or 1}; i++) c->v[{n}].{el}[i] = nx_ld{bits}(c, {addr});")
+                self.w(f"for (c->nx_i = 0; c->nx_i < {lanes or 1}; c->nx_i++) c->v[{n}].{el}[c->nx_i] = nx_ld{bits}(c, {addr});")
             else:
                 self.w(f"c->v[{n}].{el}[{li}] = nx_ld{bits}(c, {addr});")
         else:
@@ -1315,7 +1334,7 @@ class Emitter:
             # Common: all zero (2d/16b). Otherwise broadcast the low byte.
             self.w(f"c->v[{n}] = (V128){{0}};")
             if imm:
-                self.w(f"for (int i = 0; i < 16; i++) c->v[{n}].b[i] = {imm & 0xFF:#x};")
+                self.w(f"for (c->nx_i = 0; c->nx_i < 16; c->nx_i++) c->v[{n}].b[c->nx_i] = {imm & 0xFF:#x};")
             return
         if mn == "dup":
             self.emit_dup(ins)
@@ -1328,11 +1347,29 @@ class Emitter:
     # ---------- functions ----------
     def emit_function(self, func: Function):
         self.fn_start, self.fn_end = func.start, func.end
+        if not func.insns:
+            self.w(f"void fn_{self.module}_{func.start:x}(Ctx *c) {{")
+            self.w(f'  nx_unsupported(c, {self.base + func.start:#x}ull, 0, "oversized function");')
+            self.w("}")
+            self.w("")
+            return
         self.insn_addrs = {i.address for i in func.insns}
+        self.all_labels = any(i.mnemonic == "br" for i in func.insns)
+        self.block_starts = {func.start}
+        for k, ins in enumerate(func.insns):
+            mn = ins.mnemonic
+            if mn in ("b", "br", "ret", "udf") or mn.startswith("b.") or mn in ("cbz", "cbnz", "tbz", "tbnz"):
+                if k + 1 < len(func.insns):
+                    self.block_starts.add(func.insns[k + 1].address)
+            if mn in ("b", "bl") or mn.startswith("b.") or mn in ("cbz", "cbnz", "tbz", "tbnz"):
+                t = self.branch_target(ins)
+                if t is not None and func.start <= t < func.end:
+                    self.block_starts.add(t)
         self.terminated = False
         self.cur_pc = -1
         self.w(f"void fn_{self.module}_{func.start:x}(Ctx *c) {{")
         self.indent = 1
+        self.w("uint64_t a;")
         targets = set()
         for ins in func.insns:
             if ins.mnemonic in ("b", "bl") or ins.mnemonic.startswith("b.") or ins.mnemonic in ("cbz", "cbnz", "tbz", "tbnz"):
@@ -1340,7 +1377,7 @@ class Emitter:
                 if t is not None and func.start <= t < func.end and t in self.insn_addrs:
                     targets.add(t)
         for ins in func.insns:
-            if ins.address in targets:
+            if ins.address in self.block_starts:
                 self.w(f"L_{ins.address:x}:;")
             self.emit_insn(ins)
         if not self.terminated and func.end < self.text_end:
@@ -1350,25 +1387,69 @@ class Emitter:
         self.w("")
 
 
-def lift_module(module: str, base: int, image: bytes, starts: list[int], text_end: int,
-                limit: int | None = None, only: int | None = None,
-                start_index: int = 0) -> tuple[str, list[int]]:
-    em = Emitter(module, base, image, set(starts), text_end)
-    funcs: list[int] = []
-    for i, st in enumerate(starts):
-        if i < start_index:
-            continue
-        if only is not None and st != only:
-            continue
-        end = starts[i + 1] if i + 1 < len(starts) else text_end
-        insns = [x for x in em.md.disasm(image[st:end], st)]
-        if not insns:
-            continue
-        if sum(x.size for x in insns) == 0:
-            continue
+def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
+    if end - st > 0x40000:  # >256 KiB: data / mis-bounded eh_frame range
+        em.emit_function(Function(st, end, []))
+        funcs.append(st)
+        return
+    insns = [x for x in em.md.disasm(em.image[st:end], st)]
+    if not insns:
+        return
+    if len(insns) <= 512:
         em.emit_function(Function(st, end, insns))
         funcs.append(st)
-        if limit is not None and len(funcs) >= limit:
+        return
+    # Large function: emit one C function per basic block, so wasm locals stay small.
+    starts = {st}
+    for ins in insns:
+        mn = ins.mnemonic
+        if mn in ("b", "br", "ret", "udf") or mn.startswith("b.") or mn in ("cbz", "cbnz", "tbz", "tbnz"):
+            if ins.address + 4 < end:
+                starts.add(ins.address + 4)
+            t = em.branch_target(ins)
+            if t is not None and st <= t < end:
+                starts.add(t)
+    blocks = sorted(x for x in starts if st <= x < end and x % 4 == 0)
+    if len(blocks) > 20000:
+        em.emit_function(Function(st, end, []))
+        funcs.append(st)
+        return
+    idx = 0
+    n = len(insns)
+    for k, a in enumerate(blocks):
+        b = blocks[k + 1] if k + 1 < len(blocks) else end
+        while idx < n and insns[idx].address < a:
+            idx += 1
+        j = idx
+        while j < n and insns[j].address < b:
+            j += 1
+        seg = insns[idx:j]
+        if seg:
+            em.emit_function(Function(a, b, seg))
+            funcs.append(a)
+
+
+def lift_module(module: str, base: int, image: bytes, starts: list[int], text_end: int,
+                limit: int | None = None, only: int | None = None,
+                start_index: int = 0, max_primary: int | None = None) -> tuple[str, list[int], int]:
+    em = Emitter(module, base, image, set(starts), text_end)
+    funcs: list[int] = []
+    i = start_index
+    done = 0
+    while i < len(starts):
+        st = starts[i]
+        if only is not None and st != only:
+            i += 1
+            continue
+        end = starts[i + 1] if i + 1 < len(starts) else text_end
+        _emit_range(em, st, end, funcs)
+        i += 1
+        done += 1
+        if only is not None:
+            break
+        if limit is not None and done >= limit:
+            break
+        if max_primary is not None and done >= max_primary:
             break
     body = "\n".join(em.out)
-    return body, funcs
+    return body, funcs, i

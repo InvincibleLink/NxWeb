@@ -171,6 +171,41 @@ static inline uint64_t nx_smulh64(uint64_t a, uint64_t b) {
   return (uint64_t)(((__int128)(int64_t)a * (__int128)(int64_t)b) >> 64);
 }
 
+static inline uint64_t nx_excl_load(Ctx *c, uint64_t a, int size) {
+  uint64_t v;
+  switch (size) {
+    case 1: v = nx_ld8(c, a); break;
+    case 2: v = nx_ld16(c, a); break;
+    case 4: v = nx_ld32(c, a); break;
+    default: v = nx_ld64(c, a); break;
+  }
+  c->excl_addr = a; c->excl_size = size; c->excl_val = v;
+  return v;
+}
+
+static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
+  if (c->excl_addr != a || c->excl_size != size) return 1;
+  uint64_t p = nx_g2p(a, (size_t)size, c->pc);
+  int ok = 0;
+  if (size == 4) {
+    uint32_t expected = (uint32_t)c->excl_val, desired = (uint32_t)v;
+    ok = __atomic_compare_exchange_n((uint32_t *)(nx_mem + p), &expected, desired, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  } else if (size == 8) {
+    uint64_t expected = c->excl_val, desired = v;
+    ok = __atomic_compare_exchange_n((uint64_t *)(nx_mem + p), &expected, desired, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  } else if (size == 1) {
+    ok = (nx_ld8(c, a) == (uint8_t)c->excl_val);
+    if (ok) nx_st8(c, a, (uint8_t)v);
+  } else {
+    ok = (nx_ld16(c, a) == (uint16_t)c->excl_val);
+    if (ok) nx_st16(c, a, (uint16_t)v);
+  }
+  if (ok) c->excl_addr = ~0ull;
+  return ok ? 0 : 1;
+}
+
 // Scalar FP helpers.
 static inline float nx_fadd_s(float a, float b) { return a + b; }
 static inline double nx_fadd_d(double a, double b) { return a + b; }

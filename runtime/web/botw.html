@@ -11,7 +11,7 @@ const logs = [];
 console.log('phase: start');
 const push = (s) => { logs.push(String(s)); console.log(String(s)); document.getElementById('log').textContent = logs.join('\n'); };
 try {
-  const { default: createNxBotw } = await import('/build/wasm/botw_sdk.js');
+  const { default: createNxBotw } = await import('/build/wasm/botw_main.js');
   console.log('phase: imported');
   const m = await createNxBotw({ locateFile: (p) => '/build/wasm/' + p, print: push, printErr: push, onAbort: (w) => push('ABORT: ' + w) });
   console.log('phase: instantiated');

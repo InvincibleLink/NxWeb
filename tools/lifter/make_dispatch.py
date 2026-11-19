@@ -27,7 +27,7 @@ def main() -> int:
             entries.append((base + off, f"fn_{mod}_{off:x}"))
     entries.sort()
 
-    lines = ['#include "cpu.h"', '#include "loader.h"', ""]
+    lines = ['#include "cpu.h"', '#include "loader.h"', '#include <stdio.h>', ""]
     for mod, info in by_mod.items():
         lines.append(f"/* {mod}: {info['count']} functions at base {info['base']:#x} */")
     for _, name in entries:
@@ -49,7 +49,10 @@ def main() -> int:
     lines += [
         "};",
         "",
+        "static int nx_nnmain_logged;",
         "void nx_dispatch(Ctx *c, uint64_t a) {",
+        "  if (a == 0x01e53710ull && !nx_nnmain_logged) { nx_nnmain_logged = 1;",
+        '    fprintf(stderr, "[boot] nnMain reached (guest pc=%#llx)\\n", (unsigned long long)c->pc); }',
         "  size_t lo = 0, hi = sizeof(nx_ents) / sizeof(nx_ents[0]);",
         "  while (lo < hi) {",
         "    size_t m = (lo + hi) / 2;",

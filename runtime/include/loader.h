@@ -38,3 +38,5 @@ int nx_loader_init(const char *data_dir);
 uint64_t nx_module_base(const char *name);
 uint64_t nx_symbol_addr(const char *symbol);
 void nx_loader_report(void);
+void nx_run_init_arrays(void *ctx);
+void nx_run_fini_arrays(void *ctx);

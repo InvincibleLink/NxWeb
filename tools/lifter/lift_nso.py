@@ -42,16 +42,19 @@ def main() -> int:
             count = args.chunk_size
             if args.limit is not None:
                 count = min(count, args.limit - len(all_lifted))
-            body, lifted = lift_module(args.module, base, n.image, starts, n.text_end,
-                                       limit=count, start_index=idx)
+            before = idx
+            body, lifted, nxt = lift_module(args.module, base, n.image, starts, n.text_end,
+                                            start_index=idx, max_primary=count)
             if not lifted:
                 break
             part = args.out_dir / f"part_{part_no:04d}.c"
             part.write_text('#include "cpu.h"\n#include "nx_ops.h"\n\n' + body)
             parts.append(str(part))
             all_lifted.extend(lifted)
-            idx = starts.index(lifted[-1]) + 1
+            idx = nxt
             part_no += 1
+            if idx <= before:
+                break
         manifest = {"module": args.module, "base": base, "text_end": n.text_end,
                     "functions_total": len(starts), "functions_lifted": len(all_lifted),
                     "functions": all_lifted, "parts": parts}
@@ -62,7 +65,7 @@ def main() -> int:
         return 0
     if not args.out:
         raise SystemExit("--out is required unless --out-dir is used")
-    body, lifted = lift_module(args.module, base, n.image, starts, n.text_end,
+    body, lifted, _ = lift_module(args.module, base, n.image, starts, n.text_end,
                                limit=args.limit, only=args.function)
     out = []
     out.append('#include "cpu.h"')

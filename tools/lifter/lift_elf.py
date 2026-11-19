@@ -43,7 +43,7 @@ def main() -> int:
     starts = sorted(set(starts))
     names = {a: n for a, n, _ in funcs}
 
-    body, lifted = lift_module("t", 0, image, starts, len(image),
+    body, lifted, _ = lift_module("t", 0, image, starts, len(image),
                                only=args.function)
     out = []
     out.append('#include "cpu.h"')

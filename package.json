@@ -14,5 +14,8 @@
   },
   "devDependencies": {
     "@playwright/test": "latest"
+  },
+  "dependencies": {
+    "wabt": "^1.0.39"
   }
 }

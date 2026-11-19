@@ -1,6 +1,9 @@
 // wasm boot entry: guest memory, loader, SVC/HLE stubs, entry into nn::init::Start.
 #include "cpu.h"
 #include "loader.h"
+#include "ipc.h"
+#include <pthread.h>
+#include <unistd.h>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -11,9 +14,63 @@
 static Ctx g;
 static char g_status[4096];
 
+#define MAX_GT 64
+typedef struct {
+  int used, started, finished;
+  pthread_t pt;
+  uint64_t entry, arg, sp;
+  Ctx ctx;
+} GuestThread;
+static GuestThread gthreads[MAX_GT];
+static uint64_t g_tls_next = 0x0E001000ull;
+
+static void *guest_thread_main(void *p) {
+  GuestThread *t = p;
+  memset(&t->ctx, 0, sizeof t->ctx);
+  t->ctx.sp = t->sp;
+  t->ctx.x[0] = t->arg;
+  uint64_t tls = __atomic_fetch_add(&g_tls_next, 0x1000, __ATOMIC_RELAXED);
+  if (tls + 0x1000 < nx_mem_size) memset(nx_mem + tls, 0, 0x1000);
+  t->ctx.tpidr_el0 = tls;
+  t->ctx.tpidrro_el0 = tls;
+  nx_dispatch(&t->ctx, t->entry);
+  t->finished = 1;
+  return NULL;
+}
+
+static int thread_create(uint64_t entry, uint64_t arg, uint64_t sp) {
+  for (int i = 0; i < MAX_GT; i++) {
+    if (!gthreads[i].used) {
+      gthreads[i].used = 1; gthreads[i].started = 0; gthreads[i].finished = 0;
+      gthreads[i].entry = entry; gthreads[i].arg = arg; gthreads[i].sp = sp;
+      return 0x1000 + i;
+    }
+  }
+  return 0;
+}
+static int thread_start(uint32_t h) {
+  int i = (int)(h - 0x1000);
+  if (i < 0 || i >= MAX_GT || !gthreads[i].used) return -1;
+  if (gthreads[i].started) return 0;
+  gthreads[i].started = 1;
+  return pthread_create(&gthreads[i].pt, NULL, guest_thread_main, &gthreads[i]);
+}
+static void thread_wait(uint32_t h) {
+  int i = (int)(h - 0x1000);
+  if (i >= 0 && i < MAX_GT && gthreads[i].used && gthreads[i].started)
+    pthread_join(gthreads[i].pt, NULL);
+}
+static void thread_close(uint32_t h) {
+  int i = (int)(h - 0x1000);
+  if (i >= 0 && i < MAX_GT && gthreads[i].used) {
+    thread_wait(h);
+    gthreads[i].used = 0;
+  }
+}
+
 void nx_cb_ready(Ctx *c) { (void)c; }
-void nx_cb_inits(Ctx *c) { (void)c; }
-void nx_cb_finis(Ctx *c) { (void)c; }
+void nx_cb_inits(Ctx *c) { nx_run_init_arrays(c); }
+void nx_cb_finis(Ctx *c) { nx_run_fini_arrays(c); }
 
 void nx_hle_unresolved(Ctx *c, uint64_t addr) {
   static unsigned count;
@@ -35,6 +92,7 @@ static void guest_str(char *dst, size_t cap, uint64_t addr, uint64_t maxlen) {
 }
 
 void nx_svc(Ctx *c, uint32_t imm) {
+  if (nx_ipc_svc(c, imm, c->x)) return;
   static unsigned seen[0x100];
   static uint32_t next_handle = 0x100;
   uint64_t x0 = c->x[0], x1 = c->x[1], x2 = c->x[2], x3 = c->x[3];
@@ -54,9 +112,11 @@ void nx_svc(Ctx *c, uint32_t imm) {
       c->x[0] = 0; c->x[1] = 0; break;
     }
     case 0x07: fprintf(stderr, "[svc] ExitProcess\n"); abort(); break;
-    case 0x08: /* CreateThread(out, entry, arg, stack, prio, mask) */
-      c->x[0] = 0; c->x[1] = next_handle++; break;
-    case 0x09: c->x[0] = 0; break;      /* StartThread */
+    case 0x08: { /* CreateThread(out, entry, arg, stacktop, prio, mask) */
+      int h = thread_create(x1, x2, x3);
+      c->x[0] = h ? 0 : 0xd01; c->x[1] = (uint64_t)h; break;
+    }
+    case 0x09: c->x[0] = thread_start((uint32_t)x0) == 0 ? 0 : 0xd01; break;
     case 0x0a: fprintf(stderr, "[svc] ExitThread\n"); break;
     case 0x0b: c->x[0] = 0; break;      /* SleepThread */
     case 0x0c: c->x[0] = 0; c->x[1] = 44; break;
@@ -64,41 +124,40 @@ void nx_svc(Ctx *c, uint32_t imm) {
     case 0x10: c->x[0] = 0; break;
     case 0x11: case 0x12: c->x[0] = 0; break;
     case 0x13: case 0x14: c->x[0] = 0; break;
-    case 0x18: c->x[0] = 0; break;      /* WaitSynchronization */
+    case 0x15: c->x[0] = 0; break;
+    case 0x16: thread_close((uint32_t)x0); c->x[0] = 0; break;
+    case 0x18: thread_wait((uint32_t)x0); c->x[0] = 0; break;
     case 0x1a: c->x[0] = 0; break;      /* ArbitrateLock */
     case 0x1b: c->x[0] = 0; break;
     case 0x1e: c->x[0] = nx_read_counter(); break;
-    case 0x1f: {                        /* ConnectToNamedPort */
-      char name[64]; guest_str(name, sizeof name, x1, 64);
-      fprintf(stderr, "[svc] ConnectToNamedPort %s\n", name);
-      c->x[0] = 0; c->x[1] = next_handle++; break;
-    }
-    case 0x21: case 0x22: case 0x23: {  /* SendSyncRequest */
-      uint64_t tls = c->tpidrro_el0;
-      fprintf(stderr, "[ipc] SendSyncRequest handle=%#x tls=%#llx\n",
-              (unsigned)x0, (unsigned long long)tls);
-      for (int base = 0; base <= 0x180; base += 0x180) {
-        uint64_t a = tls + (uint64_t)base;
-        if (!tls || a + 64 > nx_mem_size) continue;
-        uint32_t *m = (uint32_t *)(nx_mem + a);
-        fprintf(stderr, "[ipc] +%#x:", base);
-        for (int i = 0; i < 16; i++) fprintf(stderr, " %08x", m[i]);
-        fprintf(stderr, "  | ");
-        for (int i = 0; i < 64; i++) {
-          char ch = (char)((const uint8_t *)m)[i];
-          fputc(ch >= 32 && ch < 127 ? ch : '.', stderr);
-        }
-        fputc('\n', stderr);
-      }
-      c->x[0] = 0; break;
-    }
     case 0x24: c->x[0] = 0; c->x[1] = 1; break;
-    case 0x25: c->x[0] = 0; c->x[1] = 1; break;
+    case 0x25: c->x[0] = 0; c->x[1] = (uint64_t)(uintptr_t)pthread_self(); break;
     case 0x26: {                        /* Break */
       uint32_t reason = 0;
       if (x1 && x2 >= 4 && x1 + 4 <= nx_mem_size) memcpy(&reason, nx_mem + x1, 4);
-      fprintf(stderr, "[svc] Break reason=%#llx result=%#x pc=%#llx — SDK assert (unimplemented service reply)\n",
-              (unsigned long long)x0, reason, (unsigned long long)c->pc);
+      fprintf(stderr, "[svc] regs at Break: x0=%#llx x1=%#llx x2=%#llx x3=%#llx x19=%#llx x20=%#llx x21=%#llx x22=%#llx\n",
+              (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+              (unsigned long long)c->x[3], (unsigned long long)c->x[19], (unsigned long long)c->x[20],
+              (unsigned long long)c->x[21], (unsigned long long)c->x[22]);
+      fprintf(stderr, "[svc] Break reason=%#llx result=%#x pc=%#llx lr=%#llx fp=%#llx — SDK assert (unimplemented service reply)\n",
+              (unsigned long long)x0, reason, (unsigned long long)c->pc,
+              (unsigned long long)c->x[30], (unsigned long long)c->x[29]);
+      { uint64_t fp = c->x[29];
+        for (int i = 0; i < 8 && fp && fp + 16 <= nx_mem_size; i++) {
+          uint64_t prev, ret;
+          memcpy(&prev, nx_mem + fp, 8); memcpy(&ret, nx_mem + fp + 8, 8);
+          uint32_t w8 = 0, w0 = 0, w10 = 0, w18 = 0;
+          if (fp >= 8 && fp + 0x18 <= nx_mem_size) {
+            memcpy(&w8,  nx_mem + fp - 8, 4);
+            memcpy(&w0,  nx_mem + fp, 4);
+            memcpy(&w10, nx_mem + fp + 8, 4);
+            memcpy(&w18, nx_mem + fp + 0x10, 4);
+          }
+          fprintf(stderr, "[svc]   frame[%d] fp=%#llx ret=%#llx stack=%08x %08x %08x %08x\n", i,
+                  (unsigned long long)fp, (unsigned long long)ret, w8, w0, w10, w18);
+          if (prev <= fp) break;
+          fp = prev;
+        } }
       if (!(x0 & 0x80000000ull)) abort();
       c->x[0] = 0; break;
     }
@@ -158,6 +217,7 @@ int nx_boot(const char *data_dir) {
   g_status[0] = 0;
   fprintf(stderr, "[boot] data=%s\n", data_dir);
   if (nx_mem_init(3250ull << 20) != 0) { append("memory-init-failed"); return -1; }
+  nx_ipc_init();
   int rc = nx_loader_init(data_dir);
   if (rc != 0) { snprintf(g_status, sizeof g_status, "loader-failed:%d", rc); return rc; }
   nx_loader_report();

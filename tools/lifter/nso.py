@@ -97,12 +97,27 @@ def func_starts(img: bytes, text_end: int) -> list[int]:
 
 
 def add_call_targets(img: bytes, text_end: int, starts: list[int]) -> list[int]:
-    """Add direct BL targets that eh_frame does not list (PLT stubs, leaf asm)."""
+    """Add the targets the AOT table needs beyond eh_frame functions.
+
+    Keep eh_frame functions intact (intra-function branches become gotos).
+    Add: every BL target (local subroutines), and any branch target outside
+    every eh_frame function (PLT stubs, jump-table tails in gaps).
+    """
+    import bisect
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+    primary = sorted(starts)
     md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
     md.detail = True
     md.skipdata = True
-    out = set(starts)
+    out = set(primary)
+
+    def primary_of(t: int):
+        i = bisect.bisect_right(primary, t) - 1
+        if i < 0:
+            return (0, 0)
+        end = primary[i + 1] if i + 1 < len(primary) else text_end
+        return (primary[i], end)
+
     for ins in md.disasm(img[:text_end], 0):
         mn = ins.mnemonic
         if not (mn in ("b", "bl", "cbz", "cbnz", "tbz", "tbnz") or mn.startswith("b.")):
@@ -111,11 +126,13 @@ def add_call_targets(img: bytes, text_end: int, starts: list[int]) -> list[int]:
         t = None
         if mn in ("tbz", "tbnz") and len(ops) >= 3:
             t = ops[2].imm
-        elif ops and ops[-1].type == 2 and (mn in ("b", "bl") or mn.startswith("b.") or mn in ("cbz", "cbnz")):
+        elif ops and ops[-1].type == 2:
             t = ops[-1].imm
-        if t is not None:
-            if 0 < t < text_end and t % 4 == 0:
-                out.add(t)
+        if t is None or not (0 < t < text_end and t % 4 == 0):
+            continue
+        src_start, src_end = primary_of(ins.address)
+        if mn == "bl" or not (src_start <= t < src_end):
+            out.add(t)
     return sorted(out)
 
 

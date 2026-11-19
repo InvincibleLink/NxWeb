@@ -14,6 +14,8 @@ test('R3: BOTW sdk module enters nn::init::Start in wasm', async ({ page }) => {
   expect(logs).toContain('[loader] entry');
   // R3 milestone: sdk executes, SVCs dispatch, and the SDK reaches the service
   // manager connection. The guest Break is the next blocker (real sm IPC / HLE).
-  expect(logs).toContain('ConnectToNamedPort sm:');
-  expect(logs).toContain('[svc] Break');
+  expect(logs).toContain('ConnectToNamedPort');
+  expect(logs).toContain('sm: Initialize');
+  expect(logs).toContain('GetServiceHandle(\"appletOE\")');
+  expect(logs).toContain('[ipc] appletOE');
 });
