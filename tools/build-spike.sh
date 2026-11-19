@@ -22,7 +22,7 @@ emcc tests/spikes/spike.c \
   -sEXPORT_NAME=createNxSpike \
   -sENVIRONMENT=web,worker \
   -sEXPORTED_FUNCTIONS=_spike_run,_spike_triangle_data,_spike_triangle_floats \
-  -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString \
+  -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString,HEAPF32 \
   -o build/spike/spike.js
 
 echo "built: build/spike/spike.js / spike.wasm"

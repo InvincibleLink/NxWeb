@@ -55,6 +55,9 @@ function parseRange(value, size) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host}`);
+    if (url.pathname === '/favicon.ico') {
+      res.writeHead(204, headers()); return res.end();
+    }
     if (url.pathname === '/health') {
       res.writeHead(200, headers({ 'Content-Type': 'text/plain' }));
       return res.end('ok');

@@ -15,9 +15,9 @@ test('R0 go/no-go: COOP/COEP, SIMD, pthreads, 4 GB memory, WebGPU', async ({ pag
 
   expect(isolated, 'COOP/COEP must enable crossOriginIsolated').toBe(true);
   expect(result.spikeA, 'spike A ran').toBeTruthy();
-  expect(result.spikeA.simd_ok, 'wasm SIMD').toBe(true);
+  expect(result.spikeA.simd_ok, 'wasm SIMD').toBe(1);
   expect(result.spikeA.pthreads, 'wasm pthreads compiled in').toBe(1);
-  expect(result.spikeA.threads_ok, '4 pthreads shared-memory increment').toBe(true);
+  expect(result.spikeA.threads_ok, '4 pthreads shared-memory increment').toBe(1);
   expect(result.spikeA.malloc_mb, 'single allocation should reach the BOTW pool').toBeGreaterThanOrEqual(3000);
   await test.info().annotations.push({ type: 'memory', description: `${result.spikeA.malloc_mb} MiB` });
   if (result.spikeA.malloc_mb < 3250) {

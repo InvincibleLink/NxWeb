@@ -13,20 +13,66 @@ prove (1) 3.5 GB wasm memory + pthreads + SIMD, (2) WebGPU rendering, (3) Playwr
 self-test under COOP/COEP; commit `r0-bootstrap`.
 
 **Completed:**
-- [ ] git init + scaffold
-- [ ] toolchain install (pinned)
-- [ ] COOP/COEP + Range dev server
-- [ ] spike A: memory/threads/SIMD
-- [ ] spike B: WebGPU from wasm
-- [ ] spike C: Playwright e2e
-- [ ] VS Code tasks
-- [ ] docs + upstream pins
+- [x] git init + scaffold
+- [x] toolchain install (Emscripten 7.0.0 via emsdk; Python capstone/lz4/pyelftools; naga; Playwright/npm)
+- [x] COOP/COEP + HTTP Range dev server
+- [x] **spike A**: 3,250 MiB single allocation, 4 pthreads (sum 1,000,000), wasm SIMD, SharedArrayBuffer
+- [x] **spike B**: WebGPU triangle, 21,504 lit pixels, vertex data authored in wasm (`source=wasm`)
+- [x] **spike C**: Playwright Chromium e2e, screenshots, console/page error capture
+- [x] VS Code tasks (bootstrap/build/serve/test/Simple Browser)
+- [x] docs + upstream pins
 
 **Not completed:** —
+- CMake/Ninja not yet reinstalled from pip (R3 build uses emcc directly; install before CMake).
+- Unicorn not installed yet (needed for broad differential fuzzing in R2).
+- Simple Browser URI task is unverified (Playwright is the automated driver).
 
-**Next goal:** R1 — import/verify BOTW artifacts, parse modules, RomFS bridge.
+**Next goal:** finish R1 (loader model), R2 (lifter gates), R3 (wasm loader + first guest code).
 
-**Evidence:** —
+**Evidence:** `npx playwright test` (3 specs pass), `docs/versions.lock`,
+`build/spike/*`, commit `r0-bootstrap` tag.
+
+---
+
+## R1 — Data & loader model (mostly complete)
+
+**Completed:**
+- [x] `tools/import_botw.py`: verified ExeFS SHA-256 against `expected-v1.6.0.json`; linked 15.13 GB RomFS, ELF, fonts.
+- [x] Module facts: main/sdk/subsdk0 images, 119,322 eh_frame functions (`docs/botw-1.6.0.md`).
+- [x] RomFS index + blocking Range bridge in a worker; SHA-256 verified for 3 files (`r1.spec.mjs`).
+- [x] `tools/lifter/loader_model.py`: 262,803 relocations modeled; only **22 unresolved** imports (glslc*, `nnosGetDefaultUserExceptionStackForApplication`, linker `__rel_dyn_*`).
+- [x] `runtime/src/loader.c`: maps raw NSO images at 0x01000000/0x04000000/0x05000000, applies 262,781 relocations (7,953 cross-module), stubs 22 imports, finds entry `sdk+0x296c50` and `nnMain`.
+
+**Not completed:**
+- [ ] Runtime table fetch through the wasm VFS (native file I/O only).
+- [ ] Loader integration test inside wasm.
+
+**Next goal:** R2/R3.
+
+**Evidence:** `./build/test_loader`, `build/loader-model.json`, `r1.spec.mjs`.
+
+---
+
+## R2 — Lifter core (substantial progress)
+
+**Completed:**
+- [x] AArch64→C emitter for integer/branch/load-store/call/ret/SVC/FP/SIMD/bitfield/exclusives/ccmp.
+- [x] Differential gates: **19/19** integer/control-flow fixture, **20/20** scalar FP fixture.
+- [x] Instruction coverage: **99.97%** of BOTW `main` (8,691,224 / 8,693,481; 2,257 rare SIMD/`.byte`).
+- [x] 5,000 BOTW functions lift to 25 MB C and pass `clang -fsyntax-only`.
+- [x] `fxm`/labels/tbz targets/dispatch table; `lift_nso.py`, `lift_elf.py`, `coverage.py`.
+
+**Not completed:**
+- [ ] Unicorn differential fuzzing (install `unicorn`).
+- [ ] Atomics/exclusive correctness tests (current exclusives are plain loads/stores).
+- [ ] Full-module lift + wasm compile (R3).
+- [ ] Rare SIMD (`mvn`, `usra`, `cmeq`, multi-register `ld1/st1`, `fmaxp`).
+
+**Next goal:** wasm build of lifted code; run guest fixtures in browser.
+
+**Evidence:** `tests/differential/test_arith.py`, `test_fp.py`, `coverage.py` output.
+
+---
 
 ---
 

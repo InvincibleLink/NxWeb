@@ -1,0 +1,11 @@
+# Resolved 2026-11-19T16:30:45Z
+emcc=emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 7.0.0 (777e6e5db7b4990bcaeb1b9998ed642cc84e6629)
+node=v26.0.0
+npm=11.12.1
+python=Python 3.12.1
+capstone=5.0.7
+unicorn=not-installed-yet
+naga=30.0.2
+dotnet=10.0.403
+cargo=cargo 1.99.1 (5f94df478 2026-08-27)
+chrome=Google Chrome 157.0.8103.79 

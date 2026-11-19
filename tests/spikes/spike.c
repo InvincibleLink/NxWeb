@@ -1,5 +1,6 @@
 // R0 spike: prove wasm SIMD, pthreads/SharedArrayBuffer and a large linear memory.
 #include <emscripten.h>
+#include <emscripten/heap.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
