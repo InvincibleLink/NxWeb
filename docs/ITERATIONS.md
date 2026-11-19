@@ -85,6 +85,10 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - [x] Block-level AOT for large functions (one C function per basic block) to keep wasm locals under the engine limit; full build is 551 MB wasm / ~800k functions and **loads in Chrome**.
 - [x] Boot sequence now: `nn::init::Start` → SVCs → sm Initialize → GetServiceHandle(lm/apm/appletOE) → appletOE control/request handling.
 
+**Findings:**
+- `loader_ready` must **not** run module constructors: doing so faults in the first main init-array entry before the SDK is ready. The `module_inits` callback (later in `nn::init::Start`) is the correct place; it has not been reached yet.
+- appletOE type-6 requests carry a 16-byte CMIF context (SFCI at `+0x30`); responses now mirror it. This fixed the previous `0x1a80a` parse error.
+
 **Current blocker:**
 - After the appletOE application-proxy response, the SDK calls a **null guest function pointer** at `sdk+0x54c48` (fault addr 0). The proxy object needs a real host-side implementation (vtable/session ABI), not a generic IPC session. Next: implement the applet proxy and stop returning generic sessions; port `applet`/`oe` HLE from the reference `applet_host.c`/`services.c`.
 
