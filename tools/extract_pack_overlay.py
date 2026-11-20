@@ -5,10 +5,9 @@ BOTW 1.6.0 keeps some independently-addressable archives (System/GSys/…,
 System/KSys/U-King…, and the Agl archive) inside Pack/Bootup*.pack.  The game
 also probes them as standalone RomFS files; when the dump's file table does not
 list them the probes fail and boot stops at resource registration.  Extract the
-members, decompress them (pack members use a Yaz0 variant: bit 1 = literal,
-0 = back-reference, and the extended-length byte follows the low offset byte),
-and write them to build/botw-fs/overlay.bin plus an overlay-index.json.  The
-index compiler folds these entries into romfs-index.bin with bit 63 set; the
+members as stored (the payload is Yaz0-compressed and the game decompresses it
+itself) and write them to build/botw-fs/overlay.bin plus an overlay-index.json.
+The index compiler folds these entries into romfs-index.bin with bit 63 set; the
 runtime serves them from overlay.bin.
 
 Only local game data is read; nothing derived is committed.
@@ -25,42 +24,6 @@ ROMFS_BIN = ROOT / "data" / "botw160" / "romfs" / "romfs.bin"
 OUT_DIR = ROOT / "build" / "botw-fs"
 OUT_BIN = OUT_DIR / "overlay.bin"
 OUT_INDEX = OUT_DIR / "overlay-index.json"
-
-
-def yaz0(data: bytes) -> bytes:
-    if data[:4] != b"Yaz0":
-        return data
-    size = struct.unpack_from(">I", data, 4)[0]
-    out = bytearray()
-    i = 0x10
-    while len(out) < size:
-        ctl = data[i]
-        i += 1
-        for bit in range(7, -1, -1):
-            if len(out) >= size:
-                break
-            if (ctl >> bit) & 1:
-                out.append(data[i])
-                i += 1
-            else:
-                b1 = data[i]
-                i += 1
-                n = b1 >> 4
-                if n == 0:
-                    lo = data[i]
-                    i += 1
-                    n = data[i] + 0x12
-                    i += 1
-                else:
-                    n += 2
-                    lo = data[i]
-                    i += 1
-                off = ((b1 & 0xF) << 8 | lo) + 1
-                if off > len(out):
-                    raise ValueError("bad Yaz0 back-reference")
-                for _ in range(n):
-                    out.append(out[-off])
-    return bytes(out)
 
 
 def parse_sarc(b: bytes):
@@ -113,14 +76,12 @@ def main() -> int:
                 if name in files or name in seen:
                     continue
                 seen.add(name)
-                try:
-                    dec = yaz0(raw)
-                except ValueError as exc:
-                    print(f"skip {name}: {exc}")
-                    continue
+                # Serve the member exactly as stored (Yaz0-compressed): the game
+                # reads the Yaz0 header from .ssarc files and decompresses them
+                # itself, as it does for the standalone RomFS archives.
                 off = sum(len(x) for x in blobs)
-                blobs.append(dec)
-                entries.append({"path": name, "offset": off, "size": len(dec)})
+                blobs.append(raw)
+                entries.append({"path": name, "offset": off, "size": len(raw)})
         OUT_BIN.write_bytes(b"".join(blobs))
         OUT_INDEX.write_text(json.dumps(entries, indent=1))
         print(f"{OUT_BIN}: {len(blobs)} members, {OUT_BIN.stat().st_size} bytes")

@@ -35,25 +35,33 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 - [x] **Platform-token alias**: the dump names the Agl archive `Nngfx_NX_NVN` while the game asks
   for `Nin_NX_NVN`; a RomFS alias matches directory + base + suffix across the token.
 - [x] **Local pack overlay** (`tools/extract_pack_overlay.py`): BOTW keeps GSys/KSys/Agl archives
-  inside `Pack/Bootup_Graphics.pack` (standard SARC with a Yaz0 variant: bit 1 = literal, and the
-  extended-length byte follows the low offset byte). Three members (12.3 MB) are extracted into
-  `build/botw-fs/overlay.bin`, indexed with bit 63 set and served synchronously from the
-  preloaded overlay. The game now opens and header-reads all three archives.
-- [x] Resource-archive file I/O no longer fails; the remaining fault is purely the interface
-  lifecycle below.
+  inside `Pack/Bootup_Graphics.pack` (standard SARC). The three members (2.8 MB) are served exactly
+  as stored — they are Yaz0 streams and the game decompresses `.ssarc` itself — extracted into
+  `build/botw-fs/overlay.bin`, indexed with bit 63 set and served synchronously from the preloaded
+  overlay. The game now opens and header-reads all three archives.
+- [x] Traced the resource interface factory (`0x282d1f0` → `0x2c81da0`): for each archive it
+  returns 0. The loader's virtual reader (`0x2c83320`) reports `0x800017b8`; the factory's
+  error path (`0x2c89078`, status 9) then returns 0 and the caller stores that null into the
+  graphics singleton. The failing state object lives on the stack (`0x9ef4bf8`) and its path
+  field correctly names `System/Agl|GSys|KSys/...`; only the 16-byte file header is read.
+- [x] Reattaching the detached wrapper implementation and invalidating the dead service-manager
+  cache were both tested and do not change the factory result; the failure is inside the game's
+  archive reader, not the stale cache.
 
 **Not completed / blockers:**
-- The resource-archive wrapper (`0x9781e960`, `sm+0x9c06f0`) is finalised by the game:
-  `0x2c81820` moves its implementation (`0x32507438`) into the service manager and clears
-  `wrapper+0x10`. The cached path in `0x2c81da0` (`0x2c81f3c`) then dereferences
-  `wrapper+0x10` without a null check, skips two RPCs, and `0x2c87250` returns the
-  uninitialised stack object `0xbeef2929beef2929`; the caller stores it in the graphics
-  singleton and faults at `0x2514e6c`.
-- Re-attaching the detached implementation from the sm registry was tested and is not enough:
-  `[impl+0x38]` is itself null, so this is a real provider/lifecycle gap, not just a lost link.
+- The resource interface factory fails before creating an interface: its loader virtual method
+  `0x2c83320` returns `0x800017b8`, the state machine sets status 9 at `0x2c89078`, and
+  `0x2c81da0` returns 0. `0x282d1f0` therefore returns 0, the caller stores null into the
+  graphics singleton, and a later indirect call reads the poison word at guest address `0x30`
+  (`0xbeef2929beef2929`) and faults at `0x2514e6c`.
+- Reattaching the detached wrapper implementation, invalidating the dead `sm+0x9c06f0` cache,
+  and serving the archives decompressed or as raw Yaz0 were all tested; the reader fails the
+  same way, so the next step is to decode `0x800017b8` / the `0x2c83320` virtual reader contract
+  (it reads only the 16-byte archive header and rejects the archive).
 
-**Next goal:** A8 — restore/re-establish the resource-archive implementation (or correct the
-cache-hit path) so `0x2c87250` completes with a real object; then A7 (full resource registration).
+**Next goal:** A8/A9 — identify the reader error `0x800017b8` (file/stream semantics or archive
+header format expected by `0x2c83320`) and make interface creation return a heap object; then A7
+(full resource registration).
 
 **Evidence:** `npx playwright test tests/browser/r4.spec.mjs` (milestones: nnMain, NVN device
 integers 0x35/0x137, arena), `[tls]`/`[cfg]` traces during bring-up, `build/wasm/botw_main.wasm`.
