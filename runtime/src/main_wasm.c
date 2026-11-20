@@ -424,12 +424,18 @@ void nx_svc(Ctx *c, uint32_t imm) {
     case 0x13: case 0x14: c->x[0] = 0; break;
     case 0x15: c->x[0] = 0; break;
     case 0x16: thread_close((uint32_t)x0); c->x[0] = 0; break;
-    case 0x18: {
+    case 0x18: { /* WaitSynchronization(out_index, handle, timeout) */
+      uint64_t out = c->x[0], handle = c->x[1];
       static unsigned wc;
-      if (wc++ < 0)
+      if (wc++ < 40)
         fprintf(stderr, "[sync] WaitSynchronization tid=%p handle=%#llx timeout=%#llx\n",
-                (void *)(uintptr_t)pthread_self(), (unsigned long long)x0, (unsigned long long)x1);
-      thread_wait((uint32_t)x0); c->x[0] = 0; break;
+                (void *)(uintptr_t)pthread_self(), (unsigned long long)handle,
+                (unsigned long long)c->x[2]);
+      /* Event/mutex handles are not modeled yet: report signaled without joining
+         (a join would deadlock against the guest's own workers). */
+      (void)handle;
+      if (out && out + 4 <= nx_mem_size) nx_st32(c, out, 0);
+      c->x[0] = 0; break;
     }
     case 0x1a: case 0x1b: case 0x1c: case 0x1d: {
       static unsigned sc;
