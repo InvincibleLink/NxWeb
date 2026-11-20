@@ -98,10 +98,17 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - Fixes that got here: pair base-overlap (ldp/stp with base==destination), exclusive monitors with `wzr`/`xzr`, `clz/cls`, atomic exclusives, symbol HLE overrides, heap/pool layout.
 
 **Current blocker:**
-- Thread synchronization: with 12 guest threads running, three remain blocked in
-  `svcWaitProcessWideKeyAtomic` and the main thread blocks in `svcWaitSynchronization`
-  (handle join). Next: match Horizon's condvar/mutex wake protocol exactly (and model
-  kernel event handles instead of folding them into thread joins).
+- A guest thread calls a null function pointer loaded from a container object
+  (`main+0x2c8b078`, `ldr x8,[x23]; ldr x8,[x8,#0x18]; blr x8` with a zero first
+  word). This appears under some schedules and is almost certainly an object the
+  applet/oe/IPC path should have created but our generic session replies leave zero.
+  The dispatcher now reports these distinctly as `null indirect call` (vs. a lifter
+  hole, `unlifted target`).
+- Three worker threads sit in `svcWaitProcessWideKeyAtomic` while the main thread
+  polls; event/mutex handles are not modeled, so `WaitSynchronization` reports
+  signaled without joining (joining deadlocked against the guest's own workers).
+- NVN device/window/queue initialization is reached; the frame loop
+  (acquire/submit/present) and WebGPU backend are the R5/R6 work.
 
 **R4 progress (2026-11-20, third milestone):**
 - [x] **Wasm tail calls**: every lifted tail dispatch is `musttail` (`return_call`);
