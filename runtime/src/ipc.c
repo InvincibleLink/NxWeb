@@ -293,7 +293,30 @@ static void fs_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
   rs->result = 0;
 }
 
+/* Applet/oe application-proxy service, v0: every command succeeds and returns a
+   fresh domain object id. That is the shape of the IApplicationProxy/…Getter
+   commands (out SharedPointer<Proxy>); value-returning calls see 1, buffers stay
+   zeroed. Commands are logged once so the typed object model can grow from the
+   real traffic once the game reaches appletOE. */
+static uint32_t g_applet_objects;
+static void applet_stub(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+  static char seen[64][20];
+  static unsigned nseen;
+  char key[20];
+  snprintf(key, sizeof key, "%s#%u", s->name, rq->cmd);
+  int known = 0;
+  for (unsigned i = 0; i < nseen; i++) if (!strcmp(seen[i], key)) { known = 1; break; }
+  if (!known && nseen < 64) {
+    snprintf(seen[nseen++], sizeof seen[0], "%s", key);
+    fprintf(stderr, "[applet] %s cmd %u -> object %u\n", s->name, rq->cmd, g_applet_objects + 1);
+  }
+  uint32_t id = ++g_applet_objects;
+  ipc_out(rs, &id, sizeof id);
+  rs->result = 0;
+}
+
 static IpcHandler handler_for(const char *name) {
+  if (!strncmp(name, "applet", 6)) return applet_stub;
   if (!strcmp(name, "sm:")) return sm_handler;
   if (!strcmp(name, "set") || !strcmp(name, "set:sys")) return set_handler;
   if (!strcmp(name, "fsp-srv") || !strncmp(name, "fs:", 3)) return fs_handler;
@@ -315,10 +338,6 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
       const void *p = ipc_arg(rq, 0, 8);
       if (p) memcpy(name, p, 8);
       fprintf(stderr, "[ipc] sm: GetServiceHandle(\"%s\")\n", name);
-      if (!strncmp(name, "applet", 6) || !strcmp(name, "am")) {
-        fprintf(stderr, "[ipc] sm: %s not registered (host has no applet service)\n", name);
-        rs->result = 0xe15; return;
-      }
       uint32_t h = nx_ipc_new_session(name, handler_for(name), NULL);
       if (h) { rs->move[rs->nmove++] = h; rs->result = 0; }
       else rs->result = 0xe01;

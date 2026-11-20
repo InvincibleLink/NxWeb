@@ -151,9 +151,13 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - [x] **sf/HIPC domain sessions ported** from the reference engine's hle_sf:
   session domain flag, `ConvertSessionToDomain` (object id 1),
   `DuplicateSession`, `QueryPointerBufferSize`, `CloneCurrentObject(Ex)`,
-  domain-header parsing with object-close, and zeroed domain responses. applet/am
-  service names are explicitly refused (sm ResultNotRegistered) until the proxy
-  object model is implemented.
+  domain-header parsing with object-close, and zeroed domain responses.
+- [x] **Applet/oe application-proxy service v0**: `applet*` services get a stub
+  handler that succeeds and returns a fresh domain object id for every command —
+  the shape of the `IApplicationProxy`/`I*Getter` object-returning calls; value
+  returns read 1 and buffers stay zeroed. Every (service, command) is logged once
+  so the typed proxy model can be grown from real traffic. (The boot does not
+  reach `appletOE` yet: the allocator/registry livelock comes first.)
 - [ ] Null indirect calls are logged and treated as a void no-op during bring-up
   (the previous hard abort hid later progress); this should disappear after the
   re-lift.
