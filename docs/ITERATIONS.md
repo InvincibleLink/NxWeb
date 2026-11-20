@@ -107,6 +107,10 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
   returned `0x97527e90`, and the resource map constructor at `main 0x225a550`
   published that pointer to `main data 0x3cbfc60` (traced: `[reg2] store
   x21=0x97527e90`). No host allocator surrogate is needed.
+- Attempted a dedicated SDK-block arena (`AllocateMemoryBlock` → `0xCD500000`,
+  outside the app pool) and a larger wasm arena; the former regressed into a
+  `memset` overrun from another object whose length field was bogus, so the SDK
+  path (block at `0x0A000000`) is kept for now — the installer works with it.
 - **New blocker:** the map object `0x97527e90` is then looked up by
   `main 0x22817f0` (call chain `nnMain → … → 0x2289d7c`), but the probe loop
   spins because the object's control words are still zero: capacity
