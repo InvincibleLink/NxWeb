@@ -89,12 +89,14 @@ class Function:
 
 
 class Emitter:
-    def __init__(self, module: str, base: int, image: bytes, starts: set[int], text_end: int):
+    def __init__(self, module: str, base: int, image: bytes, starts: set[int], text_end: int,
+                 jump_targets: list[int] | None = None):
         self.module = module
         self.base = base
         self.image = image
         self.starts = starts
         self.text_end = text_end
+        self.jump_targets = list(jump_targets) if jump_targets else []
         self.md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
         self.md.detail = True
         self.md.skipdata = True
@@ -224,9 +226,9 @@ class Emitter:
         else:
             self.set_pc(ins.address)
             if conditional:
-                self.w(f"if ({conditional}) {{ nx_dispatch(c, {self.base + target:#x}ull); return; }}")
+                self.w(f"if ({conditional}) {{ c->nx_next = {self.base + target:#x}ull; __attribute__((musttail)) return nx_dispatch(c); }}")
             else:
-                self.w(f"nx_dispatch(c, {self.base + target:#x}ull); return;")
+                self.w(f"c->nx_next = {self.base + target:#x}ull; __attribute__((musttail)) return nx_dispatch(c);")
                 self.terminated = True
 
     # ---------- memory ----------
@@ -972,14 +974,14 @@ class Emitter:
             self.set_pc(ins.address)
             self.w(f"nx_tick(c, {self.base + ins.address:#x}ull);")
             self.w(f"c->x[30] = {self.base + ins.address + 4:#x}ull;")
-            self.w(f"nx_dispatch(c, {self.base + ops[0].imm:#x}ull);")
+            self.w(f"c->nx_next = {self.base + ops[0].imm:#x}ull; nx_dispatch(c);")
             return
 
         if mn == "blr":
             self.set_pc(ins.address)
             self.w(f"nx_tick(c, {self.base + ins.address:#x}ull);")
             self.w(f"c->x[30] = {self.base + ins.address + 4:#x}ull;")
-            self.w(f"nx_dispatch(c, {self.rv(ins, ops[0])});")
+            self.w(f"c->nx_next = {self.rv(ins, ops[0])}; nx_dispatch(c);")
             return
 
         if mn == "br":
@@ -990,13 +992,12 @@ class Emitter:
                 self.indent += 1
                 for a in sorted(self.block_starts):
                     self.w(f"case {self.base + a:#x}ull: goto L_{a:x};")
-                self.w(f"default: nx_dispatch(c, {t}); return;")
+                self.w(f"default: c->nx_next = {t}; __attribute__((musttail)) return nx_dispatch(c);")
                 self.indent -= 1
                 self.w("}")
                 self.w("return;")
             else:
-                self.w(f"nx_dispatch(c, {t});")
-                self.w("return;")
+                self.w(f"c->nx_next = {t}; __attribute__((musttail)) return nx_dispatch(c);")
             self.terminated = True
             return
 
@@ -1367,7 +1368,7 @@ class Emitter:
         raise NotImplementedError(mn)
 
     # ---------- functions ----------
-    def emit_function(self, func: Function):
+    def emit_function(self, func: Function, extra_starts=()):
         self.fn_start, self.fn_end = func.start, func.end
         if not func.insns:
             self.w(f"void fn_{self.module}_{func.start:x}(Ctx *c) {{")
@@ -1387,6 +1388,9 @@ class Emitter:
                 t = self.branch_target(ins)
                 if t is not None and func.start <= t < func.end:
                     self.block_starts.add(t)
+        for t in extra_starts:
+            if func.start <= t < func.end and t in self.insn_addrs:
+                self.block_starts.add(t)
         self.terminated = False
         self.cur_pc = -1
         self.w(f"void fn_{self.module}_{func.start:x}(Ctx *c) {{")
@@ -1404,7 +1408,7 @@ class Emitter:
             self.emit_insn(ins)
         if not self.terminated and func.end < self.text_end:
             self.set_pc(func.end)
-            self.w(f"nx_dispatch(c, {self.base + func.end:#x}ull); return;")
+            self.w(f"c->nx_next = {self.base + func.end:#x}ull; __attribute__((musttail)) return nx_dispatch(c);")
         self.w("}")
         self.w("")
 
@@ -1417,8 +1421,15 @@ def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
     insns = [x for x in em.md.disasm(em.image[st:end], st)]
     if not insns:
         return
+    import bisect as _bisect
+    jt: list[int] = []
+    if em.jump_targets:
+        i = _bisect.bisect_left(em.jump_targets, st)
+        while i < len(em.jump_targets) and em.jump_targets[i] < end:
+            jt.append(em.jump_targets[i])
+            i += 1
     if len(insns) <= 512:
-        em.emit_function(Function(st, end, insns))
+        em.emit_function(Function(st, end, insns), jt)
         funcs.append(st)
         return
     # Large function: emit one C function per basic block, so wasm locals stay
@@ -1435,6 +1446,9 @@ def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
             t = em.branch_target(ins)
             if t is not None and st <= t < end:
                 starts.add(t)
+    for t in jt:
+        if st <= t < end and t % 4 == 0:
+            starts.add(t)
     for k in range(CHUNK, len(insns), CHUNK):
         starts.add(insns[k].address)
     blocks = sorted(x for x in starts if st <= x < end and x % 4 == 0)
@@ -1455,8 +1469,9 @@ def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
 
 def lift_module(module: str, base: int, image: bytes, starts: list[int], text_end: int,
                 limit: int | None = None, only: int | None = None,
-                start_index: int = 0, max_primary: int | None = None) -> tuple[str, list[int], int]:
-    em = Emitter(module, base, image, set(starts), text_end)
+                start_index: int = 0, max_primary: int | None = None,
+                jump_targets: list[int] | None = None) -> tuple[str, list[int], int]:
+    em = Emitter(module, base, image, set(starts), text_end, jump_targets)
     funcs: list[int] = []
     i = start_index
     done = 0
@@ -1480,7 +1495,7 @@ def lift_module(module: str, base: int, image: bytes, starts: list[int], text_en
 
 
 def lift_extras(module: str, base: int, image: bytes, starts: list[int], text_end: int,
-                extras: list[int]) -> tuple[str, list[int]]:
+                extras: list[int], jump_targets: list[int] | None = None) -> tuple[str, list[int]]:
     """Lift function-pointer targets that lie inside an eh_frame function as
     separate entry copies, leaving the primary function's boundaries intact.
 
@@ -1488,7 +1503,7 @@ def lift_extras(module: str, base: int, image: bytes, starts: list[int], text_en
     no address is emitted (and defined) twice.
     """
     import bisect
-    em = Emitter(module + "x", base, image, set(starts) | set(extras), text_end)
+    em = Emitter(module + "x", base, image, set(starts) | set(extras), text_end, jump_targets)
     funcs: list[int] = []
     ex = sorted(set(extras))
     primary = sorted(starts)

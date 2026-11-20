@@ -50,19 +50,19 @@ echo "compiling ${#STALE[@]}/${#PARTS[@]} parts with $OPT (-P$JOBS) ..."
 if [ ${#STALE[@]} -gt 0 ]; then
   printf '%s\n' "${STALE[@]}" | xargs -P "$JOBS" -I{} bash -c '
     p="$1"; o="build/obj/${p#build/lift/}"; o="${o%.c}.o"; mkdir -p "$(dirname "$o")"
-    emcc -I runtime/include '"$OPT"' -g0 -msimd128 -pthread -sSHARED_MEMORY=1 -c "$p" -o "$o"
+    emcc -I runtime/include '"$OPT"' -g0 -msimd128 -mtail-call -pthread -sSHARED_MEMORY=1 -c "$p" -o "$o"
   ' _ {} 2>&1 | tee build/lift/emcc.log
 fi
 
 echo "linking ..."
 emcc "${OBJS[@]}" build/lift/dispatch.c \
-  runtime/src/mem.c runtime/src/loader.c runtime/src/ipc.c runtime/src/overrides.c runtime/src/romfs.c runtime/src/fs_hle.c runtime/src/vi_hle.c runtime/src/hid_hle.c runtime/src/main_wasm.c \
-  -I runtime/include "$OPT" -g0 -msimd128 -pthread \
+  runtime/src/mem.c runtime/src/loader.c runtime/src/ipc.c runtime/src/overrides.c runtime/src/romfs.c runtime/src/fs_hle.c runtime/src/vi_hle.c runtime/src/hid_hle.c runtime/src/nvn_hle.c runtime/src/account_hle.c runtime/src/main_wasm.c \
+  -I runtime/include "$OPT" -g0 -msimd128 -mtail-call -pthread \
   -sSHARED_MEMORY=1 \
   -sPTHREAD_POOL_SIZE=16 \
   -sPTHREAD_POOL_SIZE_STRICT=0 \
   -sDEFAULT_PTHREAD_STACK_SIZE=1MB \
-  -sSTACK_SIZE=4MB \
+  -sSTACK_SIZE=16MB \
   -sALLOW_MEMORY_GROWTH=1 \
   -sINITIAL_MEMORY=512MB \
   -sMAXIMUM_MEMORY=4GB \
@@ -71,7 +71,7 @@ emcc "${OBJS[@]}" build/lift/dispatch.c \
   -sEXPORT_NAME=createNxBotw \
   -sENVIRONMENT=web,worker \
   -sFORCE_FILESYSTEM=1 \
-  -sEXPORTED_FUNCTIONS=_nx_boot,_nx_boot_default,_nx_status,_nx_guest_pc,_nx_get_x,_nx_set_x \
+  -sEXPORTED_FUNCTIONS=_nx_boot,_nx_boot_default,_nx_boot_async,_nx_boot_done_flag,_nx_status,_nx_guest_pc,_nx_get_x,_nx_set_x \
   -sEXPORTED_RUNTIME_METHODS=UTF8ToString \
   --preload-file build/botw-fs@/data \
   -o "build/wasm/botw_${MODULES[0]}.js"

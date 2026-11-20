@@ -180,6 +180,100 @@ def pointer_targets(module: str, tabmods, text_end: int, primary_starts: list[in
     return sorted(extra)
 
 
+def jump_table_targets(img: bytes, starts: list[int], text_end: int) -> list[int]:
+    """Case labels reached through computed `br` jump tables.
+
+    Nintendo's SDK emits: adrp/add a table base, `ldrsw xN, [base, xIdx, lsl #2]`,
+    `add xT, xN, base`, `br xT`. The table holds signed 32-bit offsets from its
+    base; entries that land inside the containing function are case labels the
+    dispatcher needs as entry copies (they are interior to eh_frame functions).
+    """
+    import bisect
+    import struct
+    from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
+    primary = sorted(starts)
+    md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    md.detail = True
+    md.skipdata = True
+
+    def fn_range(t: int) -> tuple[int, int]:
+        i = bisect.bisect_right(primary, t) - 1
+        if i < 0:
+            return (0, 0)
+        return (primary[i], primary[i + 1] if i + 1 < len(primary) else text_end)
+
+    const: dict[str, int] = {}
+    window: list = []
+    out: set[int] = set()
+
+    def reg(op) -> str | None:
+        try:
+            return md.reg_name(op.reg)
+        except Exception:
+            return None
+
+    def scan(insns) -> None:
+        local: dict[str, int] = {}
+        table = None
+        for ins in insns:
+            if ins.id == 0:  # skipdata byte
+                continue
+            mn = ins.mnemonic
+            ops = ins.operands
+            if mn == "adrp" and len(ops) >= 2 and ops[1].type == 2:
+                d = reg(ops[0])
+                if d: local[d] = ops[1].imm
+                table = None
+            elif mn == "add" and len(ops) >= 3 and ops[1].type == 1 and ops[2].type == 2:
+                d, s = reg(ops[0]), reg(ops[1])
+                if d:
+                    if s in local: local[d] = local[s] + ops[2].imm
+                    else: local.pop(d, None)
+                table = None
+            elif mn in ("ldrsw", "ldr") and len(ops) >= 2 and ops[1].type == 3:
+                mem = ops[1].mem
+                b = md.reg_name(mem.base) if mem.base else None
+                base = local.get(b) if b else None
+                if base is not None and mem.index and b:
+                    disp = mem.disp or 0
+                    d = reg(ops[0])
+                    if d: local[d] = base + disp
+                    table = base + disp
+                else:
+                    table = None
+            elif mn == "mov" and len(ops) >= 2:
+                d, s = reg(ops[0]), reg(ops[1]) if ops[1].type == 1 else None
+                if d:
+                    if s in local: local[d] = local[s]
+                    else: local.pop(d, None)
+            elif mn == "br":
+                if table is not None:
+                    fn_start, fn_end = fn_range(ins.address)
+                    miss = 0
+                    for k in range(4096):
+                        off = table + 4 * k
+                        if off + 4 > len(img):
+                            break
+                        v = struct.unpack_from("<i", img, off)[0]
+                        t = table + v
+                        if fn_start <= t < fn_end and t % 4 == 0 and t not in starts:
+                            out.add(t)
+                            miss = 0
+                        else:
+                            miss += 1
+                            if miss > 16:
+                                break
+                return
+
+    for ins in md.disasm(img[:text_end], 0):
+        window.append(ins)
+        if len(window) > 16:
+            window.pop(0)
+        if ins.mnemonic == "br":
+            scan(window)
+    return sorted(out)
+
+
 def init_array(img: bytes) -> tuple[int, int]:
     """MOD0 -> DT_INIT_ARRAY offset and size (module-relative)."""
     m0 = mod0(img)

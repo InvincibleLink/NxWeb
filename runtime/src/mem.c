@@ -61,9 +61,9 @@ void nx_unsupported(Ctx *c, uint64_t pc, uint32_t word, const char *what) {
   abort();
 }
 
-__attribute__((weak)) void nx_dispatch(Ctx *c, uint64_t target) {
+__attribute__((weak)) void nx_dispatch(Ctx *c) {
   fprintf(stderr, "[nx] indirect branch to unlifted guest address %#llx (pc=%#llx)\n",
-          (unsigned long long)target, (unsigned long long)c->pc);
+          (unsigned long long)c->nx_next, (unsigned long long)c->pc);
   abort();
 }
 
@@ -76,12 +76,12 @@ uint64_t nx_read_counter(void) {
 }
 
 uint64_t nx_steps = 0;
-uint64_t nx_step_limit = 200000000ull;
+uint64_t nx_step_limit = 1000000000ull;
 __attribute__((weak)) void nx_dump_threads(void) {}
 
 void nx_tick(Ctx *c, uint64_t pc) {
   uint64_t s = __atomic_add_fetch(&nx_steps, 1, __ATOMIC_RELAXED);
-  if ((s & 0xFFFFF) == 0)
+  if ((s & 0xFFFFFF) == 0)
     fprintf(stderr, "[tick] %llu steps pc=%#llx sp=%#llx\n",
             (unsigned long long)s, (unsigned long long)pc, (unsigned long long)c->sp);
   if (s > nx_step_limit) {

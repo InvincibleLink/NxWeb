@@ -231,7 +231,7 @@ void nx_run_init_arrays_named(void *ctxp, const char *name) {
       uint64_t fn = 0;
       if (addr + off + 8 > nx_mem_size) break;
       memcpy(&fn, nx_mem + addr + off, 8);
-      if (fn) { if (n++ < 5) fprintf(stderr, "[init] %s[%u] -> %#llx\n", m->name, (unsigned)(off/8), (unsigned long long)fn); nx_dispatch(c, fn); }
+      if (fn) { if (n++ < 5) fprintf(stderr, "[init] %s[%u] -> %#llx\n", m->name, (unsigned)(off/8), (unsigned long long)fn); c->nx_next = fn; nx_dispatch(c); }
     }
     return;
   }
@@ -252,7 +252,7 @@ void nx_run_fini_arrays(void *ctxp) {
     for (int64_t off = (int64_t)m->init_size - 8; off >= 0; off -= 8) {
       uint64_t fn = 0;
       memcpy(&fn, nx_mem + addr + (uint64_t)off, 8);
-      if (fn) nx_dispatch(c, fn);
+      if (fn) { c->nx_next = fn; nx_dispatch(c); }
     }
   }
 }

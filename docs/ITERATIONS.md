@@ -98,11 +98,42 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - Fixes that got here: pair base-overlap (ldp/stp with base==destination), exclusive monitors with `wzr`/`xzr`, `clz/cls`, atomic exclusives, symbol HLE overrides, heap/pool layout.
 
 **Current blocker:**
-- NVN initialization: after vi/hid/fs are host-stubbed, `nnMain` reaches `nvn::InitializeGraphics`
-  and the sdk's NVN driver (`NvWsiSetCallbacks` region) calls a null function pointer
-  (`sdk+0x4028d0`, x21=0). The sdk driver loads the system NVN module, which is not part of
-  the game dump, so R5 must take over `nvnBootstrapLoader` (sdk+0x442460) and provide the
-  NVN interface host-side, as the reference runtime does.
+- Thread synchronization: with 12 guest threads running, three remain blocked in
+  `svcWaitProcessWideKeyAtomic` and the main thread blocks in `svcWaitSynchronization`
+  (handle join). Next: match Horizon's condvar/mutex wake protocol exactly (and model
+  kernel event handles instead of folding them into thread joins).
+
+**R4 progress (2026-11-20, third milestone):**
+- [x] **Wasm tail calls**: every lifted tail dispatch is `musttail` (`return_call`);
+  block-level AOT loops and guest call chains no longer consume wasm stack
+  (`nx_dispatch(Ctx*)` with the target in `Ctx::nx_next`). This removed the
+  "Maximum call stack size exceeded" wall at ~400 dispatches.
+- [x] **Jump tables**: computed `br` case labels are discovered from the
+  adrp/add/ldrsw pattern and lifted as block entries (12,991 in main, 4,841 in sdk,
+  2,703 in subsdk0), so `nn::util::VFormatString` and friends no longer hit
+  unlifted targets.
+- [x] **NVN interface takeover**: `nvnBootstrapLoader` (sdk+0x442460) is host HLE;
+  all ~90 NVN procs the game resolves get guest-callable entries in
+  `0x0F000000+`. Builders/objects (memory pools, buffers, textures, windows,
+  queues, sync/events, command buffers) keep host-side state keyed by the caller's
+  opaque pointers; unimplemented procs log once with arguments.
+- [x] **os/account**: system-event waits (vsync) are immediate; account is one
+  fixed local user; `RngManager::GenerateRandomU64`, `AddressSpaceAllocator::AllocateSpace`
+  and `CheckGuardSpace` are host implementations over the stack region.
+- [x] **MapMemory ABI**: Horizon's `UnmapMemory` is `(dst, src, size)`; sizes are
+  page-rounded; `src=0` maps anonymous alias stacks.
+- [x] **12 guest threads** created and scheduled with alias stacks and TLVs; boot
+  reaches `nvdrv`, all NVN procs, and the thread manager's steady state.
+- [x] Browser harness boots asynchronously and reports progress; `r3` and `r4`
+  Playwright specs pass (r4 asserts NVN/thread milestones and no unlifted targets).
+
+**Not completed:**
+- [ ] Condvar/mutex wake protocol correctness (current stall after 12 threads).
+- [ ] NVN frame loop (acquire/submit/present) and WebGPU backend (R5/R6).
+- [ ] Audio, input mapping, saves persistence (R8).
+
+**Evidence:** `npx playwright test tests/browser/r3.spec.mjs tests/browser/r4.spec.mjs`
+(2 passed, boot running at 40 s), build/lift/rebuild-jt.log (580 MB wasm).
 
 **R4 progress (2026-11-20, second milestone):**
 - [x] **Build regression fixed**: the ad-hoc rodata pointer scan that produced 26k bogus

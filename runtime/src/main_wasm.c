@@ -24,7 +24,7 @@ static char g_status[4096];
 #define GUEST_MODULES_BASE 0x01000000ull
 #define GUEST_MODULES_END  0x06000000ull
 #define GUEST_STACK_REGION 0x06000000ull
-#define GUEST_STACK_REGION_SIZE 0x03000000ull   /* 48 MiB: thread/alias stacks */
+#define GUEST_STACK_REGION_SIZE 0x03F00000ull   /* up to the main stack at 0x09F00000 */
 #define GUEST_MAIN_STACK_TOP 0x0A000000ull      /* main thread stack below the heap */
 #define GUEST_HEAP_BASE    0x0A000000ull
 #define GUEST_HEAP_END     0xCD500000ull
@@ -64,7 +64,7 @@ static void *guest_thread_main(void *p) {
   fprintf(stderr, "[gt] start entry=%#llx sp=%#llx arg=%#llx tls=%#llx\n",
           (unsigned long long)t->entry, (unsigned long long)t->sp,
           (unsigned long long)t->arg, (unsigned long long)tls);
-  nx_dispatch(&t->ctx, t->entry);
+  t->ctx.nx_next = t->entry; nx_dispatch(&t->ctx);
   fprintf(stderr, "[gt] thread returned entry=%#llx\n", (unsigned long long)t->entry);
   t->finished = 1;
   return NULL;
@@ -111,6 +111,19 @@ void nx_cb_inits(Ctx *c) { nx_run_init_arrays(c); }
 void nx_cb_finis(Ctx *c) { nx_run_fini_arrays(c); }
 
 Ctx *nx_cur_ctx;
+
+/* Host implementation of CheckGuardSpace(allocator, dst, size, reserve): the
+   guarded window around a new alias stack must not touch another mapping. */
+int nx_stack_guard_ok(uint64_t dst, uint64_t size, uint64_t reserve) {
+  if (size == 0 || dst < GUEST_STACK_REGION + reserve) return 0;
+  if (dst + size + reserve > GUEST_STACK_REGION + GUEST_STACK_REGION_SIZE) return 0;
+  for (unsigned i = 0; i < g_stack_map_count; i++) {
+    StackMap *m = &g_stack_maps[i];
+    if (m->dst == dst) continue; /* the fresh mapping itself (size may be unaligned) */
+    if (dst - reserve < m->dst + m->size && m->dst < dst + size + reserve) return 0;
+  }
+  return 1;
+}
 
 /* Called by nx_tick when the instruction budget is exhausted: show where every
    guest thread was, so a stall can be attributed. */
@@ -265,46 +278,77 @@ void nx_svc(Ctx *c, uint32_t imm) {
                 imm, (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)x2,
                 (void *)(uintptr_t)pthread_self());
       if (imm == 0x05) {
-        uint64_t dst = x0, size = x1;
+        /* Horizon's UnmapMemory is (dst, src, size). */
+        uint64_t dst = x0, size = (x2 + 0xFFF) & ~0xFFFull;
         unsigned found = g_stack_map_count;
         for (unsigned i = 0; i < g_stack_map_count; i++)
           if (g_stack_maps[i].dst == dst && g_stack_maps[i].size == size) { found = i; break; }
         if (found == g_stack_map_count) { c->x[0] = 0xd401; break; }
         StackMap *m = &g_stack_maps[found];
-        uint64_t d = nx_g2p(m->dst, (size_t)m->size, c->pc), s = nx_g2p(m->src, (size_t)m->size, c->pc);
-        memcpy(nx_mem + s, nx_mem + d, (size_t)m->size);
+        if (m->src) {
+          uint64_t d = nx_g2p(m->dst, (size_t)m->size, c->pc), s = nx_g2p(m->src, (size_t)m->size, c->pc);
+          memcpy(nx_mem + s, nx_mem + d, (size_t)m->size);
+        }
         g_stack_maps[found] = g_stack_maps[--g_stack_map_count];
         c->x[0] = 0; break;
       }
       {
         uint64_t dst = x0, src = x1, size = x2;
-        if (!size || ((dst | src | size) & 0xFFF)) { c->x[0] = 0xcc01; break; }
-        int dst_ok = dst >= GUEST_STACK_REGION && size <= GUEST_STACK_REGION_SIZE &&
-                     dst - GUEST_STACK_REGION <= GUEST_STACK_REGION_SIZE - size;
-        int in_heap = g_heap_size && src >= GUEST_HEAP_BASE && size <= g_heap_size &&
-                      src - GUEST_HEAP_BASE <= g_heap_size - size;
-        int in_alias = src >= NX_ALIAS_BASE && size <= NX_ALIAS_SIZE &&
-                       src - NX_ALIAS_BASE <= NX_ALIAS_SIZE - size;
-        if (!dst_ok || (!in_heap && !in_alias)) { c->x[0] = 0xdc01; break; }
-        if (in_alias) {
+        uint64_t msize = (size + 0xFFF) & ~0xFFFull; /* Horizon rounds the size to pages */
+        if (!size || ((dst | src) & 0xFFF)) {
+          static unsigned fa; if (fa++ < 10) fprintf(stderr, "[sync] MapMemory FAIL align dst=%#llx src=%#llx size=%#llx\n", (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size);
+          c->x[0] = 0xcc01; break; }
+        int dst_ok = dst >= GUEST_STACK_REGION && msize <= GUEST_STACK_REGION_SIZE &&
+                     dst - GUEST_STACK_REGION <= GUEST_STACK_REGION_SIZE - msize;
+        int src_zero = src == 0; /* anonymous alias stack: nothing to copy */
+        int in_heap = g_heap_size && src >= GUEST_HEAP_BASE && msize <= g_heap_size &&
+                      src - GUEST_HEAP_BASE <= g_heap_size - msize;
+        int in_alias = src >= NX_ALIAS_BASE && msize <= NX_ALIAS_SIZE &&
+                       src - NX_ALIAS_BASE <= NX_ALIAS_SIZE - msize;
+        if (!dst_ok || (!src_zero && !in_heap && !in_alias)) { c->x[0] = 0xdc01;
+          { static unsigned f1; if (f1++ < 20) fprintf(stderr, "[sync] MapMemory FAIL range dst=%#llx src=%#llx size=%#llx heap=%#llx\n", (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)x2, (unsigned long long)g_heap_size); }
+          break; }
+        if (in_alias && !src_zero) {
           unsigned p = (unsigned)((src - NX_ALIAS_BASE) >> 12);
           int ok = 1;
-          for (uint64_t i = 0; i < size / 0x1000; i++) if (!g_alias_committed[p + i]) ok = 0;
-          if (!ok) { c->x[0] = 0xdc01; break; }
+          for (uint64_t i = 0; i < msize / 0x1000; i++) if (!g_alias_committed[p + i]) ok = 0;
+          if (!ok) {
+            static unsigned fb; if (fb++ < 10) fprintf(stderr, "[sync] MapMemory FAIL alias src=%#llx size=%#llx\n", (unsigned long long)src, (unsigned long long)size);
+            c->x[0] = 0xdc01; break; }
         }
         int overlap = 0;
         for (unsigned i = 0; i < g_stack_map_count; i++) {
           StackMap *m = &g_stack_maps[i];
-          if (dst < m->dst + m->size && m->dst < dst + size) overlap = 1;
-          if (src < m->src + m->size && m->src < src + size) overlap = 1;
+          if (dst < m->dst + m->size && m->dst < dst + msize) overlap = 1;
+          if (!src_zero && m->src && src < m->src + m->size && m->src < src + msize) overlap = 1;
         }
-        if (overlap) { c->x[0] = 0xdc01; break; }
-        if (g_stack_map_count == MAX_STACK_MAPS) { c->x[0] = 0xd401; break; }
-        uint64_t d = nx_g2p(dst, (size_t)size, c->pc), s = nx_g2p(src, (size_t)size, c->pc);
-        memcpy(nx_mem + d, nx_mem + s, (size_t)size);
+        if (overlap) {
+          static unsigned fc;
+          if (fc++ < 10) {
+            fprintf(stderr, "[sync] MapMemory FAIL overlap dst=%#llx src=%#llx size=%#llx maps=%u:", (unsigned long long)dst, (unsigned long long)src, (unsigned long long)size, g_stack_map_count);
+            for (unsigned i = 0; i < g_stack_map_count; i++) {
+              StackMap *m = &g_stack_maps[i];
+              int od = dst < m->dst + m->size && m->dst < dst + size;
+              int os = src < m->src + m->size && m->src < src + size;
+              fprintf(stderr, " [%u dst=%#llx src=%#llx size=%#llx%s%s]", i,
+                      (unsigned long long)m->dst, (unsigned long long)m->src, (unsigned long long)m->size,
+                      od ? " DST" : "", os ? " SRC" : "");
+            }
+            fputc('\n', stderr);
+          }
+          c->x[0] = 0xdc01; break; }
+        if (g_stack_map_count == MAX_STACK_MAPS) {
+          static unsigned fd; if (fd++ < 5) fprintf(stderr, "[sync] MapMemory FAIL full\n");
+          c->x[0] = 0xd401; break; }
+        uint64_t d = nx_g2p(dst, (size_t)msize, c->pc);
+        if (src_zero) memset(nx_mem + d, 0, (size_t)msize);
+        else {
+          uint64_t s = nx_g2p(src, (size_t)msize, c->pc);
+          memcpy(nx_mem + d, nx_mem + s, (size_t)size);
+        }
         g_stack_maps[g_stack_map_count].dst = dst;
         g_stack_maps[g_stack_map_count].src = src;
-        g_stack_maps[g_stack_map_count].size = size;
+        g_stack_maps[g_stack_map_count].size = msize;
         g_stack_map_count++;
         c->x[0] = 0; break;
       }
@@ -326,7 +370,7 @@ void nx_svc(Ctx *c, uint32_t imm) {
         base = GUEST_MODULES_BASE; size = GUEST_MODULES_END - GUEST_MODULES_BASE; state = 2; perm = 3;
       } else if (addr < GUEST_MAIN_STACK_TOP) {
         /* thread stack region: free unless a moved stack lives there (checked below) */
-        base = GUEST_STACK_REGION; size = GUEST_MAIN_STACK_TOP - GUEST_STACK_REGION;
+        base = GUEST_STACK_REGION; size = GUEST_STACK_REGION_SIZE;
       } else if (addr >= NX_ALIAS_BASE && addr < NX_ALIAS_BASE + NX_ALIAS_SIZE) {
         unsigned p = (unsigned)((addr - NX_ALIAS_BASE) >> 12), lo = p, hi = p + 1;
         int m0 = g_alias_committed[p];
@@ -339,7 +383,13 @@ void nx_svc(Ctx *c, uint32_t imm) {
       for (unsigned i = 0; i < g_stack_map_count; i++) {
         StackMap *m = &g_stack_maps[i];
         if (addr >= m->dst && addr < m->dst + m->size) { base = m->dst; size = m->size; state = 0xb; perm = 3; attr = 0; break; }
-        if (addr >= m->src && addr < m->src + m->size) { base = m->src; size = m->size; state = 5; perm = 0; attr = 4; break; }
+        if (m->src && addr >= m->src && addr < m->src + m->size) { base = m->src; size = m->size; state = 5; perm = 0; attr = 4; break; }
+      }
+      {
+        static unsigned ql;
+        if (addr >= GUEST_STACK_REGION && addr < GUEST_MAIN_STACK_TOP && ql++ < 200)
+          fprintf(stderr, "[sync] QueryMemory stack addr=%#llx state=%u base=%#llx size=%#llx\n",
+                  (unsigned long long)addr, state, (unsigned long long)base, (unsigned long long)size);
       }
       struct { uint64_t base, size; uint32_t state, attr, perm, device, ipc, pad; } info =
         {base, size, state, attr, perm, 0, 0, 0};
@@ -517,6 +567,16 @@ static void append(const char *s) {
   if (n + strlen(s) + 1 < sizeof g_status) strcat(g_status, s);
 }
 
+static void *watchdog_main(void *arg) {
+  (void)arg;
+  for (;;) {
+    usleep(3000000);
+    fprintf(stderr, "[wd] steps=%llu\n", (unsigned long long)nx_steps);
+    nx_dump_threads();
+  }
+  return NULL;
+}
+
 EMSCRIPTEN_KEEPALIVE
 int nx_boot(const char *data_dir) {
   g_status[0] = 0;
@@ -524,6 +584,11 @@ int nx_boot(const char *data_dir) {
   if (nx_mem_init(3400ull << 20) != 0) { append("memory-init-failed"); return -1; }
   nx_ipc_init();
   nx_romfs_init("/data/romfs-index.bin");
+#ifndef __EMSCRIPTEN__
+#else
+  { pthread_t wd; if (pthread_create(&wd, NULL, watchdog_main, NULL) != 0)
+      fprintf(stderr, "[wd] watchdog spawn failed\n"); }
+#endif
   int rc = nx_loader_init(data_dir);
   if (rc != 0) { snprintf(g_status, sizeof g_status, "loader-failed:%d", rc); return rc; }
   nx_loader_report();
@@ -546,7 +611,7 @@ int nx_boot(const char *data_dir) {
   fprintf(stderr, "[boot] entering %s at %#llx sp=%#llx\n",
           nx_loader.entry_symbol, (unsigned long long)nx_loader.entry_address,
           (unsigned long long)g.sp);
-  nx_dispatch(&g, nx_loader.entry_address);
+  g.nx_next = nx_loader.entry_address; nx_dispatch(&g);
   fprintf(stderr, "[boot] entry returned (unexpected)\n");
   append("|entry-returned");
   return 0;
@@ -554,6 +619,25 @@ int nx_boot(const char *data_dir) {
 
 EMSCRIPTEN_KEEPALIVE
 int nx_boot_default(void) { return nx_boot("/data"); }
+
+static volatile int g_boot_done;
+static void *boot_thread(void *p) {
+  nx_boot((const char *)p);
+  g_boot_done = 1;
+  return NULL;
+}
+
+/* Boot on its own thread so the worker's event loop stays alive and can report
+   progress while the guest runs (bring-up boots can take minutes). */
+EMSCRIPTEN_KEEPALIVE
+int nx_boot_async(void) {
+  static const char data[] = "/data";
+  g_boot_done = 0;
+  pthread_t t;
+  return pthread_create(&t, NULL, boot_thread, (void *)data);
+}
+EMSCRIPTEN_KEEPALIVE
+int nx_boot_done_flag(void) { return g_boot_done; }
 
 EMSCRIPTEN_KEEPALIVE
 const char *nx_status(void) { return g_status; }

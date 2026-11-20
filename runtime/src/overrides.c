@@ -7,6 +7,64 @@ typedef struct { uint64_t a; OvFn f; } Ov;
 extern int nx_override(Ctx *c, uint64_t a);
 
 static void ret0(Ctx *c) { c->x[0] = 0; }
+extern int nx_stack_guard_ok(uint64_t dst, uint64_t size, uint64_t reserve);
+static void nx_check_guard(Ctx *c) {
+  int ok = nx_stack_guard_ok(c->x[1], c->x[2], c->x[3]);
+  static unsigned gl;
+  if (!ok && gl++ < 12)
+    fprintf(stderr, "[as] CheckGuardSpace FAIL dst=%#llx size=%#llx\n",
+            (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
+  c->x[0] = ok ? 1 : 0;
+}
+
+/* AddressSpaceAllocator::AllocateSpace(this, size, align): a host bump allocator
+   over the region described by the allocator's own fields (base page at +8, end
+   plus reserve pages at +0x10, reserve pages at +0x18). Returns the stack base
+   (after the leading guard), as the SDK expects. */
+typedef struct { uint64_t key, base, end, next; } AsAlloc;
+static AsAlloc g_as[8];
+static void nx_alloc_space(Ctx *c) {
+  uint64_t th = c->x[0], size = c->x[1], align = c->x[2] ? c->x[2] : 0x1000;
+  AsAlloc *a = NULL;
+  for (int i = 0; i < 8; i++) if (g_as[i].key == th) { a = &g_as[i]; break; }
+  if (!a) {
+    for (int i = 0; i < 8; i++) if (!g_as[i].key) {
+      uint64_t base = nx_ld64(c, th + 8) << 12;
+      uint64_t endp = nx_ld64(c, th + 0x10) << 12;
+      uint64_t resv = nx_ld64(c, th + 0x18) << 12;
+      g_as[i].key = th;
+      g_as[i].base = base;
+      g_as[i].end = endp >= resv ? endp - resv : base;
+      g_as[i].next = base + resv;
+      a = &g_as[i];
+      break;
+    }
+  }
+  if (!a) { c->x[0] = 0; return; }
+  if (align < 0x1000) align = 0x1000;
+  uint64_t resv = nx_ld64(c, th + 0x18) << 12;
+  uint64_t need = size + 2 * resv;
+  uint64_t cand = (a->next + align - 1) & ~(align - 1);
+  if (cand + need > a->end) {
+    static unsigned af; if (af++ < 8) fprintf(stderr, "[as] AllocateSpace exhausted base=%#llx end=%#llx next=%#llx size=%#llx\n",
+                                               (unsigned long long)a->base, (unsigned long long)a->end,
+                                               (unsigned long long)a->next, (unsigned long long)size);
+    c->x[0] = 0; return;
+  }
+  a->next = cand + need;
+  c->x[0] = cand + resv;
+  { static unsigned al; if (al++ < 16) fprintf(stderr, "[as] AllocateSpace size=%#llx -> %#llx\n",
+                                               (unsigned long long)size, (unsigned long long)c->x[0]); }
+}
+static uint64_t g_rng;
+static void nx_rng_u64(Ctx *c) {
+  uint64_t x = g_rng;
+  if (!x) x = g_rng = nx_read_counter() * 0x9E3779B97F4A7C15ull ^ 0x5DEECE66Dull;
+  x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+  g_rng = x;
+  c->x[0] = x * 2685821657736338717ull;
+  { static unsigned rl; if (rl++ < 8) fprintf(stderr, "[rng] %#llx\n", (unsigned long long)c->x[0]); }
+}
 static void ret1(Ctx *c) { c->x[0] = 1; }
 static void ret_mode(Ctx *c) { c->x[0] = 1; }              /* Docked */
 static void ret_perf(Ctx *c) { c->x[0] = 0; }
@@ -83,6 +141,14 @@ extern void nx_hid_initialize_npad(Ctx *);
 extern void nx_hid_style(Ctx *);
 extern void nx_hid_npad_states(Ctx *);
 extern void nx_hid_zero_out(Ctx *);
+
+extern void nx_nvn_bootstrap(Ctx *);
+extern int nx_nvn_call(Ctx *c, uint64_t a);
+
+extern void nx_account_initialize(Ctx *);
+extern void nx_account_open_preselected(Ctx *);
+extern void nx_account_get_user_id(Ctx *);
+extern void nx_account_list_users(Ctx *);
 
 static const Ov ovs[] = {
   { SDK(0x54a10), ret0 },  /* nn::am::InitializeApplicationInterfaces */
@@ -179,6 +245,20 @@ static const Ov ovs[] = {
   { SDK(0x243a10), nx_hid_ok }, { SDK(0x243a30), nx_hid_ok },
   { SDK(0x243a80), nx_hid_ok }, { SDK(0x243b30), nx_hid_ok },
   { SDK(0x25b430), nx_hid_ok },
+  /* NVN: take over nvnBootstrapLoader (sdk); entries live in the reserved range. */
+  { SDK(0x442460), nx_nvn_bootstrap },
+  /* nn::account: one local user. */
+  { SDK(0x3b1f0), nx_account_initialize },
+  { SDK(0x3c170), nx_account_open_preselected },
+  { SDK(0x3c360), nx_account_get_user_id },
+  { SDK(0x3b6e0), nx_account_list_users },
+  /* nn::os system events: host-side wakeups are immediate for bring-up (vsync
+     pacing and real event objects arrive with the frame loop). */
+  { SDK(0x325b60), ret0 }, { SDK(0x325be0), ret0 },
+  { SDK(0x32c250), nx_rng_u64 },  /* RngManager::GenerateRandomU64: host entropy */
+  { SDK(0x32c0b0), nx_alloc_space }, /* AddressSpaceAllocator::AllocateSpace */
+  { SDK(0x32c1b0), nx_check_guard }, /* AddressSpaceAllocator::CheckGuardSpace */
+  { SDK(0x325ba0), ret1 }, { SDK(0x325b20), ret0 },
   { SDK(0x322c80), ret0 },      /* oe::SetResumeNotificationEnabled */
   { SDK(0x322c20), ret0 },      /* oe::GetCurrentFocusState */
   { SDK(0x322ce0), ret0 },      /* oe::SetOperationModeChangedNotificationEnabled */
@@ -380,8 +460,26 @@ static const Ov ovs[] = {
   { SDK(0xc1e300), ret0 }, /* _ZN2nn2am22g_AppletResourceUserIdE */
 };
 
+static int ov_cmp(const void *x, const void *y) {
+  uint64_t a = ((const Ov *)x)->a, b = ((const Ov *)y)->a;
+  return (a > b) - (a < b);
+}
+
 int nx_override(Ctx *c, uint64_t a) {
-  for (unsigned i = 0; i < sizeof ovs / sizeof ovs[0]; i++)
-    if (ovs[i].a == a) { ovs[i].f(c); return 1; }
-  return 0;
+  static Ov sorted[sizeof ovs / sizeof ovs[0]];
+  static int ready;
+  unsigned n = (unsigned)(sizeof ovs / sizeof ovs[0]);
+  if (!ready) {
+    memcpy(sorted, ovs, sizeof ovs);
+    qsort(sorted, n, sizeof sorted[0], ov_cmp);
+    ready = 1;
+  }
+  unsigned lo = 0, hi = n;
+  while (lo < hi) {
+    unsigned m = (lo + hi) / 2;
+    if (sorted[m].a < a) lo = m + 1;
+    else if (sorted[m].a > a) hi = m;
+    else { sorted[m].f(c); return 1; }
+  }
+  return nx_nvn_call(c, a);
 }

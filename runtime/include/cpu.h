@@ -39,6 +39,7 @@ typedef struct Ctx {
   int nx_i;          /* emitter temporaries: constant locals per lifted function */
   int64_t nx_k;
   uint8_t nx_b0, nx_b1, nx_b2;
+  uint64_t nx_next;  /* target for the tail-call dispatcher */
   uint64_t excl_addr, excl_val;
   int excl_size;
   V128 nx_t;
@@ -51,7 +52,7 @@ extern uint32_t *nx_alias_map;  // page -> physical offset, or NX_PAGE_UNMAPPED
 
 void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) __attribute__((noreturn));
 void nx_unsupported(Ctx *c, uint64_t pc, uint32_t word, const char *what) __attribute__((noreturn));
-void nx_dispatch(Ctx *c, uint64_t target);
+void nx_dispatch(Ctx *c);
 void nx_svc(Ctx *c, uint32_t imm);
 void nx_break(Ctx *c, uint32_t imm);
 uint64_t nx_read_counter(void);
