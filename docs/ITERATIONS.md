@@ -98,22 +98,25 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - Fixes that got here: pair base-overlap (ldp/stp with base==destination), exclusive monitors with `wzr`/`xzr`, `clz/cls`, atomic exclusives, symbol HLE overrides, heap/pool layout.
 
 **Current blocker:**
-- The boot now runs cleanly at ~8M guest steps/s (SP aligned, no null calls, no
-  unlifted targets) into the game's resource-format registration, then crawls in
-  the registry probe loop: `main+0x2c8b030`-style registration calls
-  `operator new` (main guest `0x2d421e0`), which returns null because the game's
-  allocator function slot (`main data 0x3d2fed0`, installed by the unnamed
-  initializer at `main 0x2d42180`) is empty at that point. The resulting null
-  hash table is looked up at `main+0x2281840` (pointer chain
-  `nnMain → … → 0x2289d7c`), producing the livelock. **Next:** find which
-  `nn::mem`/`nn::os` initialization must install the game allocator and why it
-  is skipped (or map the game allocator onto a host bump allocator once the
-  install contract is understood).
-- applet/oe: the HIPC/CMIF **domain-session foundation is ported** (see R4
-  finding); applet service names are refused with sm ResultNotRegistered, so the
-  SDK's am client fails cleanly instead of parsing fake successes. The game has
-  not reached `appletOE` yet; the next step is the application-proxy command
-  tables once it does.
+- **Allocator initialization is fixed/verified.** `nnMain`'s helper at guest
+  `0x1e536d0` now succeeds end to end: `nn::os::SetMemoryHeapSize(0xC3000000)`
+  → `nn::os::AllocateMemoryBlock(&p, 0x2000000)` returns `p = 0x0A000000` → the
+  installer at `main 0x2d42180` stores `{buffer=0x0A000000, size=32 MiB}` at
+  `main data 0x3d2fec8` (traced once: `[alloc] enter install x0=0xa000000
+  x1=0x2000000`). `operator new` (`main 0x2d421e0`) works: a traced `new(0x548)`
+  returned `0x97527e90`, and the resource map constructor at `main 0x225a550`
+  published that pointer to `main data 0x3cbfc60` (traced: `[reg2] store
+  x21=0x97527e90`). No host allocator surrogate is needed.
+- **New blocker:** the map object `0x97527e90` is then looked up by
+  `main 0x22817f0` (call chain `nnMain → … → 0x2289d7c`), but the probe loop
+  spins because the object's control words are still zero: capacity
+  `[obj+0x180] = 0` and bucket array `[obj+0x188] = 0` (watchdog trace).
+  Constructor `main 0x225a550` takes its `x1 == 0` path and consults the global
+  at `main data 0x2cbf018`; either that initialisation or the caller's `x22`
+  argument is where to look next. The spin is not an allocation failure.
+- applet/oe: HIPC/CMIF **domain sessions + applet v0 object service** are in
+  place (see R4 finding); the boot does not reach `appletOE` yet, so the typed
+  `IApplicationProxy` command tables are still pending.
 
 **R4 progress (2026-11-20, third milestone):**
 - [x] **Wasm tail calls**: every lifted tail dispatch is `musttail` (`return_call`);

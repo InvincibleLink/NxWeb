@@ -609,6 +609,10 @@ int nx_boot(const char *data_dir) {
   if (nx_mem_init(3400ull << 20) != 0) { append("memory-init-failed"); return -1; }
   nx_ipc_init();
   nx_romfs_init("/data/romfs-index.bin");
+#ifdef __EMSCRIPTEN__
+  { pthread_t wd; if (pthread_create(&wd, NULL, watchdog_main, NULL) != 0)
+      fprintf(stderr, "[wd] watchdog spawn failed\n"); }
+#endif
   int rc = nx_loader_init(data_dir);
   if (rc != 0) { snprintf(g_status, sizeof g_status, "loader-failed:%d", rc); return rc; }
   nx_loader_report();
