@@ -49,14 +49,24 @@ static const char *skip_slashes(const char *p) {
   return p;
 }
 
-/* "rom:/x", "save:/x", "temp:/x", "cache:/x" -> mount kind + rest. */
+/* "rom:/x", "save:/x", "temp:/x", "cache:/x" -> mount kind + rest.  The game
+   mounts the RomFS under its own name (BOTW uses "content"), so remember every
+   MountRom name instead of assuming the literal "rom". */
+static char g_rom_mounts[4][64];
+static int g_rom_mount_count;
+static int is_rom_mount(const char *s, size_t n) {
+  if (n == 3 && !strncmp(s, "rom", 3)) return 1;
+  for (int i = 0; i < g_rom_mount_count; i++)
+    if (strlen(g_rom_mounts[i]) == n && !strncmp(s, g_rom_mounts[i], n)) return 1;
+  return 0;
+}
 static int mount_of(const char *path, const char **rest) {
   const char *s = skip_slashes(path);
   const char *colon = strchr(s, ':');
   if (!colon) return -1;
   size_t n = (size_t)(colon - s);
   const char *r = skip_slashes(colon + 1);
-  if (n == 3 && !strncmp(s, "rom", 3)) { *rest = r; return M_ROM; }
+  if (is_rom_mount(s, n)) { *rest = r; return M_ROM; }
   if (n == 4 && !strncmp(s, "save", 4)) { *rest = r; return M_SAVE; }
   if (n == 4 && !strncmp(s, "temp", 4)) { *rest = r; return M_TEMP; }
   if (n == 5 && !strncmp(s, "cache", 5)) { *rest = r; return M_CACHE; }
@@ -108,7 +118,18 @@ void nx_fs_query_aoc_cache(Ctx *c) {
   if (c->x[1]) nx_st64(c, c->x[1], 0x4000000ull);
   c->x[0] = 0;
 }
-void nx_fs_mount_rom(Ctx *c) { c->x[0] = 0; }
+void nx_fs_mount_rom(Ctx *c) {
+  char a[FS_MAX_PATH];
+  const char *pa = guest_str(c, c->x[0], a, sizeof a);
+  if (pa && *pa) {
+    int known = 0;
+    for (int i = 0; i < g_rom_mount_count; i++)
+      if (!strcmp(g_rom_mounts[i], pa)) known = 1;
+    if (!known && g_rom_mount_count < 4)
+      snprintf(g_rom_mounts[g_rom_mount_count++], 64, "%s", pa);
+  }
+  c->x[0] = 0;
+}
 void nx_fs_mount_aoc(Ctx *c) { c->x[0] = R_PATH_NOT_FOUND; }
 void nx_fs_can_mount(Ctx *c) { c->x[0] = 1; }
 void nx_fs_commit(Ctx *c) { c->x[0] = 0; }
@@ -132,7 +153,9 @@ void nx_fs_open(Ctx *c) {
   FsFile *f = NULL;
   if (kind == M_ROM) {
     uint64_t off = 0, size = 0;
-    if (nx_romfs_lookup(rest, &off, &size) != 0) { c->x[0] = R_PATH_NOT_FOUND; return; }
+    int found = nx_romfs_lookup(rest, &off, &size);
+    if (found != 0) found = nx_romfs_lookup_alias(rest, &off, &size);
+    if (found != 0) { c->x[0] = R_PATH_NOT_FOUND; return; }
     f = alloc_file();
     if (!f) { c->x[0] = R_PATH_NOT_FOUND; return; }
     f->kind = M_ROM; f->off = off; f->size = size;

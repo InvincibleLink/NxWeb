@@ -27,6 +27,20 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 - [x] Resource map now allocates its bucket table (cap ≈ 0x4000) and the probe livelock is gone.
 - [x] r4 now asserts the device-integer replies, and only tolerates a data-driven fault at the
   documented resource-archive address (any other unlifted target still fails the gate).
+- [x] **RomFS index was unreadable**: the binary writer emitted a 28-byte header but recorded
+  `entries_off = 24`, shifting every entry by four bytes, so *every* lookup missed. Fixed the
+  builder; RegionLangMask, ResourceSizeTable, fonts and all Bootup/Title packs now open.
+- [x] **Mount names**: the game mounts RomFS as `content` (`MountRom("content", …)`); the fs HLE
+  only accepted `rom:`. `MountRom` names are now recorded and matched.
+- [x] **Platform-token alias**: the dump names the Agl archive `Nngfx_NX_NVN` while the game asks
+  for `Nin_NX_NVN`; a RomFS alias matches directory + base + suffix across the token.
+- [x] **Local pack overlay** (`tools/extract_pack_overlay.py`): BOTW keeps GSys/KSys/Agl archives
+  inside `Pack/Bootup_Graphics.pack` (standard SARC with a Yaz0 variant: bit 1 = literal, and the
+  extended-length byte follows the low offset byte). Three members (12.3 MB) are extracted into
+  `build/botw-fs/overlay.bin`, indexed with bit 63 set and served synchronously from the
+  preloaded overlay. The game now opens and header-reads all three archives.
+- [x] Resource-archive file I/O no longer fails; the remaining fault is purely the interface
+  lifecycle below.
 
 **Not completed / blockers:**
 - The resource-archive wrapper (`0x9781e960`, `sm+0x9c06f0`) is finalised by the game:

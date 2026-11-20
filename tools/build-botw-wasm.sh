@@ -19,6 +19,7 @@ ln -f data/botw160/raw/subsdk0.img build/botw-fs/raw/subsdk0.img
 ln -f data/botw160/native-reference/build-game-data-botw160/runtime-tables.bin \
   build/botw-fs/native-reference/build-game-data-botw160/runtime-tables.bin
 
+.venv/bin/python tools/extract_pack_overlay.py
 python3 tools/make_romfs_index.py
 
 MANIFESTS=()

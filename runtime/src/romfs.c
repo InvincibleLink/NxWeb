@@ -9,6 +9,8 @@
 static uint8_t *g_index;
 static uint32_t g_count, g_entries, g_strings, g_strings_size;
 static int g_ready;
+static uint8_t *g_overlay;
+static size_t g_overlay_size;
 
 #ifdef __EMSCRIPTEN__
 // Runs in a Web Worker: synchronous XHR is allowed there and blocks the guest
@@ -51,7 +53,21 @@ int nx_romfs_init(const char *index_path) {
   memcpy(&g_strings, g_index + 20, 4);
   g_strings_size = (uint32_t)n - g_strings;
   g_ready = 1;
-  fprintf(stderr, "[romfs] index: %u files, %u bytes\n", g_count, (unsigned)n);
+  /* Optional local overlay (extracted from Bootup packs); preloaded alongside
+     the index, so read it synchronously from the emscripten filesystem. */
+  FILE *ov = fopen("/data/overlay.bin", "rb");
+  if (ov) {
+    fseek(ov, 0, SEEK_END); long on = ftell(ov); fseek(ov, 0, SEEK_SET);
+    if (on > 0) {
+      g_overlay = malloc((size_t)on);
+      if (g_overlay && fread(g_overlay, 1, (size_t)on, ov) == (size_t)on)
+        g_overlay_size = (size_t)on;
+      else { free(g_overlay); g_overlay = NULL; }
+    }
+    fclose(ov);
+  }
+  fprintf(stderr, "[romfs] index: %u files, %u bytes, overlay %lu bytes\n",
+          g_count, (unsigned)n, (unsigned long)g_overlay_size);
   return 0;
 }
 
@@ -78,8 +94,55 @@ int nx_romfs_lookup(const char *path, uint64_t *off, uint64_t *size) {
   return -2;
 }
 
+int nx_romfs_lookup_alias(const char *path, uint64_t *off, uint64_t *size) {
+  if (!g_ready) return -1;
+  /* Split "/dir/base.<token>.<suffix>" and match entries with the same
+     directory + base + suffix, ignoring the token between the first and
+     second '.' of the last component.  This bridges retail ("Nin_NX_NVN")
+     and development/dump ("Nngfx_NX_NVN") resource archive names. */
+  const char *slash = strrchr(path, '/');
+  const char *base = slash ? slash + 1 : path;
+  const char *dot1 = strchr(base, '.');
+  if (!dot1) return -2;
+  const char *dot2 = strchr(dot1 + 1, '.');
+  if (!dot2) return -2;
+  size_t dir_len = (size_t)(base - path);
+  size_t base_len = (size_t)(dot1 - base);
+  size_t suffix_len = strlen(dot2);
+  for (uint32_t i = 0; i < g_count; i++) {
+    const uint8_t *e = g_index + g_entries + (size_t)i * 24;
+    uint32_t noff, nlen;
+    memcpy(&noff, e + 16, 4);
+    memcpy(&nlen, e + 20, 4);
+    const char *p = (const char *)(g_index + g_strings + noff);
+    if (nlen <= suffix_len + base_len + dir_len) continue;
+    const char *pb = p + dir_len;
+    const char *pd1 = strchr(pb, '.');
+    if (!pd1) continue;
+    const char *pd2 = strchr(pd1 + 1, '.');
+    if (!pd2) continue;
+    if ((size_t)(pb - p) != dir_len) continue;
+    if ((size_t)(pd1 - pb) != base_len) continue;
+    if (strncmp(p, path, dir_len) || strncmp(pb, base, base_len) ||
+        strlen(pd2) != suffix_len || strcmp(pd2, dot2)) continue;
+    if (off) memcpy(off, e, 8);
+    if (size) memcpy(size, e + 8, 8);
+    return 0;
+  }
+  return -2;
+}
+
 int nx_romfs_read(uint64_t offset, void *dst, size_t size) {
   if (!g_ready || size > 0x7fffffff) return -1;
+  /* Bit 63 marks entries served from the local overlay blob (resource archives
+     extracted from Bootup packs at build time).  It is preloaded, so serve it
+     synchronously instead of through the HTTP Range bridge. */
+  if (offset >> 63) {
+    uint64_t off = offset & ~(1ull << 63);
+    if (!g_overlay || off > g_overlay_size || size > g_overlay_size - off) return -1;
+    memcpy(dst, g_overlay + off, size);
+    return (int)size;
+  }
   return nx_range_fetch("/data/botw160/romfs/romfs.bin",
                         (uint32_t)offset, (uint32_t)(offset >> 32),
                         (uint32_t)size, (uint32_t)(uintptr_t)dst);
