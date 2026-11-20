@@ -22,9 +22,11 @@ def main() -> int:
     for mp in args.manifest:
         man = json.loads(mp.read_text())
         mod, base = man["module"], man["base"]
-        by_mod[mod] = {"base": base, "count": len(man["functions"])}
+        extras = set(man.get("extras", []))
+        by_mod[mod] = {"base": base, "count": len(man["functions"]), "extras": len(extras)}
         for off in man["functions"]:
-            entries.append((base + off, f"fn_{mod}_{off:x}"))
+            name = f"fn_{mod}x_{off:x}" if off in extras else f"fn_{mod}_{off:x}"
+            entries.append((base + off, name))
     entries.sort()
 
     lines = ['#include "cpu.h"', '#include "loader.h"', '#include <stdio.h>', ""]

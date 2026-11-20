@@ -133,7 +133,51 @@ def add_call_targets(img: bytes, text_end: int, starts: list[int]) -> list[int]:
         src_start, src_end = primary_of(ins.address)
         if mn == "bl" or not (src_start <= t < src_end):
             out.add(t)
-    return sorted(out)
+    # Function-pointer targets in rodata/data are recovered from the module's
+    # relocations (see lift_nso.pointer_targets), not by scanning raw words:
+    # the NSO image holds unrelocated data, and arbitrary integers look like
+    # code pointers. Extras are entry copies, so they must not split eh_frame
+    # functions.
+    return sorted(out), []
+
+
+def pointer_targets(module: str, tabmods, text_end: int, primary_starts: list[int]) -> list[int]:
+    """Interior code pointers taken from the verified relocation tables.
+
+    The NSO image stores data before rtld runs, so scanning it for 8-byte values
+    is wrong (small integers look like code pointers). The reference tables keep
+    the relocations: R_AARCH64_RELATIVE addends and ABS64/GLOB_DAT symbols that
+    land inside the module's text are real function pointers (vtables, callback
+    slots, jump tables). Those that are not already primary entries become the
+    extra entry copies the dispatcher needs.
+    """
+    starts = set(primary_starts)
+    table = tabmods.get(module)
+    if table is None:
+        return []
+    defined: dict[str, tuple[str, int]] = {}
+    for name, m in tabmods.items():
+        for s in m.symbols:
+            if s.defined:
+                defined.setdefault(s.name, (name, s.value))
+    extra: set[int] = set()
+    for r in table.relocs:
+        t = None
+        if r.kind == 1027:  # R_AARCH64_RELATIVE
+            t = r.addend
+        elif 0 <= r.symbol < len(table.symbols):
+            s = table.symbols[r.symbol]
+            if s.defined:
+                t = s.value + r.addend
+            else:
+                where = defined.get(s.name)
+                if where is not None and where[0] == module:
+                    t = where[1] + r.addend
+        if t is None or t == 0 or t % 4:
+            continue
+        if 0 < t < text_end and t not in starts:
+            extra.add(t)
+    return sorted(extra)
 
 
 def init_array(img: bytes) -> tuple[int, int]:

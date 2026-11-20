@@ -21,8 +21,9 @@ void nx_mem_free(void) {
   free(nx_alias_map); nx_alias_map = NULL;
 }
 
-extern Ctx *nx_cur_ctx;
-void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) {
+// The wasm boot defines this; native test runners link without it.
+__attribute__((weak)) Ctx *nx_cur_ctx;
+__attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) {
   fprintf(stderr, "[nx] guest memory fault: %s addr=%#llx size=%zu pc=%#llx\n",
           what ? what : "?", (unsigned long long)addr, size, (unsigned long long)pc);
   if (nx_cur_ctx) {
@@ -39,6 +40,15 @@ void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) {
       if (vt && vt + 0x68 <= nx_mem_size) memcpy(&m60, nx_mem + vt + 0x60, 8);
       fprintf(stderr, "[nx] x21 obj=%#llx vtable=%#llx vt+0x60=%#llx\n",
               (unsigned long long)obj, (unsigned long long)vt, (unsigned long long)m60);
+    }
+    uint64_t fp = c->x[29];
+    for (int i = 0; i < 12 && fp && fp + 16 <= nx_mem_size; i++) {
+      uint64_t prev, ret;
+      memcpy(&prev, nx_mem + fp, 8); memcpy(&ret, nx_mem + fp + 8, 8);
+      fprintf(stderr, "[nx]   frame[%d] fp=%#llx ret=%#llx\n", i,
+              (unsigned long long)fp, (unsigned long long)ret);
+      if (prev <= fp) break;
+      fp = prev;
     }
   }
   abort();
@@ -66,16 +76,19 @@ uint64_t nx_read_counter(void) {
 }
 
 uint64_t nx_steps = 0;
-uint64_t nx_step_limit = 20000000ull;
+uint64_t nx_step_limit = 200000000ull;
+__attribute__((weak)) void nx_dump_threads(void) {}
 
 void nx_tick(Ctx *c, uint64_t pc) {
-  if ((++nx_steps & 0xFFFFF) == 0)
+  uint64_t s = __atomic_add_fetch(&nx_steps, 1, __ATOMIC_RELAXED);
+  if ((s & 0xFFFFF) == 0)
     fprintf(stderr, "[tick] %llu steps pc=%#llx sp=%#llx\n",
-            (unsigned long long)nx_steps, (unsigned long long)pc, (unsigned long long)c->sp);
-  if (nx_steps > nx_step_limit) {
+            (unsigned long long)s, (unsigned long long)pc, (unsigned long long)c->sp);
+  if (s > nx_step_limit) {
     fprintf(stderr, "[tick] instruction budget exhausted at pc=%#llx sp=%#llx x0=%#llx x1=%#llx\n",
             (unsigned long long)pc, (unsigned long long)c->sp,
             (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
+    nx_dump_threads();
     abort();
   }
 }

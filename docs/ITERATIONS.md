@@ -98,7 +98,38 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - Fixes that got here: pair base-overlap (ldp/stp with base==destination), exclusive monitors with `wzr`/`xzr`, `clz/cls`, atomic exclusives, symbol HLE overrides, heap/pool layout.
 
 **Current blocker:**
-- nnMain immediately calls a null function pointer at `sdk+0x2ba440` (x0=0). This is the game's own startup, which needs the filesystem (RomFS / `fsp-srv`) and graphics services; the generic empty service replies leave an object null. Next: implement `fsp-srv` + RomFS reads over the Range bridge, then NVN/WebGPU.
+- NVN initialization: after vi/hid/fs are host-stubbed, `nnMain` reaches `nvn::InitializeGraphics`
+  and the sdk's NVN driver (`NvWsiSetCallbacks` region) calls a null function pointer
+  (`sdk+0x4028d0`, x21=0). The sdk driver loads the system NVN module, which is not part of
+  the game dump, so R5 must take over `nvnBootstrapLoader` (sdk+0x442460) and provide the
+  NVN interface host-side, as the reference runtime does.
+
+**R4 progress (2026-11-20, second milestone):**
+- [x] **Build regression fixed**: the ad-hoc rodata pointer scan that produced 26k bogus
+  "extras" was replaced with relocation-derived function pointers; extra ranges are now
+  disjoint; block-level AOT chunks straight-line runs every 192 instructions so no wasm
+  function exceeds the 50k-local engine limit. Full clean build: 136 parts, 553 MB wasm.
+- [x] **fs HLE** (`fs_hle.c`): all 23 `nn::fs` entry points main imports (RomFS reads through
+  the Range bridge, in-memory save/temp/cache VFS, mount/open/read/close, save-data probes).
+- [x] **vi HLE** (`vi_hle.c`): display/layer/native-window are static host objects; vi:m/vi:s/vi:u
+  proxies are no longer used.
+- [x] **hid HLE** (`hid_hle.c`): one full-key controller, no shared-memory accessor, no motion.
+- [x] **Memory SVCs match the reference**: real QueryMemory map (the SDK's SVC #6 takes the
+  address in X2!), alias-region MapPhysicalMemory (VAMM), copy-based stack MapMemory/Unmap,
+  StackRegion inside the identity layout, MapPhysicalMemory pages backed from an arena tail.
+- [x] **Synchronization SVCs**: svcArbitrateLock/Unlock and WaitProcessWideKeyAtomic/Signal now
+  block on a futex-style pthread table; condvar waits re-acquire the mutex.
+- [x] **Guest threads run**: two guest threads created and scheduled during startup
+  (alias stacks allocated and moved, TLS per thread, SleepThread/ExitThread handled).
+- [x] Boot now: nnMain → hid init → applet/oe → fs/romfs → vi → thread manager → NVN init.
+
+**Not completed:**
+- [ ] NVN interface HLE (bootstrap + device/window/queue/command buffers) → WebGPU backend.
+- [ ] applet/oe proxy ABI (still symbol-stubbed for bring-up).
+- [ ] Audio, input mapping, saves persistence (R8).
+
+**Evidence:** `npx playwright test tests/browser/r3.spec.mjs` (pass, boot ~1.3 s to nnMain +
+NVN-init fault), `build/wasm/botw_main.wasm` (553 MB), full build log `build/lift/relink13.log`.
 
 **Previous blocker (kept for reference):**
 - After the appletOE application-proxy response, the SDK calls a **null guest function pointer** at `sdk+0x54c48` (fault addr 0). The proxy object needs a real host-side implementation (vtable/session ABI), not a generic IPC session. Next: implement the applet proxy and stop returning generic sessions; port `applet`/`oe` HLE from the reference `applet_host.c`/`services.c`.

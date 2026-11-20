@@ -2,7 +2,9 @@
 #include "cpu.h"
 #include "loader.h"
 #include "ipc.h"
+#include "romfs.h"
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __EMSCRIPTEN__
@@ -13,6 +15,32 @@
 
 static Ctx g;
 static char g_status[4096];
+
+/* Guest layout (see docs/botw-1.6.0.md). Modules, thread stacks and the heap are
+   identity-mapped; the alias region is page-table backed (nx_alias_map) and is
+   what MapPhysicalMemory commits for VAMM/physical-memory heaps. The SDK's
+   stack allocator takes its range from svcGetInfo(14/15), so that range is kept
+   clear of the module image, the main stack and the TLS page. */
+#define GUEST_MODULES_BASE 0x01000000ull
+#define GUEST_MODULES_END  0x06000000ull
+#define GUEST_STACK_REGION 0x06000000ull
+#define GUEST_STACK_REGION_SIZE 0x03000000ull   /* 48 MiB: thread/alias stacks */
+#define GUEST_MAIN_STACK_TOP 0x0A000000ull      /* main thread stack below the heap */
+#define GUEST_HEAP_BASE    0x0A000000ull
+#define GUEST_HEAP_END     0xCD500000ull
+#define GUEST_TLS          0x0E000000ull
+#define GUEST_EXC_CTX      0x0E300000ull
+/* Physical backing for alias-region pages lives in the unused tail of the arena. */
+#define GUEST_ALIAS_SCRATCH GUEST_HEAP_END
+
+#define MAX_STACK_MAPS 256
+typedef struct { uint64_t dst, src, size; } StackMap;
+static StackMap g_stack_maps[MAX_STACK_MAPS];
+static unsigned g_stack_map_count;
+static uint8_t g_alias_committed[NX_ALIAS_SIZE >> 12];
+static uint64_t g_alias_scratch_next;
+static uint64_t g_heap_size;
+
 
 #define MAX_GT 64
 typedef struct {
@@ -33,7 +61,11 @@ static void *guest_thread_main(void *p) {
   if (tls + 0x1000 < nx_mem_size) memset(nx_mem + tls, 0, 0x1000);
   t->ctx.tpidr_el0 = tls;
   t->ctx.tpidrro_el0 = tls;
+  fprintf(stderr, "[gt] start entry=%#llx sp=%#llx arg=%#llx tls=%#llx\n",
+          (unsigned long long)t->entry, (unsigned long long)t->sp,
+          (unsigned long long)t->arg, (unsigned long long)tls);
   nx_dispatch(&t->ctx, t->entry);
+  fprintf(stderr, "[gt] thread returned entry=%#llx\n", (unsigned long long)t->entry);
   t->finished = 1;
   return NULL;
 }
@@ -53,7 +85,10 @@ static int thread_start(uint32_t h) {
   if (i < 0 || i >= MAX_GT || !gthreads[i].used) return -1;
   if (gthreads[i].started) return 0;
   gthreads[i].started = 1;
-  return pthread_create(&gthreads[i].pt, NULL, guest_thread_main, &gthreads[i]);
+  int rc = pthread_create(&gthreads[i].pt, NULL, guest_thread_main, &gthreads[i]);
+  fprintf(stderr, "[gt] pthread_create h=%#x rc=%d entry=%#llx\n", h, rc,
+          (unsigned long long)gthreads[i].entry);
+  return rc;
 }
 static void thread_wait(uint32_t h) {
   int i = (int)(h - 0x1000);
@@ -76,6 +111,109 @@ void nx_cb_inits(Ctx *c) { nx_run_init_arrays(c); }
 void nx_cb_finis(Ctx *c) { nx_run_fini_arrays(c); }
 
 Ctx *nx_cur_ctx;
+
+/* Called by nx_tick when the instruction budget is exhausted: show where every
+   guest thread was, so a stall can be attributed. */
+void nx_dump_threads(void) {
+  fprintf(stderr, "[gt] main pc=%#llx sp=%#llx x0=%#llx\n",
+          (unsigned long long)g.pc, (unsigned long long)g.sp,
+          (unsigned long long)g.x[0]);
+  for (int i = 0; i < MAX_GT; i++)
+    if (gthreads[i].used)
+      fprintf(stderr, "[gt] thread %d started=%d finished=%d pc=%#llx sp=%#llx x0=%#llx entry=%#llx\n",
+              i, gthreads[i].started, gthreads[i].finished,
+              (unsigned long long)gthreads[i].ctx.pc, (unsigned long long)gthreads[i].ctx.sp,
+              (unsigned long long)gthreads[i].ctx.x[0], (unsigned long long)gthreads[i].entry);
+}
+
+/* ---------- process-wide keys (futex-style guest synchronization) ----------
+   Horizon implements critical sections/condvars with svcArbitrateLock and
+   svcWaitProcessWideKeyAtomic. Map every key address onto a host mutex+cond so
+   waiting guest threads block instead of spinning. */
+#define NX_FUTEX_SLOTS 512
+typedef struct { pthread_mutex_t m; pthread_cond_t c; } NxFutex;
+static NxFutex g_futex[NX_FUTEX_SLOTS];
+static pthread_once_t g_futex_once = PTHREAD_ONCE_INIT;
+static void futex_init(void) {
+  for (int i = 0; i < NX_FUTEX_SLOTS; i++) {
+    pthread_mutex_init(&g_futex[i].m, NULL);
+    pthread_cond_init(&g_futex[i].c, NULL);
+  }
+}
+static NxFutex *futex_for(uint64_t addr) {
+  pthread_once(&g_futex_once, futex_init);
+  return &g_futex[((addr >> 2) * 2654435761u) % NX_FUTEX_SLOTS];
+}
+
+static uint32_t *guest_u32(Ctx *c, uint64_t addr) {
+  return (uint32_t *)(nx_mem + nx_g2p(addr, 4, c->pc));
+}
+
+/* Wait until *m == tag, re-acquiring the user lock. */
+static void lock_reacquire(Ctx *c, uint64_t lock_addr, uint32_t tag) {
+  uint32_t *w = guest_u32(c, lock_addr);
+  if (tag == 0) return;
+  for (;;) {
+    uint32_t v = __atomic_load_n(w, __ATOMIC_ACQUIRE);
+    if (v == 0) {
+      uint32_t expected = 0;
+      if (__atomic_compare_exchange_n(w, &expected, tag, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+      continue;
+    }
+    NxFutex *f = futex_for(lock_addr);
+    pthread_mutex_lock(&f->m);
+    if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != 0)
+      pthread_cond_wait(&f->c, &f->m);
+    pthread_mutex_unlock(&f->m);
+  }
+}
+
+static void svc_arbitrate_lock(Ctx *c, uint64_t lock_addr, uint32_t tag) {
+  lock_reacquire(c, lock_addr, tag);
+}
+
+static void svc_arbitrate_unlock(Ctx *c, uint64_t lock_addr) {
+  uint32_t *w = guest_u32(c, lock_addr);
+  __atomic_store_n(w, 0, __ATOMIC_RELEASE);
+  NxFutex *f = futex_for(lock_addr);
+  pthread_mutex_lock(&f->m);
+  pthread_cond_broadcast(&f->c);
+  pthread_mutex_unlock(&f->m);
+}
+
+static void svc_wait_key(Ctx *c, uint64_t mutex_addr, uint64_t cond_addr,
+                         uint32_t tag, uint64_t timeout) {
+  if (mutex_addr) {
+    uint32_t *m = guest_u32(c, mutex_addr);
+    if (__atomic_load_n(m, __ATOMIC_ACQUIRE) == tag)
+      __atomic_store_n(m, 0, __ATOMIC_RELEASE);
+  }
+  NxFutex *f = futex_for(cond_addr);
+  pthread_mutex_lock(&f->m);
+  if (timeout == ~0ull) {
+    pthread_cond_wait(&f->c, &f->m);
+  } else {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(timeout / 1000000000ull);
+    ts.tv_nsec += (long)(timeout % 1000000000ull);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(&f->c, &f->m, &ts);
+  }
+  pthread_mutex_unlock(&f->m);
+  /* Horizon re-acquires the mutex on behalf of the waiter before returning. */
+  if (mutex_addr) lock_reacquire(c, mutex_addr, tag);
+}
+
+static void svc_signal_key(Ctx *c, uint64_t cond_addr, int32_t count) {
+  NxFutex *f = futex_for(cond_addr);
+  pthread_mutex_lock(&f->m);
+  if (count <= 0) pthread_cond_broadcast(&f->c);
+  else while (count-- > 0) pthread_cond_signal(&f->c);
+  pthread_mutex_unlock(&f->m);
+  (void)c;
+}
 
 void nx_hle_unresolved(Ctx *c, uint64_t addr) {
   static unsigned count;
@@ -108,21 +246,103 @@ void nx_svc(Ctx *c, uint32_t imm) {
   switch (imm) {
     case 0x01: { /* SetHeapSize(out, size) */
       uint64_t size = x1;
-      const uint64_t image = 0x06000000ull;      /* modules end */
-      const uint64_t pool = 0xCD500000ull;       /* BOTW application pool */
-      const uint64_t heap_base = 0x0A000000ull;
+      const uint64_t image = GUEST_MODULES_END;
+      const uint64_t pool = GUEST_HEAP_END;
+      const uint64_t heap_base = GUEST_HEAP_BASE;
       if (size > pool - image || size > nx_mem_size - heap_base || (size & 0x1FFFFF)) {
         c->x[0] = 0xd401; c->x[1] = 0;
       } else {
+        g_heap_size = size;
         c->x[0] = 0; c->x[1] = heap_base;
       }
       break;
     }
-    case 0x02: case 0x03: case 0x04: case 0x05:
-      c->x[0] = 0; break;
+    case 0x02: case 0x03: c->x[0] = 0; break;  /* SetMemoryPermission / Attribute */
+    case 0x04: case 0x05: { /* MapMemory(dst, src, size) / UnmapMemory(dst, size) */
+      static unsigned mc;
+      if (mc++ < 16)
+        fprintf(stderr, "[sync] svc%#x MapMemory dst=%#llx src=%#llx size=%#llx tid=%p\n",
+                imm, (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)x2,
+                (void *)(uintptr_t)pthread_self());
+      if (imm == 0x05) {
+        uint64_t dst = x0, size = x1;
+        unsigned found = g_stack_map_count;
+        for (unsigned i = 0; i < g_stack_map_count; i++)
+          if (g_stack_maps[i].dst == dst && g_stack_maps[i].size == size) { found = i; break; }
+        if (found == g_stack_map_count) { c->x[0] = 0xd401; break; }
+        StackMap *m = &g_stack_maps[found];
+        uint64_t d = nx_g2p(m->dst, (size_t)m->size, c->pc), s = nx_g2p(m->src, (size_t)m->size, c->pc);
+        memcpy(nx_mem + s, nx_mem + d, (size_t)m->size);
+        g_stack_maps[found] = g_stack_maps[--g_stack_map_count];
+        c->x[0] = 0; break;
+      }
+      {
+        uint64_t dst = x0, src = x1, size = x2;
+        if (!size || ((dst | src | size) & 0xFFF)) { c->x[0] = 0xcc01; break; }
+        int dst_ok = dst >= GUEST_STACK_REGION && size <= GUEST_STACK_REGION_SIZE &&
+                     dst - GUEST_STACK_REGION <= GUEST_STACK_REGION_SIZE - size;
+        int in_heap = g_heap_size && src >= GUEST_HEAP_BASE && size <= g_heap_size &&
+                      src - GUEST_HEAP_BASE <= g_heap_size - size;
+        int in_alias = src >= NX_ALIAS_BASE && size <= NX_ALIAS_SIZE &&
+                       src - NX_ALIAS_BASE <= NX_ALIAS_SIZE - size;
+        if (!dst_ok || (!in_heap && !in_alias)) { c->x[0] = 0xdc01; break; }
+        if (in_alias) {
+          unsigned p = (unsigned)((src - NX_ALIAS_BASE) >> 12);
+          int ok = 1;
+          for (uint64_t i = 0; i < size / 0x1000; i++) if (!g_alias_committed[p + i]) ok = 0;
+          if (!ok) { c->x[0] = 0xdc01; break; }
+        }
+        int overlap = 0;
+        for (unsigned i = 0; i < g_stack_map_count; i++) {
+          StackMap *m = &g_stack_maps[i];
+          if (dst < m->dst + m->size && m->dst < dst + size) overlap = 1;
+          if (src < m->src + m->size && m->src < src + size) overlap = 1;
+        }
+        if (overlap) { c->x[0] = 0xdc01; break; }
+        if (g_stack_map_count == MAX_STACK_MAPS) { c->x[0] = 0xd401; break; }
+        uint64_t d = nx_g2p(dst, (size_t)size, c->pc), s = nx_g2p(src, (size_t)size, c->pc);
+        memcpy(nx_mem + d, nx_mem + s, (size_t)size);
+        g_stack_maps[g_stack_map_count].dst = dst;
+        g_stack_maps[g_stack_map_count].src = src;
+        g_stack_maps[g_stack_map_count].size = size;
+        g_stack_map_count++;
+        c->x[0] = 0; break;
+      }
+    }
     case 0x06: { /* QueryMemory(out, addr) */
-      struct { uint64_t base, size; uint32_t state, attr, perm, ipc, device, pad; } info =
-        {0x20000000ull, 0xCD500000ull, 0x10, 0, 3, 0, 0, 0};
+      static unsigned qc;
+      if (qc++ < 0)
+        fprintf(stderr, "[sync] QueryMemory x0=%#llx x1=%#llx x2=%#llx x3=%#llx pc=%#llx\n",
+                (unsigned long long)x0, (unsigned long long)x1,
+                (unsigned long long)x2, (unsigned long long)x3, (unsigned long long)c->pc);
+      /* Nintendo's SVC #6 wrapper: X0 = MemoryInfo out, X1 = Result out,
+         X2 = address to query. */
+      uint64_t addr = x2;
+      uint64_t base = addr & ~0xFFFull, size = 0x1000;
+      uint32_t state = 0, perm = 0, attr = 0;
+      if (addr >= GUEST_HEAP_BASE && addr < GUEST_HEAP_BASE + g_heap_size) {
+        base = GUEST_HEAP_BASE; size = g_heap_size; state = 5; perm = 3;
+      } else if (addr < GUEST_MODULES_END) {
+        base = GUEST_MODULES_BASE; size = GUEST_MODULES_END - GUEST_MODULES_BASE; state = 2; perm = 3;
+      } else if (addr < GUEST_MAIN_STACK_TOP) {
+        /* thread stack region: free unless a moved stack lives there (checked below) */
+        base = GUEST_STACK_REGION; size = GUEST_MAIN_STACK_TOP - GUEST_STACK_REGION;
+      } else if (addr >= NX_ALIAS_BASE && addr < NX_ALIAS_BASE + NX_ALIAS_SIZE) {
+        unsigned p = (unsigned)((addr - NX_ALIAS_BASE) >> 12), lo = p, hi = p + 1;
+        int m0 = g_alias_committed[p];
+        while (lo > 0 && g_alias_committed[lo - 1] == m0) lo--;
+        while (hi < (NX_ALIAS_SIZE >> 12) && g_alias_committed[hi] == m0) hi++;
+        base = NX_ALIAS_BASE + (uint64_t)lo * 0x1000;
+        size = (uint64_t)(hi - lo) * 0x1000;
+        state = m0 ? 5 : 0; perm = m0 ? 3 : 0;
+      }
+      for (unsigned i = 0; i < g_stack_map_count; i++) {
+        StackMap *m = &g_stack_maps[i];
+        if (addr >= m->dst && addr < m->dst + m->size) { base = m->dst; size = m->size; state = 0xb; perm = 3; attr = 0; break; }
+        if (addr >= m->src && addr < m->src + m->size) { base = m->src; size = m->size; state = 5; perm = 0; attr = 4; break; }
+      }
+      struct { uint64_t base, size; uint32_t state, attr, perm, device, ipc, pad; } info =
+        {base, size, state, attr, perm, 0, 0, 0};
       if (x0 && x0 + sizeof info <= nx_mem_size) memcpy(nx_mem + x0, &info, sizeof info);
       c->x[0] = 0; c->x[1] = 0; break;
     }
@@ -132,8 +352,21 @@ void nx_svc(Ctx *c, uint32_t imm) {
       c->x[0] = h ? 0 : 0xd01; c->x[1] = (uint64_t)h; break;
     }
     case 0x09: c->x[0] = thread_start((uint32_t)x0) == 0 ? 0 : 0xd01; break;
-    case 0x0a: fprintf(stderr, "[svc] ExitThread\n"); break;
-    case 0x0b: c->x[0] = 0; break;      /* SleepThread */
+    case 0x0a: {
+      fprintf(stderr, "[gt] ExitThread tid=%p\n", (void *)(uintptr_t)pthread_self());
+      c->x[0] = 0; break;
+    }
+    case 0x0b: {                        /* SleepThread(ns) */
+      int64_t ns = (int64_t)x0;
+      if (ns > 0) {
+        long us = (long)(ns / 1000);
+        if (us > 10000) us = 10000;
+        if (us > 0) usleep((useconds_t)us);
+      } else {
+        sched_yield();
+      }
+      c->x[0] = 0; break;
+    }
     case 0x0c: c->x[0] = 0; c->x[1] = 44; break;
     case 0x0e: c->x[0] = 0; c->x[1] = 0; c->x[2] = 15; break;
     case 0x10: c->x[0] = 0; break;
@@ -141,9 +374,28 @@ void nx_svc(Ctx *c, uint32_t imm) {
     case 0x13: case 0x14: c->x[0] = 0; break;
     case 0x15: c->x[0] = 0; break;
     case 0x16: thread_close((uint32_t)x0); c->x[0] = 0; break;
-    case 0x18: thread_wait((uint32_t)x0); c->x[0] = 0; break;
-    case 0x1a: c->x[0] = 0; break;      /* ArbitrateLock */
-    case 0x1b: c->x[0] = 0; break;
+    case 0x18: {
+      static unsigned wc;
+      if (wc++ < 0)
+        fprintf(stderr, "[sync] WaitSynchronization tid=%p handle=%#llx timeout=%#llx\n",
+                (void *)(uintptr_t)pthread_self(), (unsigned long long)x0, (unsigned long long)x1);
+      thread_wait((uint32_t)x0); c->x[0] = 0; break;
+    }
+    case 0x1a: case 0x1b: case 0x1c: case 0x1d: {
+      static unsigned sc;
+      if (sc++ < 0) {
+        uint32_t lv = 0xdeadbeef;
+        if (x1 + 4 <= nx_mem_size) memcpy(&lv, nx_mem + nx_g2p(x1, 4, c->pc), 4);
+        fprintf(stderr, "[sync] svc%#x tid=%p x0=%#llx x1=%#llx x2=%#llx x3=%#llx word=%#x\n",
+                imm, (void *)(uintptr_t)pthread_self(), (unsigned long long)x0,
+                (unsigned long long)x1, (unsigned long long)x2, (unsigned long long)x3, lv);
+      }
+      if (imm == 0x1a) svc_arbitrate_lock(c, x1, (uint32_t)x2);
+      else if (imm == 0x1b) svc_arbitrate_unlock(c, x0);
+      else if (imm == 0x1c) svc_wait_key(c, x0, x1, (uint32_t)x2, x3);
+      else svc_signal_key(c, x0, (int32_t)x1);
+      c->x[0] = 0; break;
+    }
     case 0x1e: c->x[0] = nx_read_counter(); break;
     case 0x24: c->x[0] = 0; c->x[1] = 1; break;
     case 0x25: c->x[0] = 0; c->x[1] = (uint64_t)(uintptr_t)pthread_self(); break;
@@ -182,35 +434,73 @@ void nx_svc(Ctx *c, uint32_t imm) {
       fprintf(stderr, "[guest] %s\n", msg);
       c->x[0] = 0; break;
     }
+    case 0x2c: case 0x2d: { /* Map/UnmapPhysicalMemory over the alias region */
+      uint64_t addr = x0, size = x1;
+      if (!size || ((addr | size) & 0xFFF)) { c->x[0] = 0xcc01; break; }
+      if (addr < NX_ALIAS_BASE || size > NX_ALIAS_SIZE ||
+          addr - NX_ALIAS_BASE > NX_ALIAS_SIZE - size) { c->x[0] = 0xdc01; break; }
+      unsigned first = (unsigned)((addr - NX_ALIAS_BASE) >> 12), count = (unsigned)(size >> 12);
+      if (imm == 0x2d) {
+        for (unsigned i = 0; i < count; i++)
+          if (g_alias_committed[first + i]) {
+            g_alias_committed[first + i] = 0;
+            nx_alias_map[first + i] = NX_PAGE_UNMAPPED;
+          }
+        c->x[0] = 0; break;
+      }
+      uint64_t scratch = nx_mem_size > GUEST_ALIAS_SCRATCH ? nx_mem_size - GUEST_ALIAS_SCRATCH : 0;
+      unsigned fresh = 0;
+      for (unsigned i = 0; i < count; i++) if (!g_alias_committed[first + i]) fresh++;
+      if ((uint64_t)fresh * 0x1000 > scratch - g_alias_scratch_next) {
+        c->x[0] = 0x10801; break; /* LimitReached */
+      }
+      for (unsigned i = 0; i < count; i++) {
+        if (g_alias_committed[first + i]) continue;
+        uint32_t phys = (uint32_t)(GUEST_ALIAS_SCRATCH + g_alias_scratch_next);
+        g_alias_scratch_next += 0x1000;
+        nx_alias_map[first + i] = phys;
+        g_alias_committed[first + i] = 1;
+      }
+      c->x[0] = 0; break;
+    }
     case 0x29: {                        /* GetInfo(out, id, handle) */
       uint64_t value = 0;
       switch ((unsigned)x1) {
         case 0: value = 7; break;
         case 1: value = 0x0ffffffff0000000ull; break;
-        case 2: value = 0x0F000000ull; break;
-        case 3: value = 0x10000000ull; break;
-        case 4: value = 0x20000000ull; break;
-        case 5: value = 0xCD500000ull; break;
-        case 6: case 21: value = 0xCD500000ull; break;
-        case 7: case 22: value = 0; break;
+        case 2: value = NX_ALIAS_BASE; break;                 /* AliasRegionAddress */
+        case 3: value = NX_ALIAS_SIZE; break;                 /* AliasRegionSize */
+        case 4: value = GUEST_HEAP_BASE; break;
+        case 5: value = GUEST_HEAP_END - GUEST_HEAP_BASE; break;
+        case 6: value = GUEST_HEAP_END; break;                /* TotalMemorySize (pool) */
+        case 7: value = g_heap_size; break;                   /* UsedMemorySize */
         case 8: case 10: value = 0; break;
         case 11: value = 0x123456789abcdef0ull; break;
-        case 12: value = 0x00100000ull; break;
-        case 13: value = 0x10000000ull; break;
-        case 14: value = 0x10000000ull; break;
-        case 15: value = 0x10000000ull; break;
-        case 16: value = 0x2000000ull; break;
-        case 17: value = 0; break;
+        case 12: value = GUEST_MODULES_BASE; break;           /* AslrRegionAddress */
+        case 13: value = NX_ALIAS_BASE - GUEST_MODULES_BASE; break;
+        case 14: value = GUEST_STACK_REGION; break;           /* StackRegionAddress */
+        case 15: value = GUEST_STACK_REGION_SIZE; break;      /* StackRegionSize */
+        case 16: value = 0x2000000ull; break;                 /* SystemResourceSizeTotal */
+        case 17: value = 0x4000; break;                       /* SystemResourceSizeUsed */
         case 18: value = 0x01007EF00011E000ull; break;
-        case 20: value = 0x0E000000ull; break;
+        case 20: value = GUEST_EXC_CTX; break;                /* UserExceptionContextAddress */
+        case 21: value = GUEST_HEAP_END; break;               /* TotalNonSystemMemorySize */
+        case 22: value = g_heap_size; break;                  /* UsedNonSystemMemorySize */
         case 23: value = 1; break;
+        case 25: case 26: case 27: case 28: case 29: case 30: case 31: case 32:
+          value = 0; break;
         case 33: value = 0x1000; break;
         default: value = 0; break;
+      }
+      {
+        static unsigned gcnt;
+        if (gcnt++ < 0)
+          fprintf(stderr, "[svc] GetInfo id=%llu -> %#llx pc=%#llx\n",
+                  (unsigned long long)x1, (unsigned long long)value, (unsigned long long)c->pc);
       }
       c->x[0] = 0; c->x[1] = value; break;
     }
     case 0x2a: case 0x2b: case 0x36: c->x[0] = 0; break;
-    case 0x2c: case 0x2d: c->x[0] = 0; c->x[1] = 0; break;
     case 0x34: case 0x35: c->x[0] = 0; break;
     default:
       c->x[0] = 0; break;
@@ -233,6 +523,7 @@ int nx_boot(const char *data_dir) {
   fprintf(stderr, "[boot] data=%s\n", data_dir);
   if (nx_mem_init(3400ull << 20) != 0) { append("memory-init-failed"); return -1; }
   nx_ipc_init();
+  nx_romfs_init("/data/romfs-index.bin");
   int rc = nx_loader_init(data_dir);
   if (rc != 0) { snprintf(g_status, sizeof g_status, "loader-failed:%d", rc); return rc; }
   nx_loader_report();
@@ -242,10 +533,10 @@ int nx_boot(const char *data_dir) {
            (unsigned long long)nx_loader.cross,
            (unsigned long long)nx_loader.unresolved);
   memset(&g, 0, sizeof g);
-  // Kernel-provided TLS: ThreadLocalRegion at 0x0E000000 (below the alias region).
-  memset(nx_mem + 0x06100000ull, 0, 0x1000);
-  g.tpidr_el0 = 0x06100000ull;
-  g.tpidrro_el0 = 0x06100000ull;
+  // Kernel-provided TLS: ThreadLocalRegion at GUEST_TLS (below the alias region).
+  memset(nx_mem + GUEST_TLS, 0, 0x1000);
+  g.tpidr_el0 = GUEST_TLS;
+  g.tpidrro_el0 = GUEST_TLS;
   g.sp = 0x09F00000ull;  // top of the 64 MiB guest stack region (0x06000000..0x0A000000)
   g.x[0] = 1;            // main module handle
   g.x[1] = 0;

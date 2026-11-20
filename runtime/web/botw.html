@@ -3,29 +3,32 @@
 <style>body{font:13px/1.5 ui-monospace,Menlo,monospace;background:#0b0d12;color:#d7dce5;margin:20px}
 .ok{color:#6ee7a8}.bad{color:#ff7b7b}pre{white-space:pre-wrap;background:#121722;padding:10px;max-height:70vh;overflow:auto}</style>
 </head><body><h1>NxWeb — Breath of the Wild bring-up</h1>
-<div id="status">booting…</div>
-<canvas id="c" width="320" height="180"></canvas>
+<div id="status">booting in worker…</div>
 <pre id="log">—</pre>
 <script type="module">
 const logs = [];
-console.log('phase: start');
-const push = (s) => { logs.push(String(s)); console.log(String(s)); document.getElementById('log').textContent = logs.join('\n'); };
-try {
-  const { default: createNxBotw } = await import('/build/wasm/botw_main.js');
-  console.log('phase: imported');
-  const m = await createNxBotw({ locateFile: (p) => '/build/wasm/' + p, print: push, printErr: push, onAbort: (w) => push('ABORT: ' + w) });
-  console.log('phase: instantiated');
-  console.log('phase: boot');
-  const rc = m._nx_boot_default();
-  console.log('phase: returned ' + rc);
-  const status = m.UTF8ToString(m._nx_status());
-  window.__botw = { rc, status, pc: String(m._nx_guest_pc()), logs };
-  document.getElementById('status').textContent = 'rc=' + rc + ' ' + status;
-  document.getElementById('status').className = rc === 0 ? 'ok' : 'bad';
-} catch (e) {
-  window.__botw = { error: String(e.stack || e), logs };
-  document.getElementById('status').textContent = 'ERROR: ' + e.message;
-  document.getElementById('status').className = 'bad';
-}
-window.__botwDone = true;
+const status = document.getElementById('status');
+const logel = document.getElementById('log');
+const worker = new Worker('/runtime/web/botw-worker.js', { type: 'module' });
+worker.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === 'log') {
+    logs.push(m.s);
+    console.log(m.s);
+    logel.textContent = logs.join('\n');
+    return;
+  }
+  if (m.type === 'done') {
+    window.__botw = { rc: m.rc, status: m.status, error: m.error, logs: m.logs || logs };
+    status.textContent = m.error ? 'ERROR: ' + m.error.split('\n')[0] : ('rc=' + m.rc + ' ' + (m.status || ''));
+    status.className = m.error ? 'bad' : 'ok';
+    window.__botwDone = true;
+  }
+};
+worker.onerror = (e) => {
+  window.__botw = { error: e.message, logs };
+  status.textContent = 'WORKER ERROR: ' + e.message;
+  status.className = 'bad';
+  window.__botwDone = true;
+};
 </script></body></html>

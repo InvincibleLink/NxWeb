@@ -206,6 +206,9 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
   return ok ? 0 : 1;
 }
 
+static inline uint32_t nx_rbit32(uint32_t v) { return __builtin_bitreverse32(v); }
+static inline uint64_t nx_rbit64(uint64_t v) { return __builtin_bitreverse64(v); }
+
 static inline uint32_t nx_clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32u; }
 static inline uint64_t nx_clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64u; }
 static inline uint32_t nx_cls32(uint32_t v) { int32_t s = (int32_t)v; return (s < 0 ? nx_clz32(~v) : nx_clz32(v)) - 1; }

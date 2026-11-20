@@ -19,6 +19,8 @@ ln -f data/botw160/raw/subsdk0.img build/botw-fs/raw/subsdk0.img
 ln -f data/botw160/native-reference/build-game-data-botw160/runtime-tables.bin \
   build/botw-fs/native-reference/build-game-data-botw160/runtime-tables.bin
 
+python3 tools/make_romfs_index.py
+
 MANIFESTS=()
 for m in "${MODULES[@]}"; do
   if [ ! -f "build/lift/$m/manifest.json" ]; then
@@ -32,18 +34,29 @@ done
 
 PARTS=()
 for m in "${MODULES[@]}"; do
-  for p in build/lift/"$m"/part_*.c; do PARTS+=("$p"); done
+  for p in build/lift/"$m"/part_*.c build/lift/"$m"/extras.c; do [ -f "$p" ] && PARTS+=("$p"); done
 done
-echo "compiling ${#PARTS[@]} parts with $OPT (-P$JOBS) ..."
-printf '%s\n' "${PARTS[@]}" | xargs -P "$JOBS" -I{} bash -c '
-  p="$1"; o="build/obj/${p#build/lift/}"; o="${o%.c}.o"; mkdir -p "$(dirname "$o")"
-  emcc -I runtime/include '"$OPT"' -g0 -msimd128 -pthread -sSHARED_MEMORY=1 -c "$p" -o "$o"
-' _ {} 2>&1 | tee build/lift/emcc.log
+# Objects are derived from the current parts, so removed parts cannot linger.
+OBJS=()
+STALE=()
+for p in "${PARTS[@]}"; do
+  o="build/obj/${p#build/lift/}"; o="${o%.c}.o"
+  OBJS+=("$o")
+  if [ ! -f "$o" ] || [ "$p" -nt "$o" ] || [ runtime/include/cpu.h -nt "$o" ] || [ runtime/include/nx_ops.h -nt "$o" ]; then
+    STALE+=("$p")
+  fi
+done
+echo "compiling ${#STALE[@]}/${#PARTS[@]} parts with $OPT (-P$JOBS) ..."
+if [ ${#STALE[@]} -gt 0 ]; then
+  printf '%s\n' "${STALE[@]}" | xargs -P "$JOBS" -I{} bash -c '
+    p="$1"; o="build/obj/${p#build/lift/}"; o="${o%.c}.o"; mkdir -p "$(dirname "$o")"
+    emcc -I runtime/include '"$OPT"' -g0 -msimd128 -pthread -sSHARED_MEMORY=1 -c "$p" -o "$o"
+  ' _ {} 2>&1 | tee build/lift/emcc.log
+fi
 
 echo "linking ..."
-OBJS=$(find build/obj -name '*.o' | sort)
-emcc $OBJS build/lift/dispatch.c \
-  runtime/src/mem.c runtime/src/loader.c runtime/src/ipc.c runtime/src/overrides.c runtime/src/main_wasm.c \
+emcc "${OBJS[@]}" build/lift/dispatch.c \
+  runtime/src/mem.c runtime/src/loader.c runtime/src/ipc.c runtime/src/overrides.c runtime/src/romfs.c runtime/src/fs_hle.c runtime/src/vi_hle.c runtime/src/hid_hle.c runtime/src/main_wasm.c \
   -I runtime/include "$OPT" -g0 -msimd128 -pthread \
   -sSHARED_MEMORY=1 \
   -sPTHREAD_POOL_SIZE=16 \

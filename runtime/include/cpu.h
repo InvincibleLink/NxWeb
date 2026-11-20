@@ -97,6 +97,11 @@ static inline void nx_pst64(uint64_t a, uint64_t v) {
 
 // Resolve a guest address; alias-region pages are redirected to their physical page.
 static inline uint64_t nx_g2p(uint64_t addr, size_t size, uint64_t pc) {
+  // Pointer authentication (PAC) tags and the SDK's TLS heap tag live in the
+  // high bits. The compact guest layout is entirely below 4 GiB, so any tagged
+  // pointer whose low 32 bits fall inside the arena is folded back.
+  if (addr > 0xFFFFFFFFull && (uint32_t)addr < nx_mem_size)
+    addr = (uint32_t)addr;
   if (addr >= NX_ALIAS_BASE && addr < NX_ALIAS_BASE + NX_ALIAS_SIZE) {
     uint32_t phys = nx_alias_map[(addr - NX_ALIAS_BASE) >> 12];
     if (phys == NX_PAGE_UNMAPPED) nx_fault(addr, size, pc, "alias unmapped");

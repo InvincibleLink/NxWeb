@@ -835,6 +835,13 @@ class Emitter:
             self.wr(ins, dst, f"(({self.rv(ins, b)} >> {lsb}) | ({self.rv(ins, a)} << ({bits - lsb})))", bits)
             return
 
+        if mn == "rbit":
+            dst, src = ops[0], ops[1]
+            bits = self.bits_of(ins, dst)
+            fn = "nx_rbit%d" % bits
+            self.wr(ins, dst, f"{fn}({self.rv(ins, src)})", bits)
+            return
+
         if mn in ("clz", "cls"):
             dst, src = ops[0], ops[1]
             bits = self.bits_of(ins, dst)
@@ -1414,7 +1421,11 @@ def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
         em.emit_function(Function(st, end, insns))
         funcs.append(st)
         return
-    # Large function: emit one C function per basic block, so wasm locals stay small.
+    # Large function: emit one C function per basic block, so wasm locals stay
+    # small. A range with few branches (jump tables, long straight-line code)
+    # would otherwise become one giant C function that exceeds the wasm engine's
+    # 50k-local limit at -O0, so chunk it every CHUNK instructions too.
+    CHUNK = 192
     starts = {st}
     for ins in insns:
         mn = ins.mnemonic
@@ -1424,11 +1435,9 @@ def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
             t = em.branch_target(ins)
             if t is not None and st <= t < end:
                 starts.add(t)
+    for k in range(CHUNK, len(insns), CHUNK):
+        starts.add(insns[k].address)
     blocks = sorted(x for x in starts if st <= x < end and x % 4 == 0)
-    if len(blocks) > 20000:
-        em.emit_function(Function(st, end, []))
-        funcs.append(st)
-        return
     idx = 0
     n = len(insns)
     for k, a in enumerate(blocks):
@@ -1468,3 +1477,29 @@ def lift_module(module: str, base: int, image: bytes, starts: list[int], text_en
             break
     body = "\n".join(em.out)
     return body, funcs, i
+
+
+def lift_extras(module: str, base: int, image: bytes, starts: list[int], text_end: int,
+                extras: list[int]) -> tuple[str, list[int]]:
+    """Lift function-pointer targets that lie inside an eh_frame function as
+    separate entry copies, leaving the primary function's boundaries intact.
+
+    Ranges are cut at the next primary start *and* at the next extra target, so
+    no address is emitted (and defined) twice.
+    """
+    import bisect
+    em = Emitter(module + "x", base, image, set(starts) | set(extras), text_end)
+    funcs: list[int] = []
+    ex = sorted(set(extras))
+    primary = sorted(starts)
+    for k, t in enumerate(ex):
+        i = bisect.bisect_right(primary, t) - 1
+        if i < 0:
+            continue
+        end = primary[i + 1] if i + 1 < len(primary) else text_end
+        if k + 1 < len(ex) and ex[k + 1] < end:
+            end = ex[k + 1]
+        if end <= t:
+            continue
+        _emit_range(em, t, end, funcs)
+    return "\n".join(em.out), funcs

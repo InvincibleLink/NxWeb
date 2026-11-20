@@ -1,5 +1,6 @@
 #include "cpu.h"
 #include "ipc.h"
+#include "romfs.h"
 
 #define CMIF_IN_MAGIC 0x49434653u   /* "SFCI" */
 #define CMIF_OUT_MAGIC 0x4f434653u  /* "SFCO" */
@@ -234,9 +235,56 @@ static void pctl_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
   }
 }
 
+static void fsrom_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+  fprintf(stderr, "[fsrom] cmd=%u type=%u data=%u handles=%u/%u\n",
+          rq->cmd, rq->type, rq->data_size, rq->ncopy, rq->nmove);
+  if (rq->cmd == 4) { /* IStorage::GetSize */
+    uint64_t size = 15131979952ull;
+    ipc_out(rs, &size, sizeof size);
+    rs->result = 0;
+    return;
+  }
+  if (rq->cmd == 0) { /* IStorage::Read(offset, size, out) */
+    uint64_t off = 0, size = 0;
+    if (rq->data_size >= 8) memcpy(&off, rq->data, 8);
+    if (rq->data_size >= 16) memcpy(&size, rq->data + 8, 8);
+    IpcBuffer b = rq->x[0];
+    fprintf(stderr, "[fsrom] Read off=%llu size=%llu buf=%#llx/%llu\n",
+            (unsigned long long)off, (unsigned long long)size,
+            (unsigned long long)b.addr, (unsigned long long)b.size);
+    if (b.addr && size <= b.size && size <= nx_mem_size) {
+      int got = nx_romfs_read(off, nx_mem + b.addr, (size_t)size);
+      if (got > 0) {
+        rs->xout[rs->nxout++] = (IpcBuffer){b.addr, (uint64_t)got, b.index};
+        rs->result = 0;
+        return;
+      }
+    }
+    rs->result = 0x160a;
+    return;
+  }
+  rs->result = 0;
+}
+
+static void fs_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+  fprintf(stderr, "[fs] %s cmd=%u type=%u data=%u special=%u handles=%u/%u\n",
+          s->name, rq->cmd, rq->type, rq->data_size, rq->has_pid, rq->ncopy, rq->nmove);
+  if (rq->cmd == 1) {
+    uint32_t a = nx_ipc_new_session("fsrom", fsrom_handler, NULL);
+    uint32_t b = nx_ipc_new_session("fsrom", fsrom_handler, NULL);
+    if (a) rs->move[rs->nmove++] = a;
+    if (b) rs->move[rs->nmove++] = b;
+  } else if (rq->cmd == 1005 || rq->cmd == 1006 || rq->cmd == 0x3ed) {
+    uint32_t h = nx_ipc_new_session("fsrom", fsrom_handler, NULL);
+    if (h) rs->move[rs->nmove++] = h;
+  }
+  rs->result = 0;
+}
+
 static IpcHandler handler_for(const char *name) {
   if (!strcmp(name, "sm:")) return sm_handler;
   if (!strcmp(name, "set") || !strcmp(name, "set:sys")) return set_handler;
+  if (!strcmp(name, "fsp-srv") || !strncmp(name, "fs:", 3)) return fs_handler;
   if (!strcmp(name, "lm")) return lm_handler;
   if (!strcmp(name, "apm")) return apm_handler;
   if (!strcmp(name, "appletOE")) return applet_handler;
@@ -324,6 +372,11 @@ static void dispatch(IpcSession *s, uint32_t *m) {
   } else {
     fprintf(stderr, "[ipc] %s unsupported message type %u\n", s->name, rq.type);
     abort();
+  }
+  if (!strcmp(s->name, "fsp-srv") || !strncmp(s->name, "fs:", 3) || !strncmp(s->name, "fsrom", 5)) {
+    fprintf(stderr, "[ipc] raw fs:");
+    for (unsigned z = 0; z < 24; z++) fprintf(stderr, " %08x", m[z]);
+    fputc('\n', stderr);
   }
   if (!strcmp(s->name, "appletOE")) {
     fprintf(stderr, "[ipc] raw appletOE:");
