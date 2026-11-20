@@ -68,9 +68,14 @@ static void thread_close(uint32_t h) {
   }
 }
 
-void nx_cb_ready(Ctx *c) { (void)c; }
+void nx_cb_ready(Ctx *c) {
+  nx_run_init_arrays_named(c, "sdk");
+  nx_run_init_arrays_named(c, "subsdk0");
+}
 void nx_cb_inits(Ctx *c) { nx_run_init_arrays(c); }
 void nx_cb_finis(Ctx *c) { nx_run_fini_arrays(c); }
+
+Ctx *nx_cur_ctx;
 
 void nx_hle_unresolved(Ctx *c, uint64_t addr) {
   static unsigned count;
@@ -101,8 +106,18 @@ void nx_svc(Ctx *c, uint32_t imm) {
             imm, (unsigned long long)c->pc, (unsigned long long)x0,
             (unsigned long long)x1, (unsigned long long)x2, (unsigned long long)x3);
   switch (imm) {
-    case 0x01: /* SetHeapSize(out, size) */
-      c->x[0] = 0; c->x[1] = 0x20000000ull; break;
+    case 0x01: { /* SetHeapSize(out, size) */
+      uint64_t size = x1;
+      const uint64_t image = 0x06000000ull;      /* modules end */
+      const uint64_t pool = 0xCD500000ull;       /* BOTW application pool */
+      const uint64_t heap_base = 0x0A000000ull;
+      if (size > pool - image || size > nx_mem_size - heap_base || (size & 0x1FFFFF)) {
+        c->x[0] = 0xd401; c->x[1] = 0;
+      } else {
+        c->x[0] = 0; c->x[1] = heap_base;
+      }
+      break;
+    }
     case 0x02: case 0x03: case 0x04: case 0x05:
       c->x[0] = 0; break;
     case 0x06: { /* QueryMemory(out, addr) */
@@ -216,7 +231,7 @@ EMSCRIPTEN_KEEPALIVE
 int nx_boot(const char *data_dir) {
   g_status[0] = 0;
   fprintf(stderr, "[boot] data=%s\n", data_dir);
-  if (nx_mem_init(3250ull << 20) != 0) { append("memory-init-failed"); return -1; }
+  if (nx_mem_init(3400ull << 20) != 0) { append("memory-init-failed"); return -1; }
   nx_ipc_init();
   int rc = nx_loader_init(data_dir);
   if (rc != 0) { snprintf(g_status, sizeof g_status, "loader-failed:%d", rc); return rc; }
@@ -228,10 +243,10 @@ int nx_boot(const char *data_dir) {
            (unsigned long long)nx_loader.unresolved);
   memset(&g, 0, sizeof g);
   // Kernel-provided TLS: ThreadLocalRegion at 0x0E000000 (below the alias region).
-  memset(nx_mem + 0x0E000000ull, 0, 0x1000);
-  g.tpidr_el0 = 0x0E000000ull;
-  g.tpidrro_el0 = 0x0E000000ull;
-  g.sp = 0x1F000000ull;  // top of the 256 MiB guest stack region
+  memset(nx_mem + 0x06100000ull, 0, 0x1000);
+  g.tpidr_el0 = 0x06100000ull;
+  g.tpidrro_el0 = 0x06100000ull;
+  g.sp = 0x09F00000ull;  // top of the 64 MiB guest stack region (0x06000000..0x0A000000)
   g.x[0] = 1;            // main module handle
   g.x[1] = 0;
   g.x[2] = 0x08000000ull;  // loader_ready callback

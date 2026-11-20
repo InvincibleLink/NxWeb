@@ -206,6 +206,11 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
   return ok ? 0 : 1;
 }
 
+static inline uint32_t nx_clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32u; }
+static inline uint64_t nx_clz64(uint64_t v) { return v ? (uint64_t)__builtin_clzll(v) : 64u; }
+static inline uint32_t nx_cls32(uint32_t v) { int32_t s = (int32_t)v; return (s < 0 ? nx_clz32(~v) : nx_clz32(v)) - 1; }
+static inline uint64_t nx_cls64(uint64_t v) { int64_t s = (int64_t)v; return (s < 0 ? nx_clz64(~v) : nx_clz64(v)) - 1; }
+
 // Scalar FP helpers.
 static inline float nx_fadd_s(float a, float b) { return a + b; }
 static inline double nx_fadd_d(double a, double b) { return a + b; }

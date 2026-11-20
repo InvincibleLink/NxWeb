@@ -83,13 +83,24 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - [x] Guest threads (CreateThread/StartThread/Wait/Close) over Emscripten pthreads; per-thread guest TLS.
 - [x] Atomic exclusive loads/stores (`LDXR/STXR`, 32/64-bit CAS) so guest spinlocks work with real threads.
 - [x] Block-level AOT for large functions (one C function per basic block) to keep wasm locals under the engine limit; full build is 551 MB wasm / ~800k functions and **loads in Chrome**.
-- [x] Boot sequence now: `nn::init::Start` → SVCs → sm Initialize → GetServiceHandle(lm/apm/appletOE) → appletOE control/request handling.
+- [x] Boot sequence now: `nn::init::Start` → SVCs → sm Initialize → GetServiceHandle(lm/apm/aoc:u) → pctl/settings (bypassed by symbol HLE) → `SetHeapSize`.
+- [x] Symbol-level HLE overrides (`runtime/src/overrides.c`): `nn::am::InitializeApplicationInterfaces`, `nn::oe::GetOperationMode/GetDesiredLanguage/GetPerformanceMode`, volume balance, `FinishStartupLogo`, pctl/settings readiness. These remove the applet-proxy ABI dependency for bring-up.
+- [x] `SetHeapSize` enforces the application pool/image bound and returns `0x0A000000`; guest layout: modules `0x01000000..0x06000000`, stack `0x06000000..0x0A000000`, heap `0x0A000000..`, alias `0xF0000000`, arena 3400 MiB.
+- [x] Fixed **pair base-overlap** in the lifter: `ldp/stp xN,...,[xN]` now captures the address in a temporary before writing the destination (this faulted in main startup on `ldp x8,x11,[x8,#0x18]`).
+- [x] Added `clz/cls`; fixed CMIF context responses and SDK constructors at `loader_ready` (sdk/subsdk0 only).
 
 **Findings:**
 - `loader_ready` must **not** run module constructors: doing so faults in the first main init-array entry before the SDK is ready. The `module_inits` callback (later in `nn::init::Start`) is the correct place; it has not been reached yet.
 - appletOE type-6 requests carry a 16-byte CMIF context (SFCI at `+0x30`); responses now mirror it. This fixed the previous `0x1a80a` parse error.
 
+**Milestone (2026-11-20):**
+- **`nnMain` reached** (`[boot] nnMain reached`, guest pc `0x1e53710`). The full chain now runs: `nn::init::Start` → SVCs → sm/lm/apm/aoc:u → pctl/settings (HLE) → `SetHeapSize(0xC3000000)` → nninitStartup → module constructors → nnMain.
+- Fixes that got here: pair base-overlap (ldp/stp with base==destination), exclusive monitors with `wzr`/`xzr`, `clz/cls`, atomic exclusives, symbol HLE overrides, heap/pool layout.
+
 **Current blocker:**
+- nnMain immediately calls a null function pointer at `sdk+0x2ba440` (x0=0). This is the game's own startup, which needs the filesystem (RomFS / `fsp-srv`) and graphics services; the generic empty service replies leave an object null. Next: implement `fsp-srv` + RomFS reads over the Range bridge, then NVN/WebGPU.
+
+**Previous blocker (kept for reference):**
 - After the appletOE application-proxy response, the SDK calls a **null guest function pointer** at `sdk+0x54c48` (fault addr 0). The proxy object needs a real host-side implementation (vtable/session ABI), not a generic IPC session. Next: implement the applet proxy and stop returning generic sessions; port `applet`/`oe` HLE from the reference `applet_host.c`/`services.c`.
 
 **Not completed:**

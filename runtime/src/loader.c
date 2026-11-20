@@ -213,22 +213,34 @@ uint64_t nx_module_base(const char *name) {
   return 0;
 }
 
-void nx_run_init_arrays(void *ctxp) {
+static int g_inited[NX_MAX_MODULES];
+
+void nx_run_init_arrays_named(void *ctxp, const char *name) {
   Ctx *c = ctxp;
-  fprintf(stderr, "[init] running module initializers\n");
   for (uint32_t i = 0; i < nx_loader.modules; i++) {
     NxModule *m = &nx_loader.mod[i];
-    if (!m->init_array || !m->init_size) continue;
+    if (strcmp(m->name, name)) continue;
+    if (g_inited[i]) return;
+    g_inited[i] = 1;
+    if (!m->init_array || !m->init_size) return;
     uint64_t addr = m->base + m->init_array;
     fprintf(stderr, "[init] %s: %llu entries at %#llx\n", m->name,
             (unsigned long long)(m->init_size / 8), (unsigned long long)addr);
+    unsigned n = 0;
     for (uint64_t off = 0; off + 8 <= m->init_size; off += 8) {
       uint64_t fn = 0;
       if (addr + off + 8 > nx_mem_size) break;
       memcpy(&fn, nx_mem + addr + off, 8);
-      if (fn) nx_dispatch(c, fn);
+      if (fn) { if (n++ < 5) fprintf(stderr, "[init] %s[%u] -> %#llx\n", m->name, (unsigned)(off/8), (unsigned long long)fn); nx_dispatch(c, fn); }
     }
+    return;
   }
+}
+
+void nx_run_init_arrays(void *ctxp) {
+  nx_run_init_arrays_named(ctxp, "sdk");
+  nx_run_init_arrays_named(ctxp, "subsdk0");
+  nx_run_init_arrays_named(ctxp, "main");
 }
 
 void nx_run_fini_arrays(void *ctxp) {

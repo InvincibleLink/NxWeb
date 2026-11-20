@@ -21,9 +21,26 @@ void nx_mem_free(void) {
   free(nx_alias_map); nx_alias_map = NULL;
 }
 
+extern Ctx *nx_cur_ctx;
 void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) {
   fprintf(stderr, "[nx] guest memory fault: %s addr=%#llx size=%zu pc=%#llx\n",
           what ? what : "?", (unsigned long long)addr, size, (unsigned long long)pc);
+  if (nx_cur_ctx) {
+    Ctx *c = nx_cur_ctx;
+    fprintf(stderr, "[nx] regs x0=%#llx x1=%#llx x19=%#llx x20=%#llx x21=%#llx x22=%#llx lr=%#llx\n",
+            (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+            (unsigned long long)c->x[19], (unsigned long long)c->x[20],
+            (unsigned long long)c->x[21], (unsigned long long)c->x[22],
+            (unsigned long long)c->x[30]);
+    uint64_t obj = c->x[21];
+    if (obj && obj + 8 <= nx_mem_size) {
+      uint64_t vt = 0; memcpy(&vt, nx_mem + obj, 8);
+      uint64_t m60 = 0;
+      if (vt && vt + 0x68 <= nx_mem_size) memcpy(&m60, nx_mem + vt + 0x60, 8);
+      fprintf(stderr, "[nx] x21 obj=%#llx vtable=%#llx vt+0x60=%#llx\n",
+              (unsigned long long)obj, (unsigned long long)vt, (unsigned long long)m60);
+    }
+  }
   abort();
 }
 

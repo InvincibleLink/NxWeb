@@ -313,7 +313,7 @@ class Emitter:
         else:
             base_lv = "0"
         addr_expr = self.mem_addr(ins, mem)
-        if writeback:
+        if writeback or pair:
             self.w(f"a = {addr_expr};")
             addr_expr = "a"
 
@@ -351,7 +351,11 @@ class Emitter:
             name = ins.reg_name(dst.reg) or ""
             size = 1 if "b" in mn else 2 if "h" in mn else (8 if name.startswith("x") else 4)
             expr = f"nx_excl_load(c, {addr}, {size})"
-            self.wr(ins, dst, expr, 32 if size <= 4 else 64)
+            dname = ins.reg_name(dst.reg) or ""
+            if dname in ("wzr", "xzr"):
+                self.w(f"(void){expr};")
+            else:
+                self.wr(ins, dst, expr, 32 if size <= 4 else 64)
             if mn.startswith("ldax"):
                 self.w("__atomic_thread_fence(__ATOMIC_ACQUIRE);")
         else:
@@ -360,7 +364,11 @@ class Emitter:
             name = ins.reg_name(src.reg) or ""
             size = 1 if "b" in mn else 2 if "h" in mn else (8 if name.startswith("x") else 4)
             st = f"nx_excl_store(c, {addr}, {self.rv(ins, src)}, {size})"
-            self.wr(ins, status, st, 32)
+            sname = ins.reg_name(status.reg) or ""
+            if sname in ("wzr", "xzr"):
+                self.w(f"(void){st};")
+            else:
+                self.wr(ins, status, st, 32)
             if mn.startswith("stlx"):
                 self.w("__atomic_thread_fence(__ATOMIC_RELEASE);")
 
@@ -825,6 +833,13 @@ class Emitter:
             bits = self.bits_of(ins, dst)
             # EXTR: (Rn : Rm) >> lsb  =>  (Rm >> lsb) | (Rn << (bits - lsb))
             self.wr(ins, dst, f"(({self.rv(ins, b)} >> {lsb}) | ({self.rv(ins, a)} << ({bits - lsb})))", bits)
+            return
+
+        if mn in ("clz", "cls"):
+            dst, src = ops[0], ops[1]
+            bits = self.bits_of(ins, dst)
+            fn = ("nx_clz%d" if mn == "clz" else "nx_cls%d") % bits
+            self.wr(ins, dst, f"{fn}({self.rv(ins, src)})", bits)
             return
 
         if mn in ("rev", "rev16", "rev32"):

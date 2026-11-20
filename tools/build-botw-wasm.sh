@@ -43,7 +43,7 @@ printf '%s\n' "${PARTS[@]}" | xargs -P "$JOBS" -I{} bash -c '
 echo "linking ..."
 OBJS=$(find build/obj -name '*.o' | sort)
 emcc $OBJS build/lift/dispatch.c \
-  runtime/src/mem.c runtime/src/loader.c runtime/src/ipc.c runtime/src/main_wasm.c \
+  runtime/src/mem.c runtime/src/loader.c runtime/src/ipc.c runtime/src/overrides.c runtime/src/main_wasm.c \
   -I runtime/include "$OPT" -g0 -msimd128 -pthread \
   -sSHARED_MEMORY=1 \
   -sPTHREAD_POOL_SIZE=16 \
