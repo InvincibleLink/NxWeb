@@ -726,7 +726,20 @@ class Emitter:
                 mn2 = mn
             bits = self.bits_of(ins, a)
             av = self.rv(ins, a)
-            bv = self.shifted(ins, b, bits) if b.type == ARM64_OP_REG else self.rv(ins, b)
+            if b.type == ARM64_OP_REG:
+                bv = self.shifted(ins, b, bits)
+            else:
+                # Immediates may carry an LSL shift (e.g. "sub sp, sp, #9, lsl #12"
+                # for large stack frames); ignoring it silently corrupts SP.
+                imm = b.imm
+                sh = getattr(b, "shift", None)
+                st = getattr(sh, "type", 0) if sh else 0
+                sv = getattr(sh, "value", 0) if sh else 0
+                if st and st != ARM64_SFT_LSL:
+                    raise NotImplementedError(f"add/sub immediate shift {st}")
+                if sv:
+                    imm = (imm << sv) & ((1 << bits) - 1)
+                bv = f"{imm & ((1 << bits) - 1):#x}ull"
             fn = ("nx_add%d" if mn2.startswith("add") else "nx_sub%d") % bits
             expr = f"{fn}(c, {av}, {bv}, {1 if setflags else 0})"
             if dst is not None:

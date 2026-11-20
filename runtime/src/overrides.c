@@ -7,6 +7,10 @@ typedef struct { uint64_t a; OvFn f; } Ov;
 extern int nx_override(Ctx *c, uint64_t a);
 
 static void ret0(Ctx *c) { c->x[0] = 0; }
+/* A host no-op guest entry used to seed an empty std::function invoker during
+   bring-up (see the BOTW capture-handler shim in nx_boot). */
+#define NX_HLE_NOP_ADDR 0x0F7FFFF0ull
+static void nx_hle_nop(Ctx *c) { c->x[0] = 0; }
 extern int nx_stack_guard_ok(uint64_t dst, uint64_t size, uint64_t reserve);
 static void nx_aoc_list(Ctx *c) { c->x[0] = 0; } /* ListAddOnContent: no DLC content */
 static void nx_check_guard(Ctx *c) {
@@ -152,8 +156,6 @@ extern void nx_account_get_user_id(Ctx *);
 extern void nx_account_list_users(Ctx *);
 
 static const Ov ovs[] = {
-  { SDK(0x54a10), ret0 },  /* nn::am::InitializeApplicationInterfaces */
-  { SDK(0x54d20), ret0 },  /* nn::am::FinalizeApplicationInterfaces */
   { SDK(0x322da0), ret_mode },  /* oe::GetOperationMode */
   { SDK(0x323270), ret_lang },  /* oe::GetDesiredLanguage */
   { SDK(0x322e00), ret_perf },  /* oe::GetPerformanceMode */
@@ -260,49 +262,13 @@ static const Ov ovs[] = {
   { SDK(0x32c0b0), nx_alloc_space }, /* AddressSpaceAllocator::AllocateSpace */
   { SDK(0x32c1b0), nx_check_guard }, /* AddressSpaceAllocator::CheckGuardSpace */
   { SDK(0x780d0), nx_aoc_list },     /* nn::aoc::ListAddOnContent: no add-ons */
+  { NX_HLE_NOP_ADDR, nx_hle_nop },
   { SDK(0x325ba0), ret1 }, { SDK(0x325b20), ret0 },
   { SDK(0x322c80), ret0 },      /* oe::SetResumeNotificationEnabled */
   { SDK(0x322c20), ret0 },      /* oe::GetCurrentFocusState */
   { SDK(0x322ce0), ret0 },      /* oe::SetOperationModeChangedNotificationEnabled */
   { SDK(0x322d40), ret0 },      /* oe::SetPerformanceModeChangedNotificationEnabled */
   { SDK(0x322e70), ret0 },      /* oe::TryPopLaunchParameter */
-  { SDK(0x51c10), ret0 }, /* _ZN2nn2am23GetApplicationFunctionsEv */
-  { SDK(0x51c60), ret0 }, /* _ZN2nn2am24GetAppletCommonFunctionsEv */
-  { SDK(0x51cb0), ret0 }, /* _ZN2nn2am20GetSystemAppletProxyEv */
-  { SDK(0x51d00), ret0 }, /* _ZN2nn2am20GetHomeMenuFunctionsEv */
-  { SDK(0x51d50), ret0 }, /* _ZN2nn2am24GetGlobalStateControllerEv */
-  { SDK(0x51da0), ret0 }, /* _ZN2nn2am21GetApplicationCreatorEv */
-  { SDK(0x51df0), ret0 }, /* _ZN2nn2am21GetLibraryAppletProxyEv */
-  { SDK(0x51e40), ret0 }, /* _ZN2nn2am28GetLibraryAppletSelfAccessorEv */
-  { SDK(0x51e90), ret0 }, /* _ZN2nn2am21GetOverlayAppletProxyEv */
-  { SDK(0x51ee0), ret0 }, /* _ZN2nn2am19GetOverlayFunctionsEv */
-  { SDK(0x51f30), ret0 }, /* _ZN2nn2am19GetApplicationProxyEv */
-  { SDK(0x51f80), ret0 }, /* _ZN2nn2am23GetLibraryAppletCreatorEv */
-  { SDK(0x51fd0), ret0 }, /* _ZN2nn2am27GetProcessWindingControllerEv */
-  { SDK(0x52020), ret0 }, /* _ZN2nn2am20GetCommonStateGetterEv */
-  { SDK(0x52070), ret0 }, /* _ZN2nn2am17GetSelfControllerEv */
-  { SDK(0x520c0), ret0 }, /* _ZN2nn2am18GetAudioControllerEv */
-  { SDK(0x52110), ret0 }, /* _ZN2nn2am20GetDisplayControllerEv */
-  { SDK(0x52160), ret0 }, /* _ZN2nn2am19GetWindowControllerEv */
-  { SDK(0x521b0), ret0 }, /* _ZN2nn2am17GetDebugFunctionsEv */
-  { SDK(0x52200), ret0 }, /* _ZN2nn2am26IsInitializedAsApplicationEv */
-  { SDK(0x52260), ret0 }, /* _ZN2nn2am27IsInitializedAsSystemAppletEv */
-  { SDK(0x522c0), ret0 }, /* _ZN2nn2am28IsInitializedAsLibraryAppletEv */
-  { SDK(0x52320), ret0 }, /* _ZN2nn2am28IsInitializedAsOverlayAppletEv */
-  { SDK(0x52380), ret0 }, /* _ZN2nn2am26InitializeCommonInterfacesEPNS0_7service21IStackableAppletProxyE */
-  { SDK(0x52920), ret0 }, /* _ZN2nn2am24FinalizeCommonInterfacesEv */
-  { SDK(0x52b80), ret0 }, /* _ZN2nn2am32InitializeSystemAppletInterfacesEv */
-  { SDK(0x533d0), ret0 }, /* _ZN2nn2am30FinalizeSystemAppletInterfacesEv */
-  { SDK(0x535e0), ret0 }, /* _ZN2nn2am24SetLibraryAppletResolverEPFvvE */
-  { SDK(0x535f0), ret0 }, /* _ZN2nn2am35InvokeWithSelfLibraryCreatorEnabledEPFvvE */
-  { SDK(0x53770), ret0 }, /* _ZN2nn2am33InitializeLibraryAppletInterfacesEPKNS0_15AppletAttributeE */
-  { SDK(0x53fc0), ret0 }, /* _ZN2nn2am31FinalizeLibraryAppletInterfacesEv */
-  { SDK(0x54190), ret0 }, /* _ZN2nn2am33InitializeOverlayAppletInterfacesEv */
-  { SDK(0x54890), ret0 }, /* _ZN2nn2am31FinalizeOverlayAppletInterfacesEv */
-  { SDK(0x54e00), ret0 }, /* _ZN2nn2am37InitializeSystemApplicationInterfacesEv */
-  { SDK(0x55440), ret0 }, /* _ZN2nn2am35FinalizeSystemApplicationInterfacesEv */
-  { SDK(0x55530), ret0 }, /* _ZN2nn2am36CreateSystemAppletControllerForDebugEv */
-  { SDK(0x55740), ret0 }, /* _ZN2nn2am28CreateDebugFunctionsForDebugEv */
   { SDK(0x7b5f0), ret0 }, /* _ZN2nn6applet21SetOnAddLibraryAppletEPFvNS0_19LibraryAppletHandleEE */
   { SDK(0x7b600), ret0 }, /* _ZN2nn6applet24SetOnRemoveLibraryAppletEPFvNS0_19LibraryAppletHandleEE */
   { SDK(0x7b610), ret0 }, /* _ZN2nn6applet28SetCreatingSelfLibraryAppletEb */

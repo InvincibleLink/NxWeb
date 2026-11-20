@@ -30,7 +30,7 @@ typedef struct {
 
 struct IpcSession;
 typedef void (*IpcHandler)(struct IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
-typedef struct IpcSession { char name[16]; IpcHandler handler; void *state; } IpcSession;
+typedef struct IpcSession { char name[16]; IpcHandler handler; void *state; int domain; } IpcSession;
 
 void nx_ipc_init(void);
 int nx_ipc_svc(void *ctx, uint32_t num, uint64_t *regs);  // returns 1 when handled

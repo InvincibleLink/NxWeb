@@ -34,18 +34,30 @@ void ipc_out(IpcResponse *rs, const void *p, uint32_t n) {
   rs->data_size += n;
 }
 
-uint32_t nx_ipc_new_session(const char *name, IpcHandler handler, void *state) {
+static uint32_t session_add(IpcSession *s) {
   for (uint32_t i = 0; i < MAX_SESSIONS; i++) {
-    if (!g_sessions[i]) {
-      IpcSession *s = calloc(1, sizeof *s);
-      if (!s) return 0;
-      snprintf(s->name, sizeof s->name, "%s", name);
-      s->handler = handler; s->state = state;
-      g_sessions[i] = s;
-      return 0x100 + i;
-    }
+    if (!g_sessions[i]) { g_sessions[i] = s; return 0x100 + i; }
   }
+  free(s);
   return 0;
+}
+
+uint32_t nx_ipc_new_session(const char *name, IpcHandler handler, void *state) {
+  IpcSession *s = calloc(1, sizeof *s);
+  if (!s) return 0;
+  snprintf(s->name, sizeof s->name, "%s", name);
+  s->handler = handler; s->state = state; s->domain = 0;
+  return session_add(s);
+}
+
+/* DuplicateSession / CloneCurrentObject: a new session to the same service, and
+   a domain session stays a domain session (cmif client semantics). */
+static uint32_t session_clone(IpcSession *s) {
+  IpcSession *n = calloc(1, sizeof *n);
+  if (!n) return 0;
+  snprintf(n->name, sizeof n->name, "%s", s->name);
+  n->handler = s->handler; n->state = s->state; n->domain = s->domain;
+  return session_add(n);
 }
 
 void *nx_ipc_handle_get(uint32_t h, int session) {
@@ -303,6 +315,10 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
       const void *p = ipc_arg(rq, 0, 8);
       if (p) memcpy(name, p, 8);
       fprintf(stderr, "[ipc] sm: GetServiceHandle(\"%s\")\n", name);
+      if (!strncmp(name, "applet", 6) || !strcmp(name, "am")) {
+        fprintf(stderr, "[ipc] sm: %s not registered (host has no applet service)\n", name);
+        rs->result = 0xe15; return;
+      }
       uint32_t h = nx_ipc_new_session(name, handler_for(name), NULL);
       if (h) { rs->move[rs->nmove++] = h; rs->result = 0; }
       else rs->result = 0xe01;
@@ -319,17 +335,18 @@ static void sm_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
 
 /* ---------- control requests ---------- */
 static void control(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+  /* cmif control commands: 0 ConvertSessionToDomain, 1 DuplicateSession,
+     2 QueryPointerBufferSize, 3 CloneCurrentObject, 4 CloneCurrentObjectEx. */
   switch (rq->cmd) {
-    case 3: { uint16_t n = POINTER_BUFFER_SIZE; ipc_out(rs, &n, sizeof n); return; }
-    case 0: {
-      uint32_t a = nx_ipc_new_session(s->name, s->handler, s->state);
-      uint32_t b = nx_ipc_new_session(s->name, s->handler, s->state);
-      if (a) rs->move[rs->nmove++] = a;
-      if (b) rs->move[rs->nmove++] = b;
+    case 0: { /* ConvertSessionToDomain(out object id) */
+      uint32_t obj = 1;
+      s->domain = 1;
+      ipc_out(rs, &obj, sizeof obj);
       return;
     }
-    case 1: case 2: case 4: {
-      uint32_t h = nx_ipc_new_session(s->name, s->handler, s->state);
+    case 2: { uint16_t n = POINTER_BUFFER_SIZE; ipc_out(rs, &n, sizeof n); return; }
+    case 1: case 3: case 4: {
+      uint32_t h = session_clone(s);
       if (h) rs->move[rs->nmove++] = h;
       return;
     }
@@ -356,6 +373,13 @@ static void dispatch(IpcSession *s, uint32_t *m) {
              rq.type == T_CONTROL || rq.type == T_CONTROL_CTX) {
     const uint8_t *aligned = (const uint8_t *)m + (((bytes - (const uint8_t *)m) + 15) & ~15u);
     const uint8_t *payload = aligned;
+    /* A domain session prefixes every request with a 16-byte domain header:
+       {u8 type, u8 objects, u16 size, u32 object, u32, u32 token}. Type 2 closes
+       a domain object (no CMIF body follows). */
+    if (s->domain && (rq.type == T_REQUEST || rq.type == T_REQUEST_CTX) && aligned + 16 <= end) {
+      if (aligned[0] == 2) { memset(m, 0, 16); return; }
+      payload = aligned + 16;
+    }
     while (payload + 16 <= end && *(const uint32_t *)payload != CMIF_IN_MAGIC) payload += 16;
     ctx = payload > aligned;
     uint32_t h[4];

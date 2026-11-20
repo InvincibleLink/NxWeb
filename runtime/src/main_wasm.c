@@ -55,7 +55,7 @@ static uint64_t g_tls_next = 0x0E001000ull;
 static void *guest_thread_main(void *p) {
   GuestThread *t = p;
   memset(&t->ctx, 0, sizeof t->ctx);
-  t->ctx.sp = t->sp;
+  t->ctx.sp = t->sp & ~0xFull;
   t->ctx.x[0] = t->arg;
   uint64_t tls = __atomic_fetch_add(&g_tls_next, 0x1000, __ATOMIC_RELAXED);
   if (tls + 0x1000 < nx_mem_size) memset(nx_mem + tls, 0, 0x1000);
@@ -71,6 +71,7 @@ static void *guest_thread_main(void *p) {
 }
 
 static int thread_create(uint64_t entry, uint64_t arg, uint64_t sp) {
+  sp &= ~0xFull;  /* Horizon aligns the initial SP down from the supplied stack top */
   for (int i = 0; i < MAX_GT; i++) {
     if (!gthreads[i].used) {
       gthreads[i].used = 1; gthreads[i].started = 0; gthreads[i].finished = 0;
@@ -204,7 +205,9 @@ static void svc_wait_key(Ctx *c, uint64_t mutex_addr, uint64_t cond_addr,
                          uint32_t tag, uint64_t timeout) {
   if (mutex_addr) {
     uint32_t *m = guest_u32(c, mutex_addr);
-    if (__atomic_load_n(m, __ATOMIC_ACQUIRE) == tag)
+    /* The owner tag may carry the contended bit (0x40000000); Horizon releases
+       the mutex if the owner is this waiter. */
+    if ((__atomic_load_n(m, __ATOMIC_ACQUIRE) & ~0x40000000u) == tag)
       __atomic_store_n(m, 0, __ATOMIC_RELEASE);
   }
   NxFutex *f = futex_for(cond_addr);
@@ -258,6 +261,12 @@ static void guest_str(char *dst, size_t cap, uint64_t addr, uint64_t maxlen) {
 }
 
 void nx_svc(Ctx *c, uint32_t imm) {
+  if (c->sp & 0xF) {
+    static unsigned spbad;
+    if (spbad++ < 8)
+      fprintf(stderr, "[nx] MISALIGNED SP sp=%#llx pc=%#llx svc=%#x\n",
+              (unsigned long long)c->sp, (unsigned long long)c->pc, imm);
+  }
   if (nx_ipc_svc(c, imm, c->x)) return;
   static unsigned seen[0x100];
   static uint32_t next_handle = 0x100;
@@ -600,11 +609,6 @@ int nx_boot(const char *data_dir) {
   if (nx_mem_init(3400ull << 20) != 0) { append("memory-init-failed"); return -1; }
   nx_ipc_init();
   nx_romfs_init("/data/romfs-index.bin");
-#ifndef __EMSCRIPTEN__
-#else
-  { pthread_t wd; if (pthread_create(&wd, NULL, watchdog_main, NULL) != 0)
-      fprintf(stderr, "[wd] watchdog spawn failed\n"); }
-#endif
   int rc = nx_loader_init(data_dir);
   if (rc != 0) { snprintf(g_status, sizeof g_status, "loader-failed:%d", rc); return rc; }
   nx_loader_report();

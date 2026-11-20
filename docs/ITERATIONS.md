@@ -98,22 +98,22 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - Fixes that got here: pair base-overlap (ldp/stp with base==destination), exclusive monitors with `wzr`/`xzr`, `clz/cls`, atomic exclusives, symbol HLE overrides, heap/pool layout.
 
 **Current blocker:**
-- Zero-vtable object: `main+0x2c8b030` is called with pointers to a
-  `{main data 0x3a6e6c0, rodata 0x363f9cb}` pair and does
-  `ldr x8,[x23]; ldr x8,[x8,#0x18]; blr x8`. The global at `0x3a6e6c0` is still
-  zero (its `+0x18` interface slot was never filled). The caller chain is
-  `nnMain → … → 0x1734a00 → 0x1f8cd00`; the global is populated in normal
-  operation by an applet/oe/am interface constructor. Our symbol-level stubs
-  (`nn::am::InitializeApplicationInterfaces`, `GetApplicationFunctions`, …)
-  return success without creating the objects, so the interface stays null.
-  **Next:** port the reference `applet_host.c` / `services.c` application-proxy
-  object model (real vtables/an out-of-line ABI in guest memory) instead of the
-  current `ret0` stubs.
-- Event/mutex handles are not modelled: `WaitSynchronization` reports signaled,
-  and infinite guest condvar waits are capped at 1 ms (the SDK re-checks its
-  predicate), so bring-up never hard-freezes while signals are missing.
-- NVN device/window/queue initialization is reached; the frame loop
-  (acquire/submit/present) and WebGPU backend are the R5/R6 work.
+- The boot now runs cleanly at ~8M guest steps/s (SP aligned, no null calls, no
+  unlifted targets) into the game's resource-format registration, then crawls in
+  the registry probe loop: `main+0x2c8b030`-style registration calls
+  `operator new` (main guest `0x2d421e0`), which returns null because the game's
+  allocator function slot (`main data 0x3d2fed0`, installed by the unnamed
+  initializer at `main 0x2d42180`) is empty at that point. The resulting null
+  hash table is looked up at `main+0x2281840` (pointer chain
+  `nnMain → … → 0x2289d7c`), producing the livelock. **Next:** find which
+  `nn::mem`/`nn::os` initialization must install the game allocator and why it
+  is skipped (or map the game allocator onto a host bump allocator once the
+  install contract is understood).
+- applet/oe: the HIPC/CMIF **domain-session foundation is ported** (see R4
+  finding); applet service names are refused with sm ResultNotRegistered, so the
+  SDK's am client fails cleanly instead of parsing fake successes. The game has
+  not reached `appletOE` yet; the next step is the application-proxy command
+  tables once it does.
 
 **R4 progress (2026-11-20, third milestone):**
 - [x] **Wasm tail calls**: every lifted tail dispatch is `musttail` (`return_call`);
@@ -138,6 +138,25 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
   reaches `nvdrv`, all NVN procs, and the thread manager's steady state.
 - [x] Browser harness boots asynchronously and reports progress; `r3` and `r4`
   Playwright specs pass (r4 asserts NVN/thread milestones and no unlifted targets).
+
+**R4 finding (2026-11-20, fourth milestone):**
+- [x] **Lifter: shifted immediates.** `add/sub/cmp/cmn` with `#imm, lsl #12`
+  (large stack frames such as `sub sp, sp, #9, lsl #12`) dropped the shift and
+  subtracted the raw immediate, leaving SP misaligned and corrupting stack
+  pairs. Fixed in the emitter (LSL applied; other shifts now raise), which
+  requires a full re-lift. This explains the vanishing registry pair (the
+  `std::function` invoker read spliced bytes) and the misaligned-SP stalls.
+- [x] Guest-thread initial SP is aligned down to 16 bytes like the Horizon
+  kernel (the SDK's stack top is derived from a non-page-aligned stack size).
+- [x] **sf/HIPC domain sessions ported** from the reference engine's hle_sf:
+  session domain flag, `ConvertSessionToDomain` (object id 1),
+  `DuplicateSession`, `QueryPointerBufferSize`, `CloneCurrentObject(Ex)`,
+  domain-header parsing with object-close, and zeroed domain responses. applet/am
+  service names are explicitly refused (sm ResultNotRegistered) until the proxy
+  object model is implemented.
+- [ ] Null indirect calls are logged and treated as a void no-op during bring-up
+  (the previous hard abort hid later progress); this should disappear after the
+  re-lift.
 
 **Not completed:**
 - [ ] Condvar/mutex wake protocol correctness (current stall after 12 threads).

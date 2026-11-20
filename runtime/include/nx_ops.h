@@ -187,14 +187,20 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
   if (c->excl_addr != a || c->excl_size != size) return 1;
   uint64_t p = nx_g2p(a, (size_t)size, c->pc);
   int ok = 0;
-  if (size == 4) {
+  if (size == 4 && !(p & 3)) {
     uint32_t expected = (uint32_t)c->excl_val, desired = (uint32_t)v;
     ok = __atomic_compare_exchange_n((uint32_t *)(nx_mem + p), &expected, desired, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-  } else if (size == 8) {
+  } else if (size == 8 && !(p & 7)) {
     uint64_t expected = c->excl_val, desired = v;
     ok = __atomic_compare_exchange_n((uint64_t *)(nx_mem + p), &expected, desired, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  } else if (size == 4) { /* unaligned: wasm atomics trap, compare non-atomically */
+    ok = (nx_ld32(c, a) == (uint32_t)c->excl_val);
+    if (ok) nx_st32(c, a, (uint32_t)v);
+  } else if (size == 8) {
+    ok = (nx_ld64(c, a) == c->excl_val);
+    if (ok) nx_st64(c, a, v);
   } else if (size == 1) {
     ok = (nx_ld8(c, a) == (uint8_t)c->excl_val);
     if (ok) nx_st8(c, a, (uint8_t)v);
