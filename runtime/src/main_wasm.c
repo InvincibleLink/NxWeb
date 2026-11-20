@@ -176,8 +176,13 @@ static void lock_reacquire(Ctx *c, uint64_t lock_addr, uint32_t tag) {
     }
     NxFutex *f = futex_for(lock_addr);
     pthread_mutex_lock(&f->m);
-    if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != 0)
-      pthread_cond_wait(&f->c, &f->m);
+    if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != 0) {
+      struct timespec ts;
+      clock_gettime(CLOCK_REALTIME, &ts);
+      ts.tv_nsec += 1000000; /* 1 ms: no absolute deadlock during bring-up */
+      if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+      pthread_cond_timedwait(&f->c, &f->m, &ts);
+    }
     pthread_mutex_unlock(&f->m);
   }
 }
@@ -204,15 +209,20 @@ static void svc_wait_key(Ctx *c, uint64_t mutex_addr, uint64_t cond_addr,
   }
   NxFutex *f = futex_for(cond_addr);
   pthread_mutex_lock(&f->m);
-  if (timeout == ~0ull) {
-    pthread_cond_wait(&f->c, &f->m);
-  } else {
+  {
+    /* Condition variables permit spurious wakeups. Infinite waits are capped so
+       an as-yet-unmodelled guest signal cannot freeze every thread; callers
+       re-check their predicate and wait again. */
+    uint64_t ns = timeout == ~0ull ? 1000000 : timeout;
+    if (ns > 200000000ull) ns = 200000000ull;
+    if (ns) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += (time_t)(timeout / 1000000000ull);
-    ts.tv_nsec += (long)(timeout % 1000000000ull);
+    ts.tv_sec += (time_t)(ns / 1000000000ull);
+    ts.tv_nsec += (long)(ns % 1000000000ull);
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_cond_timedwait(&f->c, &f->m, &ts);
+      pthread_cond_timedwait(&f->c, &f->m, &ts);
+    }
   }
   pthread_mutex_unlock(&f->m);
   /* Horizon re-acquires the mutex on behalf of the waiter before returning. */

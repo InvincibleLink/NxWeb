@@ -8,6 +8,7 @@ extern int nx_override(Ctx *c, uint64_t a);
 
 static void ret0(Ctx *c) { c->x[0] = 0; }
 extern int nx_stack_guard_ok(uint64_t dst, uint64_t size, uint64_t reserve);
+static void nx_aoc_list(Ctx *c) { c->x[0] = 0; } /* ListAddOnContent: no DLC content */
 static void nx_check_guard(Ctx *c) {
   int ok = nx_stack_guard_ok(c->x[1], c->x[2], c->x[3]);
   static unsigned gl;
@@ -258,6 +259,7 @@ static const Ov ovs[] = {
   { SDK(0x32c250), nx_rng_u64 },  /* RngManager::GenerateRandomU64: host entropy */
   { SDK(0x32c0b0), nx_alloc_space }, /* AddressSpaceAllocator::AllocateSpace */
   { SDK(0x32c1b0), nx_check_guard }, /* AddressSpaceAllocator::CheckGuardSpace */
+  { SDK(0x780d0), nx_aoc_list },     /* nn::aoc::ListAddOnContent: no add-ons */
   { SDK(0x325ba0), ret1 }, { SDK(0x325b20), ret0 },
   { SDK(0x322c80), ret0 },      /* oe::SetResumeNotificationEnabled */
   { SDK(0x322c20), ret0 },      /* oe::GetCurrentFocusState */
