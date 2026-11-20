@@ -98,15 +98,20 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
 - Fixes that got here: pair base-overlap (ldp/stp with base==destination), exclusive monitors with `wzr`/`xzr`, `clz/cls`, atomic exclusives, symbol HLE overrides, heap/pool layout.
 
 **Current blocker:**
-- A guest thread calls a null function pointer loaded from a container object
-  (`main+0x2c8b078`, `ldr x8,[x23]; ldr x8,[x8,#0x18]; blr x8` with a zero first
-  word). This appears under some schedules and is almost certainly an object the
-  applet/oe/IPC path should have created but our generic session replies leave zero.
-  The dispatcher now reports these distinctly as `null indirect call` (vs. a lifter
-  hole, `unlifted target`).
-- Three worker threads sit in `svcWaitProcessWideKeyAtomic` while the main thread
-  polls; event/mutex handles are not modeled, so `WaitSynchronization` reports
-  signaled without joining (joining deadlocked against the guest's own workers).
+- Zero-vtable object: `main+0x2c8b030` is called with pointers to a
+  `{main data 0x3a6e6c0, rodata 0x363f9cb}` pair and does
+  `ldr x8,[x23]; ldr x8,[x8,#0x18]; blr x8`. The global at `0x3a6e6c0` is still
+  zero (its `+0x18` interface slot was never filled). The caller chain is
+  `nnMain → … → 0x1734a00 → 0x1f8cd00`; the global is populated in normal
+  operation by an applet/oe/am interface constructor. Our symbol-level stubs
+  (`nn::am::InitializeApplicationInterfaces`, `GetApplicationFunctions`, …)
+  return success without creating the objects, so the interface stays null.
+  **Next:** port the reference `applet_host.c` / `services.c` application-proxy
+  object model (real vtables/an out-of-line ABI in guest memory) instead of the
+  current `ret0` stubs.
+- Event/mutex handles are not modelled: `WaitSynchronization` reports signaled,
+  and infinite guest condvar waits are capped at 1 ms (the SDK re-checks its
+  predicate), so bring-up never hard-freezes while signals are missing.
 - NVN device/window/queue initialization is reached; the frame loop
   (acquire/submit/present) and WebGPU backend are the R5/R6 work.
 
