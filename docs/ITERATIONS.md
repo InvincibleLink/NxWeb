@@ -5,6 +5,47 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## R4 — TLS slots, NVN feature level, slot arena, resource archives
+
+**Date:** 2026-11-21
+**Goal:** unblock `nnMain`'s resource/interface initialisation after the all-threads milestone.
+
+**Completed:**
+- [x] **Root-caused the map probe livelock**: the resource map's capacity comes from the
+  slot arena at `[0x3cbf6e0]` (`+0x10c` next slot, `+0x110` total). On our boot the arena
+  was never created, so capacity stayed 0 and the probe loop ran ~2^32 iterations.
+- [x] **TLS slot HLE** (`overrides.c`): the SDK's `AllocateTlsSlot`/`GetTlsValue`/`SetTlsValue`
+  dereference a per-thread manager at `[[tpidrro_el0]+0x1f8]`, which the Horizon loader/kernel
+  supplies. Our boot/guest threads start with a bare TLS page, so every slot read 0. The three
+  APIs are now host-side, keyed by the thread's TLS base. nnMain's per-thread memory resource
+  (`slot 4 = 0xc000310`, later per-thread heaps) now survives.
+- [x] **NVN `nvnDeviceGetInteger` ABI fixed** (`nvn_hle.c`): BOTW calls it as
+  `(device, pname, int *out)` and checks `pname 0 == 0x35`, `pname 1 >= 0x137` right after
+  `nvnDeviceInitialize`. We were writing to the pname argument instead of the out pointer.
+  With the correct reply, graphics init proceeds and creates the slot arena
+  (`arena=0x11005040`, `total=0x812c`).
+- [x] Resource map now allocates its bucket table (cap ≈ 0x4000) and the probe livelock is gone.
+- [x] r4 now asserts the device-integer replies, and only tolerates a data-driven fault at the
+  documented resource-archive address (any other unlifted target still fails the gate).
+
+**Not completed / blockers:**
+- The resource-archive wrapper (`0x9781e960`, `sm+0x9c06f0`) is finalised by the game:
+  `0x2c81820` moves its implementation (`0x32507438`) into the service manager and clears
+  `wrapper+0x10`. The cached path in `0x2c81da0` (`0x2c81f3c`) then dereferences
+  `wrapper+0x10` without a null check, skips two RPCs, and `0x2c87250` returns the
+  uninitialised stack object `0xbeef2929beef2929`; the caller stores it in the graphics
+  singleton and faults at `0x2514e6c`.
+- Re-attaching the detached implementation from the sm registry was tested and is not enough:
+  `[impl+0x38]` is itself null, so this is a real provider/lifecycle gap, not just a lost link.
+
+**Next goal:** A8 — restore/re-establish the resource-archive implementation (or correct the
+cache-hit path) so `0x2c87250` completes with a real object; then A7 (full resource registration).
+
+**Evidence:** `npx playwright test tests/browser/r4.spec.mjs` (milestones: nnMain, NVN device
+integers 0x35/0x137, arena), `[tls]`/`[cfg]` traces during bring-up, `build/wasm/botw_main.wasm`.
+
+---
+
 ## R0 — Bootstrap & go/no-go
 
 **Date:** 2026-11-19

@@ -71,6 +71,49 @@ static void nx_rng_u64(Ctx *c) {
   { static unsigned rl; if (rl++ < 8) fprintf(stderr, "[rng] %#llx\n", (unsigned long long)c->x[0]); }
 }
 static void ret1(Ctx *c) { c->x[0] = 1; }
+
+/* nn::os TLS slots.  The SDK implementation reads a per-thread manager pointer
+   from [[tpidrro_el0]+0x1f8]; Horizon's loader/kernel provides it, but our HLE
+   boot and guest threads start with a bare TLS page, so the pointer is null and
+   every slot reads as zero (the heap's current memory resource disappears,
+   leaving containers with capacity 0).  Keep the slot array host-side, keyed by
+   the thread's TLS base.  TlsSlot is a byte; the SDK allocates 0..15. */
+#define NX_TLS_THREADS 24
+#define NX_TLS_SLOTS 256
+typedef struct { uint64_t base; uint64_t v[NX_TLS_SLOTS]; } NxTlsEnt;
+static NxTlsEnt g_tls[NX_TLS_THREADS];
+static volatile int g_tls_lock;
+static uint64_t *nx_tls_slot(Ctx *c, uint32_t slot) {
+  uint64_t base = c->tpidrro_el0;
+  uint32_t i;
+  while (__atomic_exchange_n(&g_tls_lock, 1, __ATOMIC_ACQUIRE)) { }
+  for (i = 0; i < NX_TLS_THREADS; i++) {
+    if (g_tls[i].base == base) break;
+    if (!g_tls[i].base && base) { g_tls[i].base = base; break; }
+  }
+  __atomic_store_n(&g_tls_lock, 0, __ATOMIC_RELEASE);
+  if (i == NX_TLS_THREADS) return NULL;
+  return &g_tls[i].v[slot & (NX_TLS_SLOTS - 1)];
+}
+static void nx_tls_get(Ctx *c) {
+  uint32_t slot = (uint32_t)c->x[0];
+  uint64_t *v = nx_tls_slot(c, slot);
+  c->x[0] = v ? *v : 0;
+}
+static void nx_tls_set(Ctx *c) {
+  uint32_t slot = (uint32_t)c->x[0];
+  uint64_t *v = nx_tls_slot(c, slot);
+  if (v) *v = c->x[1];
+  c->x[0] = 0;
+}
+static void nx_tls_alloc(Ctx *c) {
+  static uint32_t next_slot;
+  uint32_t slot = next_slot++;
+  if (c->x[0]) nx_st32(c, c->x[0], slot);
+  c->x[0] = 0;
+}
+static void nx_tls_free(Ctx *c) { c->x[0] = 0; }
+
 static void ret_mode(Ctx *c) { c->x[0] = 1; }              /* Docked */
 static void ret_perf(Ctx *c) { c->x[0] = 0; }
 static void ret_user(Ctx *c) { c->x[0] = 1; }
@@ -264,6 +307,12 @@ static const Ov ovs[] = {
   { SDK(0x780d0), nx_aoc_list },     /* nn::aoc::ListAddOnContent: no add-ons */
   { NX_HLE_NOP_ADDR, nx_hle_nop },
   { SDK(0x325ba0), ret1 }, { SDK(0x325b20), ret0 },
+  /* nn::os thread-local storage: see nx_tls_slot above. */
+  { SDK(0x327ee0), nx_tls_alloc },  /* AllocateTlsSlot(TlsSlot*, dtor) */
+  { SDK(0x327f60), nx_tls_free },   /* FreeTlsSlot(TlsSlot) */
+  { SDK(0x327f80), nx_tls_get },    /* GetTlsValue(TlsSlot) */
+  { SDK(0x327fa0), nx_tls_set },    /* SetTlsValue(TlsSlot, uintptr_t) */
+
   { SDK(0x322c80), ret0 },      /* oe::SetResumeNotificationEnabled */
   { SDK(0x322c20), ret0 },      /* oe::GetCurrentFocusState */
   { SDK(0x322ce0), ret0 },      /* oe::SetOperationModeChangedNotificationEnabled */

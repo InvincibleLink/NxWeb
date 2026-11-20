@@ -324,10 +324,22 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
       c->x[0] = q ? proc_addr(q) : 0;
       break;
     }
-    case K_DEVICE_INT:
-      if (c->x[1]) nx_st32(c, c->x[1], 0);
+    case K_DEVICE_INT: {
+      /* void nvnDeviceGetInteger(device, pname, int *out): x0 device,
+         x1 pname, x2 out.  BOTW checks pname 0 == 0x35 and pname 1 >= 0x137
+         immediately after device init (graphics feature level); report a
+         device that satisfies those and zero for anything else. */
+      uint64_t pname = c->x[1], out = c->x[2];
+      uint32_t v = 0;
+      if (pname == 0) v = 0x35;
+      else if (pname == 1) v = 0x137;
+      if (out) nx_st32(c, out, v);
+      { static unsigned gl; if (gl++ < 16)
+          fprintf(stderr, "[nvn] DeviceGetInteger pname=%llu out=%#llx -> %#x\n",
+                  (unsigned long long)pname, (unsigned long long)out, v); }
       c->x[0] = 0;
       break;
+    }
     case K_WINDOW_ACQ:
       if (c->x[1]) memset(nx_mem + nx_g2p(c->x[1], 8, c->pc), 0, 8);
       if (c->x[2]) nx_st32(c, c->x[2], 0);
