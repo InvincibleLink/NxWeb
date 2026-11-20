@@ -111,6 +111,17 @@ self-test under COOP/COEP; commit `r0-bootstrap`.
   outside the app pool) and a larger wasm arena; the former regressed into a
   `memset` overrun from another object whose length field was bogus, so the SDK
   path (block at `0x0A000000`) is kept for now — the installer works with it.
+- **Null-vtable chain localised (2026-11-21):** the repeated null call is
+  `main 0x2c81f58` (fn `0x2c81da0`); the interface it invokes comes from a
+  caller-built descriptor (fn `0x2c7faa0` copies fields from it) whose embedded
+  object's `+0x10` is zero. The manager singleton is healthy: factory
+  `main 0x2256660` (via `0x2256500`/`0x2256ae0`) installs instance `0x32206690`
+  through callback `main 0x2c733f0` into `main data 0x3d20df8`, and that instance
+  has a valid vtable and `+0x10`. The failing object (`0x9751e960`) comes from a
+  per-resource-type descriptor built by the resource-system initializer
+  (`main 0x282d3a0` → `0x282d1f0`); its provider/interface member is never set.
+  **Next:** follow `main 0x282d1f0`'s descriptor construction to the provider
+  that should fill `+0x10`.
 - **New blocker:** the map object `0x97527e90` is then looked up by
   `main 0x22817f0` (call chain `nnMain → … → 0x2289d7c`), but the probe loop
   spins because the object's control words are still zero: capacity
