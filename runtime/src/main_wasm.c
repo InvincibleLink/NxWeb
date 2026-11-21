@@ -243,9 +243,11 @@ static void svc_signal_key(Ctx *c, uint64_t cond_addr, int32_t count) {
 
 void nx_hle_unresolved(Ctx *c, uint64_t addr) {
   static unsigned count;
-  if (count++ < 32)
-    fprintf(stderr, "[hle] unresolved stub called: %#llx (pc=%#llx)\n",
-            (unsigned long long)addr, (unsigned long long)c->pc);
+  if (count++ < 32) {
+    extern const char *nx_loader_stub_name(uint64_t);
+    fprintf(stderr, "[hle] unresolved stub called: %s (%#llx pc=%#llx)\n",
+            nx_loader_stub_name(addr), (unsigned long long)addr, (unsigned long long)c->pc);
+  }
   c->x[0] = 0;
 }
 
@@ -442,19 +444,38 @@ void nx_svc(Ctx *c, uint32_t imm) {
     case 0x11: case 0x12: c->x[0] = 0; break;
     case 0x13: case 0x14: c->x[0] = 0; break;
     case 0x15: c->x[0] = 0; break;
-    case 0x16: thread_close((uint32_t)x0); c->x[0] = 0; break;
-    case 0x18: { /* WaitSynchronization(out_index, handle, timeout) */
-      uint64_t out = c->x[0], handle = c->x[1];
+    case 0x16: nx_event_close((uint32_t)x0); thread_close((uint32_t)x0); c->x[0] = 0; break;
+    case 0x18: { /* WaitSynchronizationN(out_index, handles, count, timeout)
+                    kernel ABI: x0 = out index, x1 = handle array, w2 = count,
+                    x3 = timeout ns (-1 infinite), w4 = wait_all; returns the
+                    result code in x0 and the signalling index in x1. */
+      uint64_t out = c->x[0], hp = c->x[1];
+      uint32_t n = (uint32_t)c->x[2];
+      uint64_t timeout = c->x[3];
       static unsigned wc;
-      if (wc++ < 40)
-        fprintf(stderr, "[sync] WaitSynchronization tid=%p handle=%#llx timeout=%#llx\n",
-                (void *)(uintptr_t)pthread_self(), (unsigned long long)handle,
-                (unsigned long long)c->x[2]);
-      /* Event/mutex handles are not modeled yet: report signaled without joining
-         (a join would deadlock against the guest's own workers). */
-      (void)handle;
-      if (out && out + 4 <= nx_mem_size) nx_st32(c, out, 0);
-      c->x[0] = 0; break;
+      if (wc++ < 40) {
+        uint32_t h0 = 0;
+        if (hp && hp + 4 <= nx_mem_size) memcpy(&h0, nx_mem + hp, 4);
+        fprintf(stderr, "[sync] WaitSynchronizationN tid=%p out=%#llx h[0]=%#x n=%u timeout=%#llx\n",
+                (void *)(uintptr_t)pthread_self(), (unsigned long long)out,
+                h0, n, (unsigned long long)timeout);
+      }
+      uint32_t hs[8], idx = 0, rc = 0;
+      if (!hp || n == 0 || n > 8 || hp + (uint64_t)n * 4 > nx_mem_size) {
+        c->x[0] = 0xe01; c->x[1] = 0; break;
+      }
+      { uint64_t p = nx_g2p(hp, (size_t)n * 4, c->pc); memcpy(hs, nx_mem + p, n * 4); }
+      /* Handles we do not model as events (sessions, threads) are reported as
+         signalled, preserving the previous non-blocking behaviour. */
+      int ev = -1;
+      for (uint32_t i = 0; i < n; i++) if (nx_event_known(hs[i])) { ev = (int)i; break; }
+      if (ev >= 0) {
+        rc = nx_event_wait(hs[ev], timeout);
+        idx = (uint32_t)ev;
+      }
+      if (out && out + 4 <= nx_mem_size) nx_st32(c, out, idx);
+      c->x[0] = rc; c->x[1] = idx;
+      break;
     }
     case 0x1a: case 0x1b: case 0x1c: case 0x1d: {
       static unsigned sc;
@@ -484,6 +505,12 @@ void nx_svc(Ctx *c, uint32_t imm) {
       fprintf(stderr, "[svc] Break reason=%#llx result=%#x pc=%#llx lr=%#llx fp=%#llx — SDK assert (unimplemented service reply)\n",
               (unsigned long long)x0, reason, (unsigned long long)c->pc,
               (unsigned long long)c->x[30], (unsigned long long)c->x[29]);
+      /* TEMP DEBUG: diag::Abort(result*) hands the result pointer in x1. */
+      if (x2 == 4 && x1 && x1 + 4 <= nx_mem_size) {
+        uint32_t rv = 0; memcpy(&rv, nx_mem + x1, 4);
+        fprintf(stderr, "[svc] abort nn::Result=%#x (module %#x, desc %#x, sev %u)\n",
+                rv, rv & 0x1ff, (rv >> 9) & 0x1fff, rv >> 31);
+      }
       { uint64_t fp = c->x[29];
         for (int i = 0; i < 8 && fp && fp + 16 <= nx_mem_size; i++) {
           uint64_t prev, ret;

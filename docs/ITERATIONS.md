@@ -40,10 +40,13 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
   `build/botw-fs/overlay.bin`, indexed with bit 63 set and served synchronously from the preloaded
   overlay. The game now opens and header-reads all three archives.
 - [x] Traced the resource interface factory (`0x282d1f0` → `0x2c81da0`): for each archive it
-  returns 0. The loader's virtual reader (`0x2c83320`) reports `0x800017b8`; the factory's
-  error path (`0x2c89078`, status 9) then returns 0 and the caller stores that null into the
-  graphics singleton. The failing state object lives on the stack (`0x9ef4bf8`) and its path
-  field correctly names `System/Agl|GSys|KSys/...`; only the 16-byte file header is read.
+  returns 0. The loader state (`0x9ef4bf8`, stack) points at a buffer object (`0x97821c88`,
+  vtable `0x3c0f970`) whose `+0x20` is 0; `0x2c6b8a0` bails on exactly that field, the state
+  takes the failure path (`0x2c8915c`, status 9) and returns 0, and the caller stores null in
+  the graphics singleton. `+0x20` is the result of the game's allocation wrapper
+  `0x225cd50` (StandardAllocator vtable `0x3bb3cf8`); observed large requests include
+  `0x3affee0`, `0x9ffee0`, `0x2e00000`, `0x17700000`, `0x2b600000`. Only the 16-byte file
+  header is read, so this is not archive-format parsing.
 - [x] Reattaching the detached wrapper implementation and invalidating the dead service-manager
   cache were both tested and do not change the factory result; the failure is inside the game's
   archive reader, not the stale cache.
@@ -58,6 +61,12 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
   and serving the archives decompressed or as raw Yaz0 were all tested; the reader fails the
   same way, so the next step is to decode `0x800017b8` / the `0x2c83320` virtual reader contract
   (it reads only the 16-byte archive header and rejects the archive).
+
+**Checkpoint (2026-11-21, current tree):** with the null-page semantics and the new
+kernel-event plumbing, boot runs 40 s, 16 guest threads, no fault. The boot thread sleeps in
+`svcSleepThread`; the game's main loop thread (`0x2cfd490`) runs and waits on a system event
+(`[obj+0x98]`, handle 0x200) with a 100 ms timeout, so frames do not advance until that event is
+signalled. The old `0x2514e6c` poison fault is gone. Next: vsync/frame event signalling (B1).
 
 **Next goal:** A8/A9 — identify the reader error `0x800017b8` (file/stream semantics or archive
 header format expected by `0x2c83320`) and make interface creation return a heap object; then A7

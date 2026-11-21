@@ -35,6 +35,12 @@ typedef struct { char name[NAME_MAX]; uint64_t addr; } StubEnt;
 static StubEnt g_stubs[512];
 static uint32_t g_stub_count;
 
+const char *nx_loader_stub_name(uint64_t addr) {
+  for (uint32_t i = 0; i < g_stub_count; i++)
+    if (g_stubs[i].addr == addr) return g_stubs[i].name;
+  return "";
+}
+
 NxLoader nx_loader;
 
 static uint64_t hash_name(const char *s) {
@@ -179,7 +185,7 @@ int nx_loader_init(const char *data_dir) {
           } else {
             v = stub_for(name);
             nx_loader.unresolved++; m->reloc_unresolved++;
-            if (nx_loader.unresolved <= 20)
+            if (nx_loader.unresolved <= 64)
               fprintf(stderr, "[loader] unresolved import %s -> stub %#llx\n", name, (unsigned long long)v);
           }
         }

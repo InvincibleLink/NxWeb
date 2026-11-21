@@ -1,6 +1,8 @@
 #include "cpu.h"
 #include "ipc.h"
 #include "romfs.h"
+#include <pthread.h>
+#include <string.h>
 
 #define CMIF_IN_MAGIC 0x49434653u   /* "SFCI" */
 #define CMIF_OUT_MAGIC 0x4f434653u  /* "SFCO" */
@@ -64,6 +66,102 @@ void *nx_ipc_handle_get(uint32_t h, int session) {
   (void)session;
   uint32_t i = h - 0x100;
   return (i < MAX_SESSIONS) ? g_sessions[i] : NULL;
+}
+
+/* ---------- kernel events ---------- */
+#define MAX_EVENTS 32
+typedef struct {
+  int used, auto_clear, signaled;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+} NxEvent;
+static NxEvent g_events[MAX_EVENTS];
+static pthread_mutex_t g_events_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static NxEvent *event_of(uint32_t h) {
+  if (h < NX_EVENT_BASE || h >= NX_EVENT_BASE + MAX_EVENTS) return NULL;
+  NxEvent *e = &g_events[h - NX_EVENT_BASE];
+  return e->used ? e : NULL;
+}
+
+uint32_t nx_event_create(int auto_clear) {
+  pthread_mutex_lock(&g_events_mu);
+  for (uint32_t i = 0; i < MAX_EVENTS; i++) {
+    NxEvent *e = &g_events[i];
+    if (e->used) continue;
+    memset(e, 0, sizeof *e);
+    pthread_mutex_init(&e->mu, NULL);
+    pthread_cond_init(&e->cv, NULL);
+    e->used = 1; e->auto_clear = auto_clear;
+    pthread_mutex_unlock(&g_events_mu);
+    return NX_EVENT_BASE + i;
+  }
+  pthread_mutex_unlock(&g_events_mu);
+  return 0;
+}
+
+void nx_event_signal(uint32_t h) {
+  NxEvent *e = event_of(h);
+  fprintf(stderr, "[evw] signal h=%#x tid=%p\n", h, (void *)(uintptr_t)pthread_self());
+  if (!e) return;
+  pthread_mutex_lock(&e->mu);
+  e->signaled = 1;
+  pthread_cond_broadcast(&e->cv);
+  pthread_mutex_unlock(&e->mu);
+}
+
+void nx_event_close(uint32_t h) {
+  NxEvent *e = event_of(h);
+  if (!e) return;
+  pthread_mutex_lock(&e->mu);
+  e->used = 0;
+  pthread_cond_broadcast(&e->cv);
+  pthread_mutex_unlock(&e->mu);
+}
+
+int nx_event_known(uint32_t h) { return event_of(h) != NULL; }
+
+int nx_event_signaled(uint32_t h) {
+  NxEvent *e = event_of(h);
+  if (!e) return 0;
+  pthread_mutex_lock(&e->mu);
+  int s = e->signaled;
+  pthread_mutex_unlock(&e->mu);
+  return s;
+}
+
+uint32_t nx_event_wait(uint32_t h, uint64_t timeout_ns) {
+  NxEvent *e = event_of(h);
+  fprintf(stderr, "[evw] wait h=%#x timeout=%#llx tid=%p\n", h,
+          (unsigned long long)timeout_ns, (void *)(uintptr_t)pthread_self());
+  if (!e) return 0;
+  if (timeout_ns == 0) {
+    pthread_mutex_lock(&e->mu);
+    int s = e->signaled;
+    if (s && e->auto_clear) e->signaled = 0;
+    pthread_mutex_unlock(&e->mu);
+    return s ? 0 : 0xEA01;
+  }
+  struct timespec ts = {0, 0};
+  if (timeout_ns != UINT64_MAX) {
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(timeout_ns / 1000000000ull);
+    ts.tv_nsec += (long)(timeout_ns % 1000000000ull);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+  }
+  pthread_mutex_lock(&e->mu);
+  while (!e->signaled) {
+    int rc = (timeout_ns == UINT64_MAX) ? pthread_cond_wait(&e->cv, &e->mu)
+                                        : pthread_cond_timedwait(&e->cv, &e->mu, &ts);
+    if (rc != 0) break;
+  }
+  uint32_t result = 0xEA01;
+  if (e->signaled) {
+    result = 0;
+    if (e->auto_clear) e->signaled = 0;
+  }
+  pthread_mutex_unlock(&e->mu);
+  return result;
 }
 
 static void session_close(uint32_t h) {
@@ -293,6 +391,120 @@ static void fs_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
   rs->result = 0;
 }
 
+/* ---------- audren:u (audio renderer) ---------- */
+static void audren_renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs);
+
+/* AudioRendererManager commands: 0 OpenAudioRenderer, 1 GetWorkBufferSize (the
+   rendering side is emulated: the work buffer is never written to, but the size
+   must be plausible because the game allocates it and hands it back as a
+   transfer memory). OpenAudioRenderer returns a session that stands in for the
+   IAudioRenderer object so the SDK's proxy has something to talk to. */
+static void audren_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+  fprintf(stderr, "[audren] %s cmd %u data %u special=%u handles=%u/%u\n",
+          s->name, rq->cmd, rq->data_size, rq->has_pid, rq->ncopy, rq->nmove);
+  switch (rq->cmd) {
+    case 0: { /* OpenAudioRenderer(Out<SharedPointer<IAudioRenderer>>, param, tmem, event, u64, uid) */
+      if (rq->data_size >= 0x3c) {
+        uint32_t sr = 0, ch = 0, mix = 0, sink = 0;
+        memcpy(&sr, rq->data + 0x00, 4);
+        memcpy(&ch, rq->data + 0x18, 4);
+        memcpy(&mix, rq->data + 0x1c, 4);
+        memcpy(&sink, rq->data + 0x2c, 4);
+        fprintf(stderr, "[audren] open sample_rate=%u voice=%u mix=%u sink=%u copy_h[0]=%#x h[1]=%#x\n",
+                sr, ch, mix, sink,
+                rq->ncopy > 0 ? rq->copy[0] : 0, rq->ncopy > 1 ? rq->copy[1] : 0);
+      }
+      uint32_t h = nx_ipc_new_session("audren:renderer", audren_renderer_handler, NULL);
+      if (h) rs->move[rs->nmove++] = h;
+      rs->result = 0;
+      return;
+    }
+    case 1: { /* GetWorkBufferSize(Out<s64>, param) */
+      int64_t size = 0x200000;
+      ipc_out(rs, &size, sizeof size);
+      rs->result = 0;
+      return;
+    }
+    default:
+      rs->result = 0;
+      return;
+  }
+}
+
+static void audren_renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) {
+  fprintf(stderr, "[audren] renderer cmd %u data %u special=%u handles=%u/%u bufs x%u a%u b%u w%u\n",
+          rq->cmd, rq->data_size, rq->has_pid, rq->ncopy, rq->nmove,
+          rq->nx, rq->na, rq->nb, rq->nw);
+  if (rq->cmd == 4) { /* TEMP DEBUG: RequestUpdate(outstatus, perf, in) */
+    for (unsigned k = 0; k < 3; k++) {
+      const IpcBuffer *l = k == 0 ? rq->a : k == 1 ? rq->b : rq->w;
+      unsigned n = k == 0 ? rq->na : k == 1 ? rq->nb : rq->nw;
+      for (unsigned i = 0; i < n; i++)
+        fprintf(stderr, "[audren] cmd4 %c[%u] addr=%#llx size=%#llx idx=%u\n",
+                "abw"[k], i, (unsigned long long)l[i].addr,
+                (unsigned long long)l[i].size, l[i].index);
+    }
+    for (unsigned k = 0; k < 3; k++) {
+      uint64_t a = k == 0 ? (rq->na ? rq->a[0].addr : 0)
+                   : k == 1 ? (rq->nb ? rq->b[0].addr : 0)
+                            : (rq->nw ? rq->w[0].addr : 0);
+      uint64_t sz = k == 0 ? (rq->na ? rq->a[0].size : 0)
+                   : k == 1 ? (rq->nb ? rq->b[0].size : 0)
+                            : (rq->nw ? rq->w[0].size : 0);
+      if (a && a + 0x40 <= nx_mem_size && sz >= 0x40) {
+        const uint32_t *w = (const uint32_t *)(nx_mem + a);
+        fprintf(stderr, "[audren] cmd4 %c head:", "abw"[k]);
+        for (unsigned i = 0; i < 0x40 / 4; i++) fprintf(stderr, " %08x", w[i]);
+        fprintf(stderr, "\n");
+      }
+    }
+    fprintf(stderr, "[audren] cmd4 data:");
+    for (unsigned i = 0; i < rq->data_size; i++) fprintf(stderr, " %02x", rq->data[i]);
+    fprintf(stderr, "\n");
+  }
+  switch (rq->cmd) {
+    case 0: { int32_t v = 48000; ipc_out(rs, &v, sizeof v); break; }   /* GetSampleRate */
+    case 1: { int32_t v = 480; ipc_out(rs, &v, sizeof v); break; }     /* GetSampleCount */
+    case 2: { int32_t v = 24; ipc_out(rs, &v, sizeof v); break; }      /* GetMixBufferCount */
+    case 3: { int32_t v = 0; ipc_out(rs, &v, sizeof v); break; }       /* GetState */
+    case 7: { /* QuerySystemEvent(Out<NativeHandle>) — signalled after each update */
+      uint32_t ev = (uint32_t)(uintptr_t)s->state;
+      if (!ev) { ev = nx_event_create(1); s->state = (void *)(uintptr_t)ev; }
+      fprintf(stderr, "[audren] QuerySystemEvent -> %#x\n", ev);
+      if (ev) rs->copy[rs->ncopy++] = ev;
+      break;
+    }
+    case 4: { /* RequestUpdate(out_status, perf, in) */
+      /* The SDK validates the out-status header: each manager's parser reports
+         how many status bytes it consumed, and the UpdateDataHeader must
+         declare exactly that. The emulated renderer produces empty (zeroed)
+         status blocks, so these are the sizes an idle renderer reports. */
+      if (rq->nb > 0 && rq->b[0].addr + 0x40 <= nx_mem_size && rq->b[0].size >= 0x40) {
+        uint32_t *h = (uint32_t *)(nx_mem + rq->b[0].addr);
+        uint32_t revision = 0;
+        if (rq->na > 0 && rq->a[0].addr + 4 <= nx_mem_size)
+          memcpy(&revision, nx_mem + rq->a[0].addr, 4);
+        h[0x00 / 4] = revision;  /* echo the in-parameter revision */
+        h[0x04 / 4] = 0xb0;      /* behaviorOutSize */
+        h[0x08 / 4] = 0x18e0;    /* memoryPoolOutSize */
+        h[0x0c / 4] = 0x600;     /* voiceOutSize */
+        h[0x14 / 4] = 0xe0;      /* effectOutSize */
+        h[0x1c / 4] = 0x20;      /* sinkOutSize */
+        h[0x20 / 4] = 0x10;      /* performanceOutSize */
+        h[0x28 / 4] = 0x10;      /* splitterOutSize */
+        h[0x3c / 4] = (uint32_t)rq->b[0].size;  /* totalSize */
+      }
+      /* The renderer has produced the frame: wake the guest's system event,
+         exactly as the audio server's render thread would. */
+      if (s->state) nx_event_signal((uint32_t)(uintptr_t)s->state);
+      break;
+    }
+    case 9: { int32_t v = 0; ipc_out(rs, &v, sizeof v); break; }       /* GetRenderingTimeLimit */
+    default: break;                                                    /* Start/Stop/... */
+  }
+  rs->result = 0;
+}
+
 /* Applet/oe application-proxy service, v0: every command succeeds and returns a
    fresh domain object id. That is the shape of the IApplicationProxy/…Getter
    commands (out SharedPointer<Proxy>); value-returning calls see 1, buffers stay
@@ -325,6 +537,7 @@ static IpcHandler handler_for(const char *name) {
   if (!strcmp(name, "appletOE")) return applet_handler;
   if (!strcmp(name, "aoc:u")) return aoc_handler;
   if (!strcmp(name, "pctl") || !strncmp(name, "pctl:", 5)) return pctl_handler;
+  if (!strncmp(name, "audren", 6)) return audren_handler;
   return generic_handler;
 }
 

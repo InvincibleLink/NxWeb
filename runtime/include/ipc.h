@@ -37,5 +37,18 @@ int nx_ipc_svc(void *ctx, uint32_t num, uint64_t *regs);  // returns 1 when hand
 uint32_t nx_ipc_new_session(const char *name, IpcHandler handler, void *state);
 void *nx_ipc_handle_get(uint32_t h, int session);
 
+/* Kernel events. Services that own a synchronous renderer (audren) hand the
+   guest a native event handle and signal it from the HLE when a frame has been
+   rendered; the guest's system-event waits observe it through svc 0x18. The
+   handle space starts at 0x200 so it cannot collide with session handles. */
+#define NX_EVENT_BASE 0x200u
+uint32_t nx_event_create(int auto_clear);
+void nx_event_signal(uint32_t h);
+void nx_event_close(uint32_t h);
+int nx_event_known(uint32_t h);
+int nx_event_signaled(uint32_t h);
+/* 0 when the event was signalled, 0xEA01 on timeout. */
+uint32_t nx_event_wait(uint32_t h, uint64_t timeout_ns);
+
 void ipc_out(IpcResponse *rs, const void *p, uint32_t n);
 const void *ipc_arg(const IpcRequest *rq, uint32_t off, uint32_t n);

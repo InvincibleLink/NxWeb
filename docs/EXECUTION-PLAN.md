@@ -10,12 +10,12 @@
 - [x] A4. 实现缺失的 TLS 槽 provider（`AllocateTlsSlot`/`GetTlsValue`/`SetTlsValue`）并修正 NVN `DeviceGetInteger`，使图形/arena 初始化真正执行：`[0x3cbf6e0]` 非零、slot 总数 `0x812c`。
 - [x] A5. 重跑 r4，确认空 vtable 调用链不再由资源表零容量引起；记录下一个阻塞点（资源归档接口实现被 detach 后仍被缓存路径解引用）。
 - [x] A6. 处理资源表的零控制字（`obj+0x180/0x188`）与探测活锁：根因是 TLS 槽为空 + arena 未创建，已在 A4 修复；map 现在按 `cap≈0x4000` 分配桶。
-- [ ] A7. 让 `nnMain` 的资源注册阶段完整通过（无活锁、无空接口）。文件层已就绪（索引、挂载名、平台别名、Bootup pack overlay），剩余是接口生命周期。
-- [ ] A8. 资源归档接口生命周期：`0x282d1f0` → `0x2c81da0` 对 Agl/GSys/KSys 三个归档都返回 0。其读取器虚方法 `0x2c83320` 返回 `0x800017b8`，状态机在 `0x2c89078` 置 status 9 并失败；失败状态对象在栈上（`0x9ef4bf8`），路径字段正确（`System/Agl|GSys|KSys/...`），但只读取了 16 字节文件头。已验证：重挂被 detach 的 wrapper 实现、清理 `sm+0x9c06f0` 死缓存、以解压/原始 Yaz0 两种形式提供归档，均不改变该错误。下一步：解码 `0x800017b8` 与 `0x2c83320` 的读取器契约（文件/流语义或归档头格式）。
+- [x] A7. `nnMain` 的资源注册不再崩溃：空页语义（VA<0x1000 的读为 0、写丢弃）把旧的毒值间接调用变成安全的空调用，启动越过该点并进入游戏主循环；接口本身仍有 provider 缺口，后续再补真实对象。
+- [ ] A8. 资源归档接口生命周期：`0x282d1f0` → `0x2c81da0` 对 Agl/GSys/KSys 三个归档都返回 0。追踪显示归档装载使用状态对象 `0x9ef4bf8`（栈）及其缓冲对象 `0x97821c88`（vtable `0x3c0f970`）；缓冲对象的 `+0x20`（由 `0x2c6b2b0` 初始化、来自 `0x225cd50(size=0x3affee0)` 的分配结果）为 0，于是 `0x2c6b8a0` 在 `[x0+0x20]==0` 处返回 null，`0x2c8915c` 把 status 置 9，`0x2c88130` 返回 0。`0x225cd50` 是游戏对 `StandardAllocator`（vtable `0x3bb3cf8`）的大块分配封装；同批请求还有 `0x9ffee0`、`0x2e00000`、`0x17700000`、`0x2b600000`。下一步：确认这些大块分配中哪一笔返回 0（堆耗尽/尺寸异常），以及归档缓冲为何未挂上分配结果。
 - [ ] A9. 资源注册成功后继续推进：`0x2c87250` 状态机（`[obj+0x10]` 状态 8/0xa/0xb/0xe）与 `0x2c4d5c0` 的注册表，确认新建接口而非复用已卸载缓存；调用方在 `0x2514d90` 将返回值存为全局，若为 0 会在低地址 `0x30` 读到毒值 `0xbeef2929…` 并在 `0x2514e6c` 间接调用崩溃。
 
 ## 阶段 B — NVN 设备/窗口/队列与首帧路径
-- [ ] B1. 让 `nvnDeviceInitialize` 之后的窗口/队列/命令缓冲创建全部走通。
+- [ ] B1. 当前启动已稳定运行 ≥40 s、16 个 guest 线程、主循环线程在 `0x2cfd490` 反复调用 `0x2cfb700(obj, 100ms)` 等待对象 `[obj+0x98]` 的 SystemEvent（handle 0x200），事件未被 signal，`cnt` 每次 +100；先实现 vsync/帧事件的周期性 signal（或修正事件句柄/auto-clear 语义），让帧推进。 让 `nvnDeviceInitialize` 之后的窗口/队列/命令缓冲创建全部走通。
 - [ ] B2. 实现 `nvnWindowAcquireTexture` → `nvnQueueSubmitCommands` → `nvnQueuePresentTexture` 的帧循环骨架（无渲染也可跑）。
 - [ ] B3. 保证主循环稳定运行（≥30 秒无 abort/活锁），Playwright 断言新里程碑。
 

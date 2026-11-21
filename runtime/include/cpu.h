@@ -114,21 +114,88 @@ static inline uint64_t nx_g2p(uint64_t addr, size_t size, uint64_t pc) {
   return addr;
 }
 
-static inline uint8_t nx_ld8(Ctx *c, uint64_t a) { return nx_phys8(nx_g2p(a, 1, c->pc)); }
-static inline uint16_t nx_ld16(Ctx *c, uint64_t a) { return nx_phys16(nx_g2p(a, 2, c->pc)); }
-static inline uint32_t nx_ld32(Ctx *c, uint64_t a) { return nx_phys32(nx_g2p(a, 4, c->pc)); }
-static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { return nx_phys64(nx_g2p(a, 8, c->pc)); }
+// Bring-up: the guest's null page (VA 0..0xFFF) is not backed on the console.
+// Loads from it read as zero and stores are dropped, so a field read through a
+// null object stays null instead of picking up unrelated bytes that could be
+// mistaken for a vtable or a function pointer later.
+#define NX_NULL_PAGE 0x1000ull
+static inline int nx_on_null_page(uint64_t a, size_t sz) { return a < NX_NULL_PAGE; }
+static inline void nx_null_page_touch(Ctx *c, uint64_t a, int wr) {
+  static unsigned nl, ns;
+  unsigned *n = wr ? &ns : &nl;
+  if (*n < 12) {
+    (*n)++;
+    fprintf(stderr, "[np] %s a=%#llx pc=%#llx\n", wr ? "store" : "load",
+            (unsigned long long)a, (unsigned long long)c->pc);
+  }
+}
+static inline uint8_t nx_ld8(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 1)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys8(nx_g2p(a, 1, c->pc)); }
+static inline uint16_t nx_ld16(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 2)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys16(nx_g2p(a, 2, c->pc)); }
+static inline uint32_t nx_ld32(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 4)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys32(nx_g2p(a, 4, c->pc)); }
+static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys64(nx_g2p(a, 8, c->pc)); }
 static inline V128 nx_ld128(Ctx *c, uint64_t a) {
   V128 v;
+  if (nx_on_null_page(a, 16)) { nx_null_page_touch(c, a, 0); memset(&v, 0, sizeof v); return v; }
   uint64_t p = nx_g2p(a, 16, c->pc);
   memcpy(&v, nx_mem + p, 16);
   return v;
 }
-static inline void nx_st8(Ctx *c, uint64_t a, uint8_t v) { nx_pst8(nx_g2p(a, 1, c->pc), v); }
-static inline void nx_st16(Ctx *c, uint64_t a, uint16_t v) { nx_pst16(nx_g2p(a, 2, c->pc), v); }
-static inline void nx_st32(Ctx *c, uint64_t a, uint32_t v) { nx_pst32(nx_g2p(a, 4, c->pc), v); }
-static inline void nx_st64(Ctx *c, uint64_t a, uint64_t v) { nx_pst64(nx_g2p(a, 8, c->pc), v); }
+static inline void nx_st8(Ctx *c, uint64_t a, uint8_t v);
+static inline void nx_st16(Ctx *c, uint64_t a, uint16_t v);
+static inline void nx_st32(Ctx *c, uint64_t a, uint32_t v);
+static inline void nx_st64(Ctx *c, uint64_t a, uint64_t v);
+/* TEMP DEBUG: watch the one-time flag byte [[0x3ce0e78]+0x419]. */
+static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
+  static int n;
+  static int ln;
+  if (a < 0x1000ull) {
+    if (ln < 120) {
+      ln++;
+      fprintf(stderr, "[lw] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v);
+    }
+  }
+  if (n >= 40) return;
+  if (a >= 0x3ce0e78ull && a < 0x3ce0e80ull) {
+    n++;
+    fprintf(stderr, "[pl] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  } else if (a >= 0x10001100ull && a < 0x10001200ull) {
+    n++;
+    fprintf(stderr, "[fl] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  } else if (a >= 0x32509690ull && a < 0x325096b0ull) {
+    n++;
+    fprintf(stderr, "[sm] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  } else if (a >= 0x97821960ull && a < 0x97821980ull) {
+    static int hn;
+    if (hn < 64) {
+      hn++;
+      fprintf(stderr, "[hw] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v);
+    }
+  } else if (a >= 0x3250a438ull && a < 0x3250a480ull) {
+    static int in;
+    if (in < 64) {
+      in++;
+      fprintf(stderr, "[iw] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v);
+    }
+  }
+}
+static inline void nx_st8(Ctx *c, uint64_t a, uint8_t v) { nx_watch_store(c, a, 1, v); if (nx_on_null_page(a, 1)) { nx_null_page_touch(c, a, 1); return; } nx_pst8(nx_g2p(a, 1, c->pc), v); }
+static inline void nx_st16(Ctx *c, uint64_t a, uint16_t v) { nx_watch_store(c, a, 2, v); if (nx_on_null_page(a, 2)) { nx_null_page_touch(c, a, 1); return; } nx_pst16(nx_g2p(a, 2, c->pc), v); }
+static inline void nx_st32(Ctx *c, uint64_t a, uint32_t v) { nx_watch_store(c, a, 4, v); if (nx_on_null_page(a, 4)) { nx_null_page_touch(c, a, 1); return; } nx_pst32(nx_g2p(a, 4, c->pc), v); }
+static inline void nx_st64(Ctx *c, uint64_t a, uint64_t v) { nx_watch_store(c, a, 8, v); if (nx_on_null_page(a, 8)) { nx_null_page_touch(c, a, 1); return; } nx_pst64(nx_g2p(a, 8, c->pc), v); }
 static inline void nx_st128(Ctx *c, uint64_t a, V128 v) {
+  if (nx_on_null_page(a, 16)) { nx_null_page_touch(c, a, 1); return; }
   uint64_t p = nx_g2p(a, 16, c->pc);
   memcpy(nx_mem + p, &v, 16);
 }
