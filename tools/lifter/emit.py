@@ -484,7 +484,10 @@ class Emitter:
             self.w("return;")
 
     def _emit(self, ins, mn, ops):
-        if mn in ("nop", "hint", "prfm", "prfum", "isb", "yield", "sev", "sevl", "wfe", "wfi", "clrex"):
+        if mn in ("nop", "hint", "prfm", "prfum", "isb", "yield", "sev", "sevl", "wfe", "wfi",
+                  "clrex", "dc", "ic", "tlbi"):
+            # wasm memory is coherent with the host CPU: cache and TLB
+            # maintenance is a no-op, not an unsupported instruction.
             return
         if mn in ("dmb", "dsb"):
             self.w("__atomic_thread_fence(__ATOMIC_SEQ_CST);")
@@ -1988,6 +1991,9 @@ class Emitter:
                 self.wr(ins, ins.operands[0], "nx_read_counter()", 64)
             elif sys == "cntfrq_el0":
                 self.wr(ins, ins.operands[0], "19200000ull", 64)
+            elif sys == "ctr_el0":
+                # Cortex-A57 cache type: DminLine=IminLine=4 (64 B lines).
+                self.wr(ins, ins.operands[0], "0x8444C004ull", 64)
             elif sys == "fpcr":
                 self.wr(ins, ins.operands[0], "c->fpcr", 64)
             elif sys == "fpsr":
