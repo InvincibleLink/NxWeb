@@ -90,13 +90,18 @@ class Function:
 
 class Emitter:
     def __init__(self, module: str, base: int, image: bytes, starts: set[int], text_end: int,
-                 jump_targets: list[int] | None = None):
+                 jump_targets: list[int] | None = None,
+                 probes: dict[int, list[dict]] | None = None):
         self.module = module
         self.base = base
         self.image = image
         self.starts = starts
         self.text_end = text_end
         self.jump_targets = list(jump_targets) if jump_targets else []
+        # Diagnostic probes keyed by module-relative instruction offset. They
+        # live in tools/lifter/probes.json, not in the generated parts, so a
+        # relift keeps them (the generated trees are disposable).
+        self.probes = probes or {}
         self.md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
         self.md.detail = True
         self.md.skipdata = True
@@ -427,6 +432,27 @@ class Emitter:
             self.w(f"nx_st32(c, {addr}, (uint32_t){self.rv(ins, src)});")
         else:
             self.w(f"nx_st64(c, {addr}, {self.rv(ins, src)});")
+
+    def emit_probes(self, off: int):
+        """Emit the probes attached to one guest instruction.
+
+        Each probe is `{fmt, args?, limit?, if?}`: a fprintf to stderr with the
+        listed C expressions, optionally guarded by an arbitrary C condition and
+        capped at `limit` hits (default 200). The hit counter is per probe per
+        instruction, and the emitted text names both, so probes in different
+        functions never share state.
+        """
+        for k, pr in enumerate(self.probes.get(off, ())):
+            fmt = pr["fmt"].replace('"', '\\"').replace("\n", "\\n")
+            args = ", ".join(pr.get("args", ()))
+            limit = int(pr.get("limit", 200))
+            cond = pr.get("if")
+            static = f"_pn_{off:x}_{k}"
+            guard = f"{static}++ < {limit}"
+            if cond:
+                guard = f"({cond}) && {guard}"
+            call = f'fprintf(stderr, "{fmt}"{", " + args if args else ""});'
+            self.w(f"{{ static unsigned {static}; if ({guard}) {call} }}")
 
     def emit_insn(self, ins):
         mn = ins.mnemonic
@@ -1256,9 +1282,12 @@ class Emitter:
             return
 
         if mn in ("neg", "negs"):
+            # NEG/NEGS are aliases of SUB/SUBS with XZR, so the source operand
+            # may carry a shift ("neg x10, x23, lsl #32"). Dropping it turns
+            # "-(Rn << k)" into "-Rn" and silently corrupts pointer arithmetic.
             dst, a = ops[0], ops[1]
             bits = self.bits_of(ins, dst)
-            self.wr(ins, dst, f"nx_sub{bits}(c, 0, {self.rv(ins, a)}, {1 if mn == 'negs' else 0})", bits)
+            self.wr(ins, dst, f"nx_sub{bits}(c, 0, {self.shifted(ins, a, bits)}, {1 if mn == 'negs' else 0})", bits)
             return
 
         if mn in ("csel", "csinc", "csinv", "csneg", "cset", "csetm", "cinc", "cinv", "cneg"):
@@ -2069,6 +2098,7 @@ class Emitter:
         for ins in func.insns:
             if ins.address in self.block_starts:
                 self.w(f"L_{ins.address:x}:;")
+            self.emit_probes(ins.address)
             self.emit_insn(ins)
         if not self.terminated and func.end < self.text_end:
             self.set_pc(func.end)
@@ -2078,7 +2108,12 @@ class Emitter:
 
 
 def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
-    if end - st > 0x40000:  # >256 KiB: data / mis-bounded eh_frame range
+    # A huge eh_frame range is usually data or a mis-bounded FDE, but BotW has
+    # one genuine ~600 KiB function (module main 0xfb62f0..0x104bd00: 153k
+    # instructions, one ret, thousands of calls). The block chunker below keeps
+    # C/wasm function sizes legal for such ranges, so only stub absurdly large
+    # spans, which are far more likely to be data.
+    if end - st > 0x400000:  # >4 MiB: almost certainly data, not code
         em.emit_function(Function(st, end, []))
         funcs.append(st)
         return
@@ -2134,8 +2169,9 @@ def _emit_range(em: Emitter, st: int, end: int, funcs: list[int]) -> None:
 def lift_module(module: str, base: int, image: bytes, starts: list[int], text_end: int,
                 limit: int | None = None, only: int | None = None,
                 start_index: int = 0, max_primary: int | None = None,
-                jump_targets: list[int] | None = None) -> tuple[str, list[int], int]:
-    em = Emitter(module, base, image, set(starts), text_end, jump_targets)
+                jump_targets: list[int] | None = None,
+                probes: dict[int, list[dict]] | None = None) -> tuple[str, list[int], int]:
+    em = Emitter(module, base, image, set(starts), text_end, jump_targets, probes)
     funcs: list[int] = []
     i = start_index
     done = 0
@@ -2159,7 +2195,8 @@ def lift_module(module: str, base: int, image: bytes, starts: list[int], text_en
 
 
 def lift_extras(module: str, base: int, image: bytes, starts: list[int], text_end: int,
-                extras: list[int], jump_targets: list[int] | None = None) -> tuple[str, list[int]]:
+                extras: list[int], jump_targets: list[int] | None = None,
+                probes: dict[int, list[dict]] | None = None) -> tuple[str, list[int]]:
     """Lift function-pointer targets that lie inside an eh_frame function as
     separate entry copies, leaving the primary function's boundaries intact.
 
@@ -2167,7 +2204,8 @@ def lift_extras(module: str, base: int, image: bytes, starts: list[int], text_en
     no address is emitted (and defined) twice.
     """
     import bisect
-    em = Emitter(module + "x", base, image, set(starts) | set(extras), text_end, jump_targets)
+    em = Emitter(module + "x", base, image, set(starts) | set(extras), text_end, jump_targets,
+                 probes)
     funcs: list[int] = []
     ex = sorted(set(extras))
     primary = sorted(starts)

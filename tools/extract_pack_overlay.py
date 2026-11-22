@@ -70,23 +70,29 @@ def main() -> int:
             fh.seek(f["offset"])
             b = fh.read(f["size"])
             members, _ = parse_sarc(b)
+            if not members:
+                print(f"warning: {f['path']} is not a SARC (magic {b[:4]!r})")
+                continue
             for name, raw in members:
-                if not (name.startswith("System/") and name.endswith((".ssarc", ".sarc"))):
+                if not name or name.endswith("/") or "/" not in name:
                     continue
+                # The packs are virtual filesystems layered over content:/: the
+                # game probes these member paths through fs when its own archive
+                # layer does not resolve them.  Serve the bytes as stored (Yaz0
+                # streams included) unless the RomFS already lists the path.
                 if name in files or name in seen:
                     continue
                 seen.add(name)
-                # Serve the member exactly as stored (Yaz0-compressed): the game
-                # reads the Yaz0 header from .ssarc files and decompresses them
-                # itself, as it does for the standalone RomFS archives.
                 off = sum(len(x) for x in blobs)
                 blobs.append(raw)
                 entries.append({"path": name, "offset": off, "size": len(raw)})
         OUT_BIN.write_bytes(b"".join(blobs))
         OUT_INDEX.write_text(json.dumps(entries, indent=1))
         print(f"{OUT_BIN}: {len(blobs)} members, {OUT_BIN.stat().st_size} bytes")
-        for e in entries:
+        for e in entries[:20]:
             print(f"  {e['path']} ({e['size']})")
+        if len(entries) > 20:
+            print(f"  ... {len(entries) - 20} more")
     return 0
 
 

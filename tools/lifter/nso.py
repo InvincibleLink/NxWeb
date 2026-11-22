@@ -192,6 +192,7 @@ def jump_table_targets(img: bytes, starts: list[int], text_end: int) -> list[int
     import struct
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
     primary = sorted(starts)
+    start_set = set(primary)
     md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
     md.detail = True
     md.skipdata = True
@@ -202,75 +203,124 @@ def jump_table_targets(img: bytes, starts: list[int], text_end: int) -> list[int
             return (0, 0)
         return (primary[i], primary[i + 1] if i + 1 < len(primary) else text_end)
 
+    # A streaming register-provenance pass over the whole image. Tracking a
+    # short window ending at `br` is not enough: the table base is established
+    # dozens of instructions earlier (adrp/add), and an unrelated `ldr` in
+    # between used to clear it. `const` remembers known constant addresses,
+    # `derived` remembers "this register currently holds a jump-table base".
     const: dict[str, int] = {}
-    window: list = []
+    derived: dict[str, int] = {}
     out: set[int] = set()
+
+    def canon(name: str | None) -> str | None:
+        if name and name[0] == "w":
+            return "x" + name[1:]
+        return name
 
     def reg(op) -> str | None:
         try:
-            return md.reg_name(op.reg)
+            return canon(md.reg_name(op.reg))
         except Exception:
             return None
 
-    def scan(insns) -> None:
-        local: dict[str, int] = {}
-        table = None
-        for ins in insns:
-            if ins.id == 0:  # skipdata byte
-                continue
-            mn = ins.mnemonic
-            ops = ins.operands
-            if mn == "adrp" and len(ops) >= 2 and ops[1].type == 2:
-                d = reg(ops[0])
-                if d: local[d] = ops[1].imm
-                table = None
-            elif mn == "add" and len(ops) >= 3 and ops[1].type == 1 and ops[2].type == 2:
-                d, s = reg(ops[0]), reg(ops[1])
-                if d:
-                    if s in local: local[d] = local[s] + ops[2].imm
-                    else: local.pop(d, None)
-                table = None
-            elif mn in ("ldrsw", "ldr") and len(ops) >= 2 and ops[1].type == 3:
-                mem = ops[1].mem
-                b = md.reg_name(mem.base) if mem.base else None
-                base = local.get(b) if b else None
-                if base is not None and mem.index and b:
-                    disp = mem.disp or 0
-                    d = reg(ops[0])
-                    if d: local[d] = base + disp
-                    table = base + disp
-                else:
-                    table = None
-            elif mn == "mov" and len(ops) >= 2:
-                d, s = reg(ops[0]), reg(ops[1]) if ops[1].type == 1 else None
-                if d:
-                    if s in local: local[d] = local[s]
-                    else: local.pop(d, None)
-            elif mn == "br":
-                if table is not None:
-                    fn_start, fn_end = fn_range(ins.address)
-                    miss = 0
-                    for k in range(4096):
-                        off = table + 4 * k
-                        if off + 4 > len(img):
-                            break
-                        v = struct.unpack_from("<i", img, off)[0]
-                        t = table + v
-                        if fn_start <= t < fn_end and t % 4 == 0 and t not in starts:
-                            out.add(t)
-                            miss = 0
-                        else:
-                            miss += 1
-                            if miss > 16:
-                                break
-                return
+    def kill(d: str | None) -> None:
+        if d:
+            const.pop(d, None)
+            derived.pop(d, None)
 
     for ins in md.disasm(img[:text_end], 0):
-        window.append(ins)
-        if len(window) > 16:
-            window.pop(0)
-        if ins.mnemonic == "br":
-            scan(window)
+        if ins.id == 0:  # skipdata byte
+            continue
+        if ins.address in start_set:
+            const.clear()
+            derived.clear()
+        mn = ins.mnemonic
+        ops = ins.operands
+        if mn == "adrp" and len(ops) >= 2 and ops[1].type == 2:
+            d = reg(ops[0])
+            kill(d)
+            if d:
+                const[d] = ops[1].imm
+            continue
+        if mn == "add" and len(ops) >= 3 and ops[1].type == 1:
+            d, s = reg(ops[0]), reg(ops[1])
+            if ops[2].type == 2:  # add d, s, #imm
+                if d:
+                    if s in const:
+                        const[d] = const[s] + ops[2].imm
+                    else:
+                        const.pop(d, None)
+                    derived.pop(d, None)
+            elif ops[2].type == 1:  # add d, s, r: `add xT, xN, xTable`
+                other = reg(ops[2])
+                src = derived.get(s) if s in derived else derived.get(other)
+                derived.pop(d, None)
+                const.pop(d, None)
+                if d and src is not None:
+                    derived[d] = src
+            else:
+                kill(d)
+            continue
+        if mn == "mov" and len(ops) >= 2 and ops[1].type == 1:
+            d, s = reg(ops[0]), reg(ops[1])
+            # Read the source before killing the destination: `mov x8, x8` and
+            # the SDK's `mov x13, x8` alias pattern must not lose the value.
+            vals = (const.get(s), derived.get(s))
+            kill(d)
+            if d:
+                if vals[0] is not None:
+                    const[d] = vals[0]
+                if vals[1] is not None:
+                    derived[d] = vals[1]
+            continue
+        if mn in ("ldrsw", "ldr") and len(ops) >= 2 and ops[1].type == 3:
+            mem = ops[1].mem
+            b = canon(md.reg_name(mem.base)) if mem.base else None
+            d = reg(ops[0])
+            # The base may be the destination itself (`ldrsw x8, [x8, x10,
+            # lsl #2]`), so resolve the address before invalidating the target.
+            base = const.get(b) if b else None
+            kill(d)
+            if base is not None and mem.index and b and d:
+                addr = base + (mem.disp or 0)
+                const[d] = addr
+                derived[d] = addr
+            continue
+        if mn == "br":
+            r = reg(ops[0]) if ops else None
+            table = derived.get(r) if r else None
+            if table is not None:
+                fn_start, fn_end = fn_range(ins.address)
+                miss = 0
+                for k in range(4096):
+                    off = table + 4 * k
+                    if off + 4 > len(img):
+                        break
+                    v = struct.unpack_from("<i", img, off)[0]
+                    t = table + v
+                    if fn_start <= t < fn_end and t % 4 == 0 and t not in start_set:
+                        out.add(t)
+                        miss = 0
+                    else:
+                        miss += 1
+                        if miss > 16:
+                            break
+            continue
+        if mn in ("bl", "blr"):
+            # Caller-saved registers are clobbered by the callee.
+            for i in range(19):
+                const.pop(f"x{i}", None)
+                derived.pop(f"x{i}", None)
+            continue
+        # Any other instruction with a register destination invalidates it.
+        if not ops:
+            continue
+        try:
+            d = md.reg_name(ops[0].reg) if ops[0].type == 1 else None
+        except Exception:
+            d = None
+        if d:
+            kill(canon(d))
     return sorted(out)
 
 
