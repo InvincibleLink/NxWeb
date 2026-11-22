@@ -417,3 +417,131 @@
   - `[seq]` 探针（`0x1def180` wrapper 与 `0x1df2bb0` tick 入口）实测二者**每帧成对调用**（vt=`0x3b6b7d8`/`0x3b6b5b0`，obj=`0x3b1e...`/`0x3c9f148`，lr=`0x1e1d104`/`0x1def1a0`），此前“delegate 被换、calc/tick 停调”的结论**作废**。
   - 静态：tick 入口 `0x1df2bb0` 先 `[0x3c9f32c]++`，计数 >0x59 时读步骤状态 `[0x3c9f328]`：**== 0xa 才进入 0x1df2d64 发 `-99` 场景请求**；==9 走另一分支，否则直接返回。此前观测计数已到 0x65、步骤状态被复位为 0，所以请求门从未命中。
   - 下一轮探针（已构建）：在 tick 入口打印 `seq`/`step`（seq≥0x50 或 step≠0 时记录，上限 160），并给 applet 会话入口 `0x1e011b0`、wrapper 各自独立上限，确认 step 是否会在计数越过 0x59 之后到达 0xa。
+
+- **场景请求已发出（2026-11-22 21:35）——`[req] w0=-99` 实测命中**：
+  - `[seq]` tick 采样显示序列计数与步骤状态同步推进（`seq=0x5f step=0x6 … 0x63 step=0xa …`）；当 tick 入口读到 `seq>0x59` 且 `step==0xa` 时，`0x1df2d64` 分支调用 `0x1e0b330`，实测 `[req] w0=-99 w1=0x1 lr=0x1df2da4`——**Demo102_0 场景请求真的产生**（与是否使用阶梯无关，属启动序列自然行为）。
+  - 请求消费后 `[0x3c9f40b]=1`（`b40b=1`）。舞台状态 11 的子状态 5（淡入）仍停在 `[scene+0x8d0]+0x40 == 3`，等待变为 6（装载完成）。`[t11] chain` 在 `e5=0 e6=1 b40b=1 x1=0 f438=5 f43c=257` 下不再前进，说明当前唯一门是**装载完成状态 3→6**。
+  - 下一轮：600 s 观察（`?limit=600000&exp=1`），`[tb]` 已加 `d40` 字段（1/s），用于确认 3→6 是否发生、以及 `0x1e10470` 是否被调用。
+
+- **工作树状态（2026-11-22 21:45）**：
+  - 已提交：`2841c80`、`5a384e9`、`29adc15`、`ca6a1c9`、`67061a2`、`76f0724`（渲染模块、lifter、MSAA/HDR、CTR_EL0、worker、运行时捕获）。
+  - 未提交（A17 诊断用，提交前必须清理）：`runtime/src/overrides.c`（[tb]/[t11]/[seq]/[req]/[d8]/[sw]/[dw]/[hack*] 探针与 `nx_experiments_on`/`nx_set_experiments`）、`runtime/include/cpu.h`（写监视钩子）、`runtime/src/mem.c`/`main_wasm.c`（探针与控制、`nx_w_*` 定义）、`runtime/src/fs_hle.c`/`hid_hle.c`/`ipc.c`/`romfs.c`、`runtime/include/ipc.h`/`nx_ops.h`、`tools/lifter/make_dispatch.py`（调度器 TEMP 探针）、`tools/build-botw-wasm.sh`（实验导出 `_nx_set_experiments`，为本地实验临时加回）、`tests/browser/r3/r4`（等待假设调整）、`zz_*.spec.mjs`/`probes.json`/`diag-pre.js` 等诊断文件（不入库）。
+  - 已确认无 TEMP DEBUG 的提交文件：`nvn_hle.c`、`sha256.*`、`botw-worker.js`、`nvn-replay.js`、`nvn-texture.js`、`gpu-shader.js`、`tools/lifter/{nso,emit,lift_nso}.py`、`extract_pack_overlay.py`。
+
+- **600 s 观测结果与观测效率优化（2026-11-22 22:00）**：
+  - 600 s（`?limit=600000&exp=1`）整轮：舞台停在状态 11，`[tb] d40` 始终为 **0x3**；`[req] w0=-99` 仅 1 次，切换处理器 `0x1e10470` 0 次。结论：**装载完成状态 3→6 在 600 s 内从未发生**，淡入子状态 5 因此永不继续。墙钟约 19 分钟，主要耗时在 15 万 draw 的 WebGPU 重放。
+  - 观测优化：worker 新增 `?replay=off` 诊断模式（不创建 NvnReplayer、不启动 renderFrame，guest 与 C 探针照常），诊断轮可显著缩短；配合 Monitor 对 `d40=0x6`、`[t11] x0=`、`[hack2]`、`ABORT` 做事件监视，关键转变出现即处理，不必等整轮结束。
+
+- **装载状态与重放抢占（2026-11-22 22:20）——`d40` 会随阶段变化，重放会饿死装载线程**：
+  - `?replay=off` 快速轮实测：`d40` 在 state 4 为 3，**state 5 变为 6**（装载完成一次），state 7/11 变为 **2**（新阶段装载进行中）。也就是说装载器并非永远不动；此前 600 s 轮一直为 3，是因为开启重放时 15 万 draw 的 WebGPU 重放与 guest 装载线程争抢 CPU，装载被拖死。
+  - 状态 11 是标题场景装载阶段（status=2），淡入子状态 5 需要它回到 6；`0x1e10470` 仍未进入。下一轮用 600 s（replay off）观察 state 11 的 `d40` 是否 2→6，并以 `[d40x]` 记录每次状态切换。
+  - 这给出产品级结论：**装载阶段必须让出重放预算**（例如按 guest 阶段暂停/限流重放），否则标题装载无法完成；后续应把“stage<11 时降级重放”纳入重放调度策略。
+
+- **装载期让出 CPU（2026-11-22 22:30）——产品化开关 `?pace=1`**：
+  - 依据：开启重放时 `d40` 长期为 3，关闭重放后 state 5 能到 6、state 11 进入 2（标题装载进行中）。说明重放（15 万 draw/秒级）与 guest 装载线程抢 CPU。
+  - 实现：新增导出 `nx_nvn_stage_state()`（读 `[0x3c9f420]`），worker 在 `?pace=1` 下于 `stage<11` 时跳过 renderFrame（保留 guest 线程预算），进入 11 后恢复正常重放；默认路径不变。
+  - 教训：**不要在 Playwright 页面刚加载模块时重建 wasm**——本轮在页面启动瞬间重写 `botw_main.js/wasm`，导致 js 导出表与 wasm 不匹配（`missing Wasm export: nx_nvn_stage_state`）并进入线程崩溃循环。构建必须与测试互斥。
+  - 正在验证 `?limit=600000&exp=1&pace=1`：观察 state 11 的 `d40` 2→6、`0x1e10470` 是否进入、以及恢复重放后是否出现非黑像素。
+
+- **装载感知的重放节奏（2026-11-22 22:40）**：
+  - pace 第一版（`stage<11` 暂停）结果：state 11 的标题装载 `d40` 长期停在 2、600 s 未完成——因为进入 11 就恢复重放，又把装载线程饿死（`draws=295196` 的后半段重放）。
+  - 修正：新增 `nx_nvn_load_state()`（读 `[scene+0x8d0]+0x40`），worker 改为 **stage<11 或（stage==11 且 load_state≠6）时都暂停重放**；只有装载完成（6）才恢复。这样装载期的 CPU 全部留给 guest。
+  - 正在验证：state 11 的 `d40` 是否 2→6、`0x1e10470` 是否首次进入、随后重放是否出现非黑像素。
+
+- **装载暂停的最终实验（2026-11-22 23:10）——不是 CPU 抢占**：
+  - pace2（stage<11 或 stage==11 且 load_state≠6 都暂停重放）：state 11 的 `d40` 在 **929 次 1/s 采样中一直为 2**，完成写入从未发生；重放全程未启动（无 first frame）。因此标题装载的完成与 CPU 无关，是装载/回调管线本身没完成。
+  - `[d8]` 证明 d800 对象 vt=`0x3c0ef00`、vt+0x28=`0x2c4c890`；`[d8+0x40]` 的两个写入：`0x2c4cd34` 写 2（任务启动），`0x2253d08` 写 6（完成），但后者实际是 `br x1` 的**间接回调**（delegate），真正完成者由函数指针调用。
+  - 下一步：给 fs_hle 加 open/read/byte 计数并在 1/s 采样中观察 state 11 期间是否仍有文件读取，以区分“加载进行中”与“装载请求未发出”。
+
+- **标题装载的精确停顿点（2026-11-22 23:25）**：
+  - state 11 时 fs I/O 在 177 次 open / 218 MB 后停止；SVC 热点变为 `svc 0x1d`（SignalProcessWideKey）97785 次、`svc 0x34`（WaitForAddress）44132 次。
+  - `[le]` 栈回溯定位到**主线程**在装载路径里等 LightEvent `0x1496d500`（word 恒为 1、type=2 WaitIfEqual、1 ms 超时轮询），调用链 `0x23a0440 → 0x2506d8c/0x2507e7c → 0x2251718 → 0x2614c60`；`0x23a0424..0x23a0440` 是“遍历 `[x19+0x80]` 子作业数组、逐个等待 `entry+0x170` LightEvent”的循环（x19 在栈上，本列为 `0x9efe6a0`）。
+  - 结论：装载作业在轮询其子作业的完成事件，而子作业的完成信号没有产生（对应先前“完成回调经 `0x2253d08` 间接调用”的路径）。下一轮已加 `[job]`：从栈上识别等待的 entry 与父作业数组，打印每个子作业的事件字与状态位（`+0x9c`）。
+
+- **事故与恢复（2026-11-22 23:35）**：一次批量替换脚本把 `runtime/src/main_wasm.c` 覆盖成 `cpu.h` 的内容（545 行，SVC/仲裁器实现丢失）。已定位最近本地快照 `2026-11-22-230236`（23:02）并挂载到 `<Time Machine snapshot mount>`，但本进程被 TCC 拒绝读取（`Operation not permitted`），需用户授予完全磁盘访问或用 Finder/终端拷回。**恢复完成前禁止构建**（当前 wasm 是破坏前构建，可继续跑已启动的实验）。恢复后：校验 `svc_wait_address`/`svc_signal_key`/SVC 分支 → 重加 23:02 后丢失的 `[wf2]`/`[sk2]`/`[job]` 探针 → 编译继续。
+  - 另：`[le]` 复看表明 `0x1496d500` 的等待是**主循环帧心跳**（word 在 1/2 间切换、1 ms 轮询，栈 `0x23a0440→0x2506d8c→0x2251718→0x1e562f4→0x4296c9c`），不是装载卡死点；装载在读完 MapTex 批次后进入等待下一阶段，而 `d40` 的 2→6 完成回调（经 `0x2253d08` 的间接 delegate）始终未执行。
+
+- **delegate 语义与线程可观测性（2026-11-22 23:50）**：
+  - 静态确认 `0x2253cd0` 是数据，`0x2253ce0` 才是函数：它是 AArch64 **成员函数指针 thunk**。约定：`obj=[d+8]`、`fn=[d+0x10]`、`tag=[d+0x18]`；`tag&1` 表示虚调用（`vt=[obj]`、目标=`[vt+fn]`），`this=obj+(tag>>1)`；`obj==0` 或 `(fn|(tag&1))==0` 时直接返回。据此 `[d8]` 中 `pc=0x2253d08 v=6` 的写入是**经该 thunk 尾调用到某个目标函数**完成的，pc 停留在 thunk 的 dispatch 点。
+  - 已把 `[dlg]` 探针改挂到 `0x2253ce0`，解析并记录 `d/obj/slot/tag/tgt/this`，同时写入全局 `nx_dlg_tgt/nx_dlg_this`；`[d8]` 行新增 `lr/dlg/dthis`，下次运行即可把“谁把 +0x40 写成 6”绑定到具体目标函数与 this。
+  - 线程快照（`[gt]`，watchdog 每 3 s 全线程 pc/lr/sp/wait/tag）：主线程停在 `pc=0x437ec34 lr=0x4324d60 x0=0xa06e35d8`（SDK LightEvent 等待，`t0/t1/...` 为 0x432e240 通用 worker 池）；另有 `t30 pc=0x29ec634 lr=0x29eae34 cond=0xb3ea4c08 tag=0x1000081e` 在主模块装载相关代码中**活跃**。下一版 watchdog 在 `stage>=10 && d40==2` 持续 15 s 时一次性输出主线程与各线程的栈回溯（`[bt]`）与同步环（`[ring]`），用真实调用链替代猜测。
+  - 本轮（旧构建）`?limit=220000&exp=1&pace=1` 在 94 s 时 `s420=5 d40=6 fo=30 fr=19`，说明 pace 生效时装载可推进到 state 5；继续观察 state 11 是否 2→6。
+
+- **完成信号的产生者已定位（2026-11-23 00:00）**：
+  - 新探针 `[dlg]`/`[d8]` 联合抓到了 d800+0x40 的完成写入：`[d8] pc=0x2253d08 lr=0x2251718 a=0xb3ee5430 v=0x6 dlg=0x1e3a2f0 dthis=0x1131b520`，`[d40x] 0x3 -> 0x6 state=0x4`。
+  - 即完成值 6 由成员函数 `0x1e3a2f0`（this=`0x1131b520` 的 flow 对象，虚表槽 0xb0）写出；该函数按 `[this+0x200]` 字节做状态机 switch（跳表 `0x3611000+0x498`），是**引擎 flow/加载流程对象每帧 step**。`0x1131b520` 的 step 每帧被主线程热循环调用（另含槽 0xb8 → `0x2254f70`）。
+  - `[jw]` 证明 `0x23a0440` 是 `Job::Wait(event, 1000000ns)`：事件字语义 **1=进行中/未完成，2=已完成**。启动期子作业 `0x1486c390`(ev `0x1486c500`)、`0x1496d390`(ev `0x1496d500`) 均为 2（已完成）；stage 11 卡死时 `0x1496d500` 停在 **1**——子作业启动后从未完成。
+  - 主线程 stall 调用链（`[bt]`）：`0x2290ca8 → 0x23dc174 → 0x22c1020 → 0x23a0860 → 0x23a0404(job wait) → 0x250729c → 0x2251718 → …→ 0x1e562f4(scene tick) → 0x4296c9c`。同一个 `0x2251718` 正是 6 写入时的 lr：wait 返回后由 `0x250729c` 继续，最终回到 `0x1e3a2f0` step 写 6。
+  - 修正 watchdog 的 d40 读取为 `[[scene+0x8d0]+0x40]`（此前少一层间接，stall dump 永不触发）；stall 时新增：子作业对象 `event-0x170` 全字段转储、把 `[ev]` 写监视挂到该事件字、打印 boot 线程等待地址与 import 槽解析值。
+  - 下一步：重编后运行，用 stall dump 的 vtable/函数指针确定子作业的作业体，并观察事件字是否有人写（`[ev]`），据此定位“作业未完成”的根因。
+
+- **stage 11 卡死的精确现场（2026-11-23 00:10）**：
+  - stall dump（`st=11 d40=2`）显示主线程停于 `WaitForAddress(0x1496d500)`（字=1，1 ms 轮询）；worker `tid=7` 在**主模块 `0x226db10`（JobQueue::Pop 类函数）**里无限等待该队列对象自身 cond `0x1496d408`（tag=0x10000405，timeout=-1）；其余线程均在池等待。
+  - `obj=0x1496d390` 转储：`+0x00` vt=`0x3c0f1c8`，`+0x38/+0x40` 环形缓冲头尾相等（空队列），`+0x78` cond（被写入 0x10000405），`+0x170` 完成事件字=1（高 32 位亦为 1）。即：**这是子作业内部的 JobQueue；worker 已就位但因队列为空而阻塞；主线程在等该子作业完成事件**。
+  - import 槽解析：`0x3128220 → sdk 0x4327ff0 → 0x4523fa0（sdk 内部 import 桩，槽 0x4c0bc38）`；`0x3128c80 → 0x4324e20`（等待）。主线程栈：`0x23a0440(job wait) ← 0x25073cc(fn 0x25073b8) ← 0x2d44d10(fn 0x2d44b60) ← 0x2d481c4(fn 0x2d48160) ← … ← 0x2c80624(fn 0x2c8060c) ← 0x439d940(sdk)`。
+  - `[evd]`：对 `0x1496d500`/`0x1486c500` 从启动起做写生命周期监视（新增），下一次运行即可看到事件字 1/2 的写入者（pc/tid/值）。
+  - 已加 `[stall] stub ...=名字` 与 sdk import 槽解析（`0x4c0bc38/0x4c0bc40`），把 import 桩直接翻译成加载器符号名，避免继续用猜测的语义。
+
+- **子作业 = 自带线程/队列的 Job worker（2026-11-23 00:20）**：
+  - `0x1496d390` 类（vtable `0x3c0f1c8`）经符号表与代码确认为 **Job worker**：`+0x38` 为 `nn::os::MessageQueueType`，内部 mutex/cond 在 `+0x70/+0x78`；`+0xe0` 为 `nn::os::ThreadType*`（本次 `0x14a6e020`，即宿主 tid=7，`[gt] start ... arg=0x14a6e020` 证实）；`+0xd4` 状态字、`+0xc8` 期望任务号、`+0x170` 完成 LightEvent。
+  - `vtable+0x18 = 0x226dbb0 = Job::TryStart(item, urgent)`：状态检查后 `SendMessageQueue(this+0x38, item)`；`vtable+0x20 = 0x226dc10` 为阻塞 Receive（worker 主循环，`0x226db3c` 即栈上等待点）；`0x23a0150 = Job::Start` 清子事件（`0x3128110 = ClearLightEvent`）、置 `+0x100=1` 后对每个子作业调用 TryStart。
+  - `[mq]` 实测：队列 `0x1ae07668` 正常收发任务号 1..5（发送 lr=0x226dc00，接收 tid=9）；两个装载 worker 队列 `0x1486c3c8`/`0x1496d3c8` **只有初始化时 1 次阻塞 Receive，从未收到 Send**。即装载任务没有被投递给它们的 worker。
+  - 下一步已加 `[ts]`（TryStart 入口：job/item/state/want/lr/tid）与 stall 时 `state_d4/byte_9c/want_c8/w100` 显式打印，用来判断是“从未调用 TryStart”还是“被状态检查拒绝”。
+
+- **装载任务派发已证实，问题收敛到“消息队列唤醒/完成信号”（2026-11-23 00:30）**：
+  - `[ts]` 实测 stage 11：`Job::Start` 对两个装载作业分别调用 `TryStart(item=1, urgent=1)`（`job=0x1486c390/0x1496d390, state=1, want=0x7fffffff, lr=0x23a03a0`），即派发路径确实执行；urgent 分支尾调用 `nn::os::TrySendMessageQueue(0x3128a80)`（此前 `[mq]` 未覆盖，已补探针）。
+  - SDK 反查确认队列布局（`MessageQueueType` = 作业 `+0x38`）：`+0x20` 缓冲指针、`+0x28` 容量、`+0x2c` 消息数、`+0x30` 头索引、`+0x38` 内部 mutex、`+0x40` 条件变量。`ReceiveMessageQueue` 在 `count==0` 时在该 cond 上等待；`TrySendMessageQueue` 在 `count>=capacity` 时返回 0。
+  - 两组 stall dump 的队列字段：`capacity=1`；一次采样 `count=1` 且 worker 仍睡在 cond 上 → **消息已入队但唤醒丢失**（或完成信号未发生）；另一次采样 `count=0`（已消费或未入队）。已加定向追踪 `[q1w]/[q1s]`（loader 队列 cond `0x1496d408/0x1486c408` 的 0x1c/0x1d 全量记录 + 队列字 dump）来区分“丢唤醒”和“作业体不 signal”。
+  - 下一轮目标：确认 count>0 与 wake 的时序；若是唤醒丢失，修 `svc_wait_key` 的丢失唤醒窗口（注册后重查谓词/更稳妥的 key 语义），而不是继续加日志。
+
+- **Job 生命周期代码已还原（2026-11-23 00:35）**：
+  - `Job::TryStart(0x226dbb0)` 的 urgent 分支 → `nn::os::TrySendMessageQueue(queue=job+0x38, item)`；worker（`0x226db10` 阻塞 Receive）取到 item 后与字段 `+0xc8`（哨兵 `0x7fffffff`）比较，不等则调用 `vtable+0x88 = 0x2c4f380`（命令处理器）。
+  - 命令处理器：`cmd==2` → 置标志并通知；`cmd!=2` 时若 `[this+0x184]==0xffffffff` 走“停止”分支（不执行任务），否则 `cmd==1` → `vtable+0x98 = 0x2c4f430 → 0x23a0730 = Job::RunTasks`。
+  - `RunTasks`：置 `+0x100=2`；自旋并 CAS `+0x128`；任务数 `+0x120`、任务数组 `+0x110`、头/尾 `+0x118/+0x11c`；取任务执行，队列空时 **`+0x100=0` 并 `SignalLightEvent(job+0x170)`**（`0x23a0b20-0x23a0b30`），即完成信号就在 `RunTasks` 尾部。
+  - `[q1w]/[q1s]/[mq]` 实测：主线程（tid=1）反复 `TrySend(item=1)` 并广播队列 cond（`0x4325edc` lr），worker 醒来消费后返回 Receive；stall 时队列 `capacity=1, count=0`。因此路径通、命令被消费，但完成信号仍未发生——下一步用 `[cmd]`（cmd/flag184/state100/cnt120）与 `[run]`（count120 变化）确认命令处理是否进入 RunTasks 以及任务计数是否下降。
+
+- **重要修正：两个“装载 worker”并非卡点（2026-11-23 00:45）**：
+  - `[cmd]/[run]/[lev]` 实测：`cmd=1` 被消费后进入 `RunTasks`，任务计数在 1/2/3/9/0 间变化，**队列清空时确实反复执行 `SignalLightEvent(job+0x170)`**（`[lev] sig# lr=0x23a0b30`，两个事件各多次）。即作业调度与完成信号链路正常，早期阶段持续循环。
+  - `[wait] par=0x1476b890 n=3` 显示该父作业组有 3 个子作业，其中 `0x1486c390/0x1496d390` 就是我们跟踪的两个 worker，事件字在 0↔2 间往返；大量不同调用点（lr=0x2506c58/0x2506d8c/0x2507028/0x2507164/0x250729c/0x25073cc/0x2507e7c/0x250a900）都会进入该组，说明它是**共享任务组**而非标题装载专用。
+  - 因此 stage 11 的卡点需在 stage≥10 时观察 `[wait]`：确认是否有第三个子作业（或其它父作业）的事件长期不为 2。探针已改为 stage>=10 才记录（配额 400）。
+  - 另：`0xa06e3468` 场景对象在 stage 11 由 `0x250ec5c` 构造（`0x22c1250` 初始化内嵌 LightEvent），父线程会出现 waiting on `0xa06e35d8`；需要观察该事件是否被 signal（`[lev] sig# ev=0xa06e35d8`）。
+
+- **stage 11 是“持续重试”而非静止（2026-11-23 00:50）**：
+  - stage≥10 的 `[wait]` 显示：主线程反复经过多个装载步骤函数（`0x1506c30/0x1506d78/0x1507010/0x1507150/0x1507288/0x15073b8/0x1507e68/0x150a640`），每次都 `Job::Start → Job::Wait` 同一 3 子作业组（`0x1476b890`）；子作业（worker）`+0x100` 状态在 1/2/3/4/5/7 间变化、任务数 0..9 循环。即装载流程在**重复执行同一批步骤并等待**，不是一次长等待。
+  - 结合 fs 计数在 177 次 open 后不再增长，当前最可能：某一步的任务反复失败/重试（例如 HLE 返回错误或资源缺失），导致 stage 11 永不完成。
+  - 已加入隔离实验（`?exp=1`）：stall 时若 boot 线程等待的是场景事件（`0xa0xxxxxx`）则对该事件执行一次 `SignalToAddress` 语义的置 2+唤醒（`[exp7]`）；否则把 `d800+0x40` 直接写成 6（`[exp6]`）。实验用于判定“装载完成门”是否为唯一阻塞，以及置位后流程/标题画面是否推进。
+
+- **里程碑：标题装载首次自然完成，流程推进到 stage 12（2026-11-23 01:00）**：
+  - 本轮（`?limit=220000&exp=1&pace=1`）在 guest ~202 s 出现 `[d40x] d800+0x40 0x2 -> 0x6 state=0xb`——**由 guest 自己写入**（实验未触发，无 `[exp6]/[exp7]` 日志），随后 `[wd] st=12 d40=6` 稳定保持到 220 s 结束。
+  - 重放在该场景下恢复：`replay: frames=330, draws=4173, skipped=176(pipelineBudget), rtCreated=30, textures=8, texBinds=45185, texWrites=38`；但 1280x720 目标 `non-black 0.0% max 0`，最终截图全黑。
+  - 关键时间线：168 s 仍为 st=11/d40=2；~170 s 出现 `nvn-replay: first texel write/RT/texture/blit`（重放开始处理包）；202 s 完成写入 6。说明**重放活动与装载完成相关**（此前 pace 在 stage 11 暂停重放时，d40 可停滞 600 s）。推测装载里的 GPU 提交/fence 依赖 host 侧重放消费，暂停重放反而阻塞装载——pace 策略需要修正（不能在第 11 状态暂停重放）。
+  - 待验证：更长 guest 时间（420 s 轮进行中）下标题画面是否出像素；若非黑出现，记录首帧时间与目标尺寸，作为 C3 标题画面验收证据；若仍黑，检查标题场景的渲染目标/格式与 present 路径。
+
+- **stage 12 稳定但画面仍黑（2026-11-23 01:05）**：
+  - 420 s 轮（`?limit=420000&exp=1&pace=1`）：在 ~158 s 进入 stage 12 并保持 `d40=6` 直到 420 s；重放在 stage 11 末尾开始处理（`first texel/RT/texture/blit`），随后 `non-black` 仅在 frame 127/283 各报一次 0.0%，之后无新探针（`this.frames` 未再 +120）。
+  - `[fs]` 记录显示最后一次文件读取是 `content:/UI/MapTex/MainField/MapTex3_K-9_0.sbmaptex`（行号 26931），**早于** stage 12（行 32134）；stage 12 期间无新的文件读取。
+  - 主线程在 stage 12 停在 `pc=0x24f9334 / lr=0x2bef628`（引擎分发器调用 `fn 0x24f9240`），guest frames 持续增长（~75 万），说明 guest 主循环未死。
+  - 待查：stage 12 是否还在提交 NVN 绘制（下一轮 [wd] 增加 draws/presents/clears 计数）；若绘制计数不增长，标题场景尚未进入绘制阶段（可能等待自身装载/淡入）；若增长但像素仍黑，则问题在重放侧（目标/格式/pipeline）。
+
+- **stage 12 无绘制的原因待定（2026-11-23 01:10）**：
+  - 420 s 轮最终统计：`replay frames=339, draws=4293`（220 s 轮为 330/4173），说明 stage 12 的 200 s 内 guest **只多提交 9 个绘制批/120 draws** —— 标题场景并未真正进入渲染；`pending=13` 无堆积，非消费端问题。
+  - 已加 `[wd]` 周期日志：`st/d40/s438(场景链子状态)/s8c9/draws/presents/clears`，用于确认 stage 12 是否零绘制、以及场景链在等待哪个子状态。
+  - 下一轮（260 s）目标：记录 stage 11 完成瞬间与之后 60 s 的 draws/s438 曲线，判断标题场景是“仍在装载”还是“装载完成但不绘制”。
+
+- **stage 12：guest 完全停发 GPU 工作（2026-11-23 01:15）**：
+  - 260 s 轮 `[wd]` 曲线（3 s 采样）：
+    - stage 4/5（d40=3→6）：draws 持续增长（~1000/10 s）、presents/clears 同步增长——装载/标题预备画面在画。
+    - stage 7（d40=2）：draws 一次跳增 ~3100（大场景预备批次）。
+    - stage 11（d40=2, s438=5）：draws 从 ~16k 增至 **27.4k**，presents ~22k，clears ~16.6k。
+    - 完成后 stage 12（d40=6, s438=0）：**draws/presents/clears 全部冻结**（27383/22095/16627 保持不变 14 s+），guest 主循环 frames 仍增长。
+  - 结论：stage 12 下引擎主动停止提交 NVN 绘制/呈现（非重放消费问题），需定位其等待点。已加 `[stall12]`：stage≥12 && d40==6 持续 30 s 时输出一次主线程与全部 guest 线程栈 + 同步环。
+  - 另注意：pace 在 stage<11 暂停重放，而 guest 在 stage 11 绘制了 27k 次；`pendingMax=4096` 会丢弃旧包，重放恢复后只能渲染窗口末尾——这可能同时解释黑屏与部分装载重试。后续应评估改用 pace=0 或增大 pending，并避免暂停期间丢包。
+
+- **stage 12 线程现场（2026-11-23 01:25，pace=0 轮）**：
+  - pace=0（重放常开）下 stage 11 同样在 ~164 s 完成、进入 stage 12；stage 12 的 96 s 内 `draws/presents/clears` 完全冻结（25546/22324/16552），说明**冻结与 pace/重放无关，是 guest 自己停止提交 NVN**。
+  - `[stall12]`（stage≥12 && d40==6 持续 30 s）线程栈：
+    - 主线程：`0x2bef628(帧分发) ← 0x241d948(fn 0x241d6f0) ← 0x23e9300(fn 0x23e92ec) ← 0x22bbbbc(fn 0x22bba90)` ——在**运行引擎帧循环**，不是阻塞等待。
+    - 除 t30（`0x29eae34`，既有 RNG/粒子型工作线程）外，全部 worker 线程处于池/队列空闲等待；无线程卡在 applet/am 服务。
+    - 同步环仅为常规 `svc 0xb`（sleep）与 `0x18/0x17`。
+  - 即：stage 12 下引擎帧循环照常跑，但渲染提交被状态逻辑关掉（画面保持黑）。下一个定位点：stage 12 对应的状态处理器（0x1e07b90 分发）与主链三个函数（0x22bba90/0x23e92ec/0x241d6f0）的语义；同时确认这些阶段是否本就由**系统 applet 显示画面**（我们的 applet HLE 是成功桩，不产生画面）。
+  - pace=0 全程 `non-black` 仍为 0.0%：即便重放连续、无丢包（frames=6636, draws=24987），目标 1280x720 仍是全零。渲染黑屏与 stage 12 冻结是两个问题，需分别处理。
