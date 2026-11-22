@@ -405,3 +405,15 @@
   - 清理 worker 后的 360 s 运行在 guest 174 s 处 `ABORT: native code called abort()`；全量日志显示原因：`[nx] unsupported instruction at 0x3243d0: mrs ctr_el0`（实际 sdk VA `0x43243d0`，报错打印的是 base 相对偏移），紧接着同一函数还有 `dc civac` 自旋循环。
   - 中止前的 `[fs]` 日志证明**装载器已经在流式读取真实资源**：`content:/UI/MapTex/MainField/MapTex3_*.sbmaptex`（地图贴图）、`Sound/Resource/M_Mt_Soil.bars` 等，说明阶梯把舞台推进到状态 11 后，UI/场景资源装载真的开始了。
   - 修复：lifter `emit.py` 支持 `mrs ctr_el0`（Cortex-A57 值 `0x8444C004`，64 B 行）并把 `dc/ic/tlbi` 作为 no-op（wasm 内存与宿主一致，无需缓存/TLB 维护）；同时对当前生成树做了等价热补丁（`build/lift/sdk/part_0013.c`、`part_0016.c`、`part_0026.c` 共 3 处 mrs + 4 处 dc/ic），重建后 wasm 中不再有 `mrs ctr_el0`。提交 `ca6a1c9` 记录了 lifter 侧的持久修复。
+
+- **缓存指令修复后的运行（2026-11-22 20:20）——无中止、绘制量 6 倍**：
+  - 360 s（`exp=1` 阶梯）运行：**无 abort / 无 unsupported instruction**；`frames=16616, draws=153216`，跳过仅 159（`pipelineBudget 132`（延后重排）、`noProgram 26`、`renderTarget 1`），无 pipeline/frame 错误。说明 `ctr_el0`+`dc/ic` 修复让装载与渲染流水线真正跑起来了（`[fs]` 持续读取 `MapTex/…sbmaptex`、`Sound/Resource/*.bars`）。
+  - 舞台状态仍停 11（`g2=0`、`d40=3`，与前述“进度对象无创建者”一致），但绘制量不再是瓶颈；像素探针先前只到 frame 5029 是因为探测条件 `frames%120==109` 在“每个 tick 批量渲染多帧”时几乎不命中，已改为 `frames - lastProbe >= 120`。
+  - 提交：`29adc15`（MSAA/HDR 目标与格式）、`ca6a1c9`（lifter CTR_EL0/缓存维护）、`67061a2`（worker 阶段注册/并发编译/格式/清理）。
+
+- **重复 GPU 初始化（2026-11-22 20:35）**：`setupGpu()` 同时由 canvas 交接消息与模块 init 触发，`await requestAdapter()` 之前只有 `if (gpu ...)` 守卫，两个并发调用都能通过 → 创建两个 device、两个 NvnReplayer 与两个 renderFrame 定时器（探针日志里出现一个实例 34572 帧、快照另一个实例 16588 帧的分裂统计）。已加同步 `gpuStarting` 标志使其幂等。此 bug 之前还导致两份重放争用同一 canvas。
+
+- **修正：序列 tick 从未停放（2026-11-22 21:15）**：
+  - `[seq]` 探针（`0x1def180` wrapper 与 `0x1df2bb0` tick 入口）实测二者**每帧成对调用**（vt=`0x3b6b7d8`/`0x3b6b5b0`，obj=`0x3b1e...`/`0x3c9f148`，lr=`0x1e1d104`/`0x1def1a0`），此前“delegate 被换、calc/tick 停调”的结论**作废**。
+  - 静态：tick 入口 `0x1df2bb0` 先 `[0x3c9f32c]++`，计数 >0x59 时读步骤状态 `[0x3c9f328]`：**== 0xa 才进入 0x1df2d64 发 `-99` 场景请求**；==9 走另一分支，否则直接返回。此前观测计数已到 0x65、步骤状态被复位为 0，所以请求门从未命中。
+  - 下一轮探针（已构建）：在 tick 入口打印 `seq`/`step`（seq≥0x50 或 step≠0 时记录，上限 160），并给 applet 会话入口 `0x1e011b0`、wrapper 各自独立上限，确认 step 是否会在计数越过 0x59 之后到达 0xa。

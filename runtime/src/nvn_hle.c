@@ -8,11 +8,13 @@
 // logged once with their name and arguments and return 0, so the next missing
 // piece is always visible.
 #include "cpu.h"
+#include "sha256.h"
 
 #define NVN_ENTRY_BASE   0x0F000000ull
 #define NVN_ENTRY_STRIDE 0x10ull
 #define NVN_MAX_PROCS    2048
-#define NVN_MAX_OBJS     2048
+#define NVN_MAX_OBJS     65536
+#define NVN_OBJ_HASH     (1u << 17)   /* open addressing, load factor <= 0.5 */
 #define NVN_CMD_HANDLE_BASE 0x0F800000ull
 
 typedef struct {
@@ -32,6 +34,7 @@ enum {
   K_QUEUE_ACQ,
   K_SYNC_WAIT,
   K_GET_VALUE,
+  K_FENCE_SYNC,
 };
 
 enum {
@@ -44,28 +47,470 @@ typedef struct {
   uint64_t key;
   int kind;
   uint64_t a, b, c, d;
-  int32_t i0, i1, i2, i3;
+  uint64_t e;                  /* swizzle (low 32) | stride (high 32) */
+  int32_t i0, i1, i2, i3;      /* w, h, d, levels */
+  int32_t i4, i5, i6, i7;      /* texture: target, samples, flags, pkg_block_h+1 */
 } NvnObj;
 
 static NvnProc g_proc[NVN_MAX_PROCS];
 static unsigned g_proc_count;
 static NvnObj g_obj[NVN_MAX_OBJS];
 static unsigned g_obj_count;
+/* Guest threads create buffers/textures on loader threads while the main
+   thread keeps submitting, so the append-only object table is shared state:
+   an unlocked pair of inserts can lose an entry, which then makes a later
+   Initialize copy from a builder that "is not there". */
+static volatile int g_obj_lock;
+static inline void obj_lock(void) {
+  while (__atomic_exchange_n(&g_obj_lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+static inline void obj_unlock(void) { __atomic_store_n(&g_obj_lock, 0, __ATOMIC_RELEASE); }
+/* nvn_obj is on every NVN entry, and the guest creates thousands of buffers,
+   textures, samplers and programs; a linear scan over the whole table turned
+   into the bottleneck (and, at 2048 entries, silently failed to register new
+   objects — later pools then reported address 0). */
+static uint32_t g_obj_hash[NVN_OBJ_HASH];   /* object index + 1, 0 = empty */
+
+/* Texture pool registrations: the guest registers a texture under a small id
+   and later only passes id|sampler<<20 through the command buffer, so the
+   id->texture mapping must be kept on the host. The descriptor is snapshotted
+   here, at registration time: the guest reuses NVNtexture memory for later
+   objects, so resolving an id lazily at replay time can hit a dead object. */
+#define NVN_TEX_MAX 65536
+typedef struct {
+  uint64_t tex;              /* NVNtexture* registered at this id */
+  uint32_t fmt, tgt, w, h, d, levels, samples, flags, stride, pkg, swz;
+  uint64_t pool, off;
+  uint8_t has_state;
+  uint32_t v_base_level, v_levels, v_min_layer, v_layers;
+  uint32_t v_format, v_target, v_swizzle;   /* 0xffffffff = not set */
+} NvnTexReg;
+static NvnTexReg g_tex_reg[NVN_TEX_MAX];
+/* Registration history ring: guest threads' stderr is not proxied, so the
+   worker reads this ring to see what an id was registered with over time. */
+typedef struct {
+  uint32_t seq, id, has, fmt, w, h, tgt, levels;
+  uint64_t tex, pool;
+  uint64_t off, storage;
+  uint32_t view_fmt, view_tgt, spare[2];
+} NvnTexLog;
+#define NVN_TEX_LOG 4096
+static NvnTexLog g_tex_log[NVN_TEX_LOG];
+static uint32_t g_tex_log_seq;
+/* Small ids (the ones boot-time UI binds) are registered rarely, long before
+   the generic ring's window, so they get their own full-history ring. */
+static NvnTexLog g_tex_small[NVN_TEX_LOG];
+static uint32_t g_tex_small_seq;
+/* Initialize history (the same guest threads' stderr is not proxied). */
+typedef struct {
+  uint32_t seq, status, fmt, w, h, d, tgt, lv;
+  uint32_t pool, pool_hi, off, off_hi;
+  uint32_t tex, tex_hi, builder, builder_hi;
+} NvnInitLog;
+#define NVN_INIT_LOG (1u << 18)   /* full boot history for the swapchain textures */
+static NvnInitLog g_init_log[NVN_INIT_LOG];
+static uint32_t g_init_log_seq;
+static uint32_t g_tex_desc[24];
+static uint32_t g_tex_regs, g_tex_binds, g_tex_bind_nz;
+static uint32_t g_tex_init_ok, g_tex_init_missing, g_tex_init_nodims;
+static uint32_t g_tex_small_logged;
+static uint32_t g_tex_storage_logged;
+static uint32_t tex_snap_intern(uint32_t id);        /* defined with the exports */
+static uint32_t tex_snap_intern_ptr(uint64_t tp);    /* texture object pointer */
+
+/* Sampler pool state. Combined texture handles carry the sampler id in bits
+   20..31, and separate sampler handles are id<<20, so a draw only ever names
+   an id here. Samplers are also registered per pool slot, exactly like
+   textures. */
+#define NVN_SMP_MAX 4096
+typedef struct {
+  uint32_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction;
+  float lod_min, lod_max, lod_bias, aniso;
+} NvnSmpPar;
+static NvnSmpPar g_smp_reg[NVN_SMP_MAX];
+static uint32_t g_smp_valid[NVN_SMP_MAX / 32];
+static uint32_t g_smp_desc[16];
+static uint32_t g_smp_regs;
+
+/* nvnTextureWriteTexels: the guest uploads texel data straight to GPU memory,
+   so nothing lands in the arena. Record each write for the replay, which
+   applies it to the WebGPU texture with writeTexture (source rows are linear). */
+typedef struct {
+  uint32_t seq, tex, level, layer, flags;
+  int32_t x, y, z, w, h, d;
+  uint64_t src;
+  int64_t row, img;
+} NvnWriteTexels;
+#define NVN_WRITE_LOG 4096
+static NvnWriteTexels g_tex_writes[NVN_WRITE_LOG];
+static uint32_t g_tex_write_seq;
+
+/* nvnCommandBufferCopyTextureToTexture: a GPU-side copy between textures. */
+typedef struct {
+  uint32_t seq, src, dst, flags;
+  int32_t sx, sy, sz, sw, sh, sd;
+  int32_t dx, dy, dz;
+} NvnCopyTex;
+static NvnCopyTex g_tex_copies[NVN_WRITE_LOG];
+static uint32_t g_tex_copy_seq;
+
+static void tex_write_record(Ctx *c, uint64_t tex, uint64_t view, uint64_t region,
+                             uint64_t src, int64_t row, int64_t img, uint32_t strided) {
+  uint32_t li = __atomic_fetch_add(&g_tex_write_seq, 1, __ATOMIC_RELAXED);
+  NvnWriteTexels *W = &g_tex_writes[li % NVN_WRITE_LOG];
+  W->seq = li; W->tex = (uint32_t)tex; W->level = 0; W->layer = 0;
+  W->flags = strided; W->x = W->y = W->z = 0; W->w = W->h = W->d = 0;
+  W->src = src; W->row = row; W->img = img;
+  if (region) {
+    uint64_t p = nx_g2p(region, 24, c->pc);
+    if (p + 24 <= nx_mem_size) {
+      int32_t r[6];
+      memcpy(r, nx_mem + p, sizeof r);
+      W->x = r[0]; W->y = r[1]; W->z = r[2];
+      W->w = r[3]; W->h = r[4]; W->d = r[5];
+    }
+  }
+  if (view) {
+    uint64_t p = nx_g2p(view, 16, c->pc);
+    if (p + 16 <= nx_mem_size) {
+      const uint8_t *v = nx_mem + p;
+      uint8_t bits = v[0];
+      if (bits & 1) W->level = v[1];
+      if (bits & 2) W->layer = (uint32_t)v[4] | ((uint32_t)v[5] << 8);
+    }
+  }
+}
+
+static void smp_defaults(NvnSmpPar *p) {
+  p->minf = 4; p->magf = 1;
+  p->ws = p->wt = p->wr = 1;          /* NVN_WRAP_MODE_REPEAT */
+  p->cmp_mode = 0; p->cmp_func = 2;   /* no compare, LESS */
+  p->reduction = 0;
+  p->lod_min = -1000.f; p->lod_max = 1000.f; p->lod_bias = 0.f; p->aniso = 1.f;
+}
+static void smp_from_obj(const NvnObj *o, NvnSmpPar *p) {
+  p->minf = (uint32_t)o->i0; p->magf = (uint32_t)o->i1;
+  p->ws = (uint32_t)o->i2 & 0xFF; p->wt = ((uint32_t)o->i2 >> 8) & 0xFF;
+  p->wr = ((uint32_t)o->i2 >> 16) & 0xFF;
+  p->cmp_mode = (uint32_t)o->i3 & 0xFF; p->cmp_func = ((uint32_t)o->i3 >> 8) & 0xFF;
+  p->reduction = ((uint32_t)o->i3 >> 16) & 0xFF;
+  memcpy(&p->lod_min, &o->e, 4); memcpy(&p->lod_max, (const char *)&o->e + 4, 4);
+  memcpy(&p->lod_bias, &o->d, 4); memcpy(&p->aniso, (const char *)&o->d + 4, 4);
+}
+static void smp_to_obj(NvnObj *o, const NvnSmpPar *p) {
+  o->i0 = (int32_t)p->minf; o->i1 = (int32_t)p->magf;
+  o->i2 = (int32_t)(p->ws | p->wt << 8 | p->wr << 16);
+  o->i3 = (int32_t)(p->cmp_mode | p->cmp_func << 8 | p->reduction << 16);
+  { uint32_t a, b; memcpy(&a, &p->lod_min, 4); memcpy(&b, &p->lod_max, 4);
+    o->e = (uint64_t)a | ((uint64_t)b << 32); }
+  { uint32_t a, b; memcpy(&a, &p->lod_bias, 4); memcpy(&b, &p->aniso, 4);
+    o->d = (uint64_t)a | ((uint64_t)b << 32); }
+}
+static NvnObj *nvn_obj(uint64_t key, int kind, int create);
+static NvnObj *smp_builder(uint64_t key) {   /* builder with defaults on first use */
+  NvnObj *o = nvn_obj(key, O_SAMPLERB, 1);
+  if (o && !o->c) { NvnSmpPar d; smp_defaults(&d); smp_to_obj(o, &d); o->c = 1; }
+  return o;
+}
+static NvnObj *smp_builder_lookup(uint64_t key) {   /* builder or already-initialized sampler */
+  NvnObj *o = nvn_obj(key, O_SAMPLERB, 0);
+  return o ? o : nvn_obj(key, O_SAMPLER, 0);
+}
+static inline uint32_t obj_hash(uint64_t key, int kind) {
+  uint64_t h = key * 0x9E3779B97F4A7C15ull + (uint64_t)kind * 0xC2B2AE3D27D4EB4Full;
+  h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
+  return (uint32_t)h & (NVN_OBJ_HASH - 1);
+}
 static uint64_t g_cmd_serial;
 static int64_t g_sampling;
+/* C1: raw NVN call trace. Every bootstrap entry records its procedure index and
+   the six argument registers; the host joins the procedure names from g_proc and
+   slices a frame at each present. This is the authoritative description of the
+   guest's command stream the WebGPU replay must reproduce. */
+#define NVN_TRACE_SLOTS 32768
+typedef struct {
+  uint32_t seq;        /* published last (release store) */
+  uint32_t proc;       /* index into g_proc */
+  uint64_t x[6];       /* x0..x5 as the guest passed them */
+} NvnTrace;
+static NvnTrace g_trace[NVN_TRACE_SLOTS];
+static volatile uint32_t g_trace_count;
+static uint32_t g_trace_seq;
+static void nvn_trace_push(unsigned proc, const uint64_t *x) {
+  unsigned slot = __atomic_fetch_add(&g_trace_count, 1, __ATOMIC_RELAXED);
+  NvnTrace *e = &g_trace[slot % NVN_TRACE_SLOTS];
+  e->proc = proc;
+  memcpy(e->x, x, sizeof e->x);
+  __atomic_store_n(&e->seq, __atomic_add_fetch(&g_trace_seq, 1, __ATOMIC_RELAXED),
+                   __ATOMIC_RELEASE);
+}
+/* Counters the host presents in its HUD and uses to detect a frame loop that
+   never presents. */
+static uint64_t g_draw_calls, g_presents, g_cmd_calls, g_clear_calls;
+/* The guest builds vertex state arrays on its stack and reuses that memory, so
+   the arrays must be copied out at bind time (the reference driver does the
+   same). These are the raw NVNvertexAttribState (4 B) / stream state (8 B). */
+static uint32_t g_va_n;
+static uint64_t g_vs_n;
+
+/* ---------- C1: draw capture ----------
+   Every command buffer gets its own bound state, because the guest records
+   several buffers on different threads within one frame. A draw snapshots the
+   state of the buffer it is recorded on into a ring the worker replays in
+   WebGPU. Guest addresses in the packets index the arena at
+   nx_nvn_mem_addr() + addr. */
+#define NVN_CB_SLOTS 64
+#define NVN_STAGES 6
+#define NVN_UB_PER_STAGE 4
+#define NVN_ATTRS 16
+#define NVN_STREAMS 16
+#define NVN_TEX_PER_STAGE 16
+#define NVN_RT_COLOR 8
+typedef struct {
+  uint64_t cb;
+  uint64_t prog;
+  uint32_t nva, nvs, nvb;
+  uint32_t va[NVN_ATTRS];
+  uint64_t vs[NVN_STREAMS];
+  uint64_t vb_addr[NVN_STREAMS], vb_size[NVN_STREAMS];
+  uint64_t ub_addr[NVN_STAGES][NVN_UB_PER_STAGE];
+  uint64_t ub_size[NVN_STAGES][NVN_UB_PER_STAGE];
+  uint64_t tex[NVN_STAGES][NVN_TEX_PER_STAGE];
+  uint32_t texsnap[NVN_STAGES][NVN_TEX_PER_STAGE];   /* descriptor at bind time */
+  uint32_t rtsnap[NVN_RT_COLOR], depthsnap;
+  uint32_t frame;                                    /* last present seen */
+  uint64_t color[NVN_RT_COLOR], depth;
+  uint32_t ncolor;
+  float vp[4], dr[2];
+  int32_t sc[4];
+} NvnCbState;
+static NvnCbState g_cbs[NVN_CB_SLOTS];
+static unsigned g_cb_used;
+
+static NvnCbState *cb_state(uint64_t cb) {
+  for (unsigned i = 0; i < g_cb_used; i++)
+    if (g_cbs[i].cb == cb) return &g_cbs[i];
+  if (g_cb_used == NVN_CB_SLOTS) return &g_cbs[0];   /* degenerate, still records */
+  NvnCbState *s = &g_cbs[g_cb_used++];
+  memset(s, 0, sizeof *s);
+  s->cb = cb;
+  return s;
+}
+
+#define NVN_DRAW_SLOTS 2048
+typedef struct {
+  uint32_t seq;        /* published last (release store) */
+  uint32_t indexed;    /* 1 = DrawElements*, 0 = DrawArrays */
+  uint32_t prim, itype, count, instances, first;
+  uint64_t cb, prog, index_addr;
+  uint32_t nva, nvs, nvb, ncolor;
+  uint32_t va[NVN_ATTRS];
+  uint64_t vs[NVN_STREAMS];
+  uint64_t vb_addr[NVN_STREAMS], vb_size[NVN_STREAMS];
+  uint64_t ub_addr[NVN_STAGES][NVN_UB_PER_STAGE];
+  uint64_t ub_size[NVN_STAGES][NVN_UB_PER_STAGE];
+  uint64_t tex[NVN_STAGES][NVN_TEX_PER_STAGE];
+  uint64_t color[NVN_RT_COLOR], depth;
+  float vp[4], dr[2];
+  int32_t sc[4];
+  /* Appended after sc on purpose: existing packet offsets stay valid. */
+  uint32_t texsnap[NVN_STAGES][NVN_TEX_PER_STAGE];
+  uint32_t rtsnap[NVN_RT_COLOR], depthsnap;
+  uint32_t frame;                                    /* guest presents so far */
+} NvnDrawPacket;
+static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
+static volatile uint32_t g_draw_seq;
+
+static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
+                             uint32_t itype, uint32_t count, uint32_t instances,
+                             uint32_t first, uint64_t index_addr) {
+  unsigned slot = __atomic_fetch_add(&g_draw_seq, 1, __ATOMIC_RELAXED);
+  NvnDrawPacket *d = &g_draws[slot % NVN_DRAW_SLOTS];
+  d->indexed = indexed;
+  d->prim = prim; d->itype = itype; d->count = count;
+  d->instances = instances; d->first = first; d->index_addr = index_addr;
+  d->cb = s->cb; d->prog = s->prog;
+  d->nva = s->nva; d->nvs = s->nvs; d->nvb = s->nvb; d->ncolor = s->ncolor;
+  memcpy(d->va, s->va, sizeof d->va);
+  memcpy(d->vs, s->vs, sizeof d->vs);
+  memcpy(d->vb_addr, s->vb_addr, sizeof d->vb_addr);
+  memcpy(d->vb_size, s->vb_size, sizeof d->vb_size);
+  memcpy(d->ub_addr, s->ub_addr, sizeof d->ub_addr);
+  memcpy(d->ub_size, s->ub_size, sizeof d->ub_size);
+  memcpy(d->tex, s->tex, sizeof d->tex);
+  memcpy(d->texsnap, s->texsnap, sizeof d->texsnap);
+  memcpy(d->rtsnap, s->rtsnap, sizeof d->rtsnap);
+  d->depthsnap = s->depthsnap;
+  d->frame = (uint32_t)g_presents;
+  memcpy(d->color, s->color, sizeof d->color);
+  d->depth = s->depth;
+  memcpy(d->vp, s->vp, sizeof d->vp);
+  memcpy(d->dr, s->dr, sizeof d->dr);
+  memcpy(d->sc, s->sc, sizeof d->sc);
+  __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
+}
+/* The guest's latest clear colour and the swapchain cursor. The queue executes
+   synchronously on this host, so fences are complete as soon as the guest can
+   wait on them, and every acquire hands back the next swapchain slot. */
+static float g_last_clear[4];
+static uint64_t g_last_clear_mask;
+static int g_have_clear;
+static uint64_t g_sync_value = 1;
+static int g_swap_slot;
+static int g_swap_count = 2;
+
+/* Shader keys of the programs the guest sets. The host reads this ring and
+   resolves each key against the prebuilt WGSL cache (Phase C2). 64 bytes per
+   entry, read by the worker as a typed array over the wasm heap. */
+#define NVN_SHADER_KEYS 8192   /* 64 B each: 512 KiB; bursts of new keys must not overwrite unread slots */
+typedef struct {
+  uint64_t prog;      /* NVNprogram handle */
+  uint32_t stage;     /* the control section's +0x714 word */
+  uint32_t seq;       /* monotonic; written last */
+  uint8_t key[32];
+  uint64_t control;   /* diagnostic: control address the key was built from */
+  uint64_t code;      /* diagnostic: resolved shader-data address */
+} NvnShaderKey;
+static NvnShaderKey g_shader_keys[NVN_SHADER_KEYS];
+static volatile uint32_t g_shader_key_count;
+static uint32_t g_shader_key_seq;
+
+/* sha256(control[:key_len] || code[:code_len]) — the name the translator's
+   prebuilt output carries (games/totk/.../nvn_mtl.m shader_key_of). */
+static void nvn_record_shader_key(Ctx *c, uint64_t prog, int idx, uint64_t control, uint64_t data) {
+  if (!control || !data || control >= NX_ALIAS_BASE || data >= NX_ALIAS_BASE) return;
+  if (control + 0x720 > nx_mem_size) return;
+  uint64_t ch = nx_g2p(control, 0x720, c->pc);
+  uint32_t size, len, stage;
+  memcpy(&size, nx_mem + ch + 0x20, 4);
+  memcpy(&len, nx_mem + ch + 0x704, 4);
+  memcpy(&stage, nx_mem + ch + 0x714, 4);
+  uint32_t key_len = (size >= 0x7cc && size < 0x880) ? size : 0x880;
+  if (!len || len > (16u << 20) || stage > 5) return;
+  if (control + key_len > nx_mem_size || data + len > nx_mem_size) return;
+  uint64_t kh = nx_g2p(control, key_len, c->pc);
+  /* The guest caches a shader's data address before the pool it lives in is
+     registered, so a small value is a pool-relative offset rather than a
+     pointer. Resolve it against the pool whose storage carries the SBF header
+     (0x12345678) at that offset. Values above 0x10000 are real addresses. */
+  uint64_t code = data;
+  if (data < 0x10000000ull) {
+    static struct { uint64_t data, code; } ocache[64];
+    static unsigned ocache_n;
+    for (unsigned i = 0; i < ocache_n && i < 64; i++)
+      if (ocache[i].data == data) { code = ocache[i].code; break; }
+    if (code == data) {
+      /* Several pools start with an SBF archive at the same offset; the one
+         holding this program's shader is the allocation nearest the program. */
+      uint64_t best = 0, bestd = ~0ull;
+      for (unsigned k = 0; k < g_obj_count; k++) {
+        NvnObj *p = &g_obj[k];
+        if (p->kind != O_MEMPOOL || !p->a || p->a >= NX_ALIAS_BASE) continue;
+        uint64_t cand = p->a + data;
+        if (cand + len > nx_mem_size) continue;
+        uint32_t magic;
+        memcpy(&magic, nx_mem + cand, 4);
+        if (magic != 0x12345678u) continue;
+        uint64_t d = cand > prog ? cand - prog : prog - cand;
+        if (d < bestd) { bestd = d; best = cand; }
+      }
+      if (best) code = best;
+      if (code != data && ocache_n < 64) {
+        ocache[ocache_n].data = data;
+        ocache[ocache_n].code = code;
+        ocache_n++;
+      }
+    }
+  }
+  if (code + len > nx_mem_size) return;
+  uint64_t dh = nx_g2p(code, len, c->pc);
+  nx_sha256_ctx sc;
+  uint8_t md[32];
+  nx_sha256_init(&sc);
+  nx_sha256_update(&sc, nx_mem + kh, key_len);
+  nx_sha256_update(&sc, nx_mem + dh, len);
+  nx_sha256_final(&sc, md);
+  unsigned slot = __atomic_fetch_add(&g_shader_key_count, 1, __ATOMIC_RELAXED);
+  NvnShaderKey *e = &g_shader_keys[slot % NVN_SHADER_KEYS];
+  e->prog = prog;
+  e->stage = stage;
+  memcpy(e->key, md, 32);
+  e->control = control;
+  e->code = code;
+  /* Publish last with a release store: the host scans the ring and treats a
+     seq above its high-water mark as a complete record. */
+  uint32_t seq = __atomic_add_fetch(&g_shader_key_seq, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&e->seq, seq, __ATOMIC_RELEASE);
+}
 
 static int name_is(const char *n, const char *s) { return strcmp(n, s) == 0; }
 static int name_has(const char *n, const char *s) { return strstr(n, s) != NULL; }
 
 static NvnObj *nvn_obj(uint64_t key, int kind, int create) {
-  for (unsigned i = 0; i < g_obj_count; i++)
-    if (g_obj[i].key == key && g_obj[i].kind == kind) return &g_obj[i];
-  if (!create || g_obj_count == NVN_MAX_OBJS) return NULL;
-  NvnObj *o = &g_obj[g_obj_count++];
+  uint32_t h = obj_hash(key, kind), free_slot = 0;
+  obj_lock();
+  for (uint32_t probe = 0; probe < NVN_OBJ_HASH; probe++) {
+    uint32_t slot = (h + probe) & (NVN_OBJ_HASH - 1);
+    if (!g_obj_hash[slot]) { free_slot = slot; break; }
+    NvnObj *o = &g_obj[g_obj_hash[slot] - 1];
+    if (o->key == key && o->kind == kind) { obj_unlock(); return o; }
+  }
+  if (!create || !free_slot || g_obj_count == NVN_MAX_OBJS) { obj_unlock(); return NULL; }
+  NvnObj *o = &g_obj[g_obj_count];
   memset(o, 0, sizeof *o);
   o->key = key;
   o->kind = kind;
+  g_obj_hash[free_slot] = ++g_obj_count;
+  obj_unlock();
   return o;
+}
+
+/* Texture builder and texture state live in the guest's own NVN object memory:
+   BOTW copies builders/textures by value, so a host table keyed by pointer
+   loses state. Both objects are packed at a 0x38 stride, hence the compact
+   44-byte layout (a wider one would spill into the neighbouring object).
+   Magic distinguishes a builder (NXB) from an initialized texture (NXT); the
+   texture magic is the "valid" bit. */
+#define NX_TXB_MAGIC 0x4254584Eu
+#define NX_TXT_MAGIC 0x5854584Eu
+typedef struct {
+  uint32_t magic;      /*  0 */
+  uint32_t format;     /*  4 */
+  uint32_t width;      /*  8 */
+  uint32_t height;     /* 12 */
+  uint32_t depth;      /* 16 */
+  uint32_t tsl;        /* 20: target | samples<<8 | levels<<16 */
+  uint32_t swz_pkg;    /* 24: swizzle | pkg<<16 */
+  uint32_t stride;     /* 28 */
+  uint32_t flags;      /* 32 */
+  uint32_t pool;       /* 36: NVNmemoryPool* (low 32; guest VAs are < 4 GiB) */
+  uint32_t off;        /* 40 */
+} NvnTexState;         /* 44 bytes */
+
+static inline uint32_t ts_target(const NvnTexState *s) { return s->tsl & 0xFF; }
+static inline uint32_t ts_samples(const NvnTexState *s) { return (s->tsl >> 8) & 0xFF; }
+static inline uint32_t ts_levels(const NvnTexState *s) { return (s->tsl >> 16) & 0xFF; }
+static inline void ts_set_target(NvnTexState *s, uint32_t v) { s->tsl = (s->tsl & ~0xFFu) | (v & 0xFF); }
+static inline void ts_set_samples(NvnTexState *s, uint32_t v) { s->tsl = (s->tsl & ~0xFF00u) | ((v & 0xFF) << 8); }
+static inline void ts_set_levels(NvnTexState *s, uint32_t v) { s->tsl = (s->tsl & ~0xFF0000u) | ((v & 0xFF) << 16); }
+static inline uint32_t ts_swz(const NvnTexState *s) { return s->swz_pkg & 0xFFFF; }
+static inline uint32_t ts_pkg(const NvnTexState *s) { return (s->swz_pkg >> 16) & 0xFF; }
+static inline void ts_set_swz(NvnTexState *s, uint32_t v) { s->swz_pkg = (s->swz_pkg & 0xFFFF0000u) | (v & 0xFFFF); }
+static inline void ts_set_pkg(NvnTexState *s, uint32_t v) { s->swz_pkg = (s->swz_pkg & 0xFFFFu) | ((v & 0xFF) << 16); }
+
+static NvnTexState *tex_state(Ctx *c, uint64_t guest, int create) {
+  if (!guest) return NULL;
+  uint64_t p = nx_g2p(guest, sizeof(NvnTexState), c->pc);
+  if (p > nx_mem_size || sizeof(NvnTexState) > nx_mem_size - p) return NULL;
+  NvnTexState *s = (NvnTexState *)(nx_mem + p);
+  if (s->magic != NX_TXB_MAGIC && s->magic != NX_TXT_MAGIC) {
+    if (!create) return NULL;
+    memset(s, 0, sizeof *s);
+    s->magic = NX_TXB_MAGIC;
+    s->width = s->height = s->depth = 1;
+    ts_set_levels(s, 1); ts_set_samples(s, 1); ts_set_swz(s, 0x5432);
+  }
+  return s;
 }
 
 static uint64_t guest_str_at(Ctx *c, uint64_t a, char *buf, size_t cap) {
@@ -83,6 +528,7 @@ static uint8_t classify(const char *n) {
   if (name_is(n, "nvnWindowAcquireTexture")) return K_WINDOW_ACQ;
   if (name_is(n, "nvnQueueAcquireTexture")) return K_QUEUE_ACQ;
   if (name_is(n, "nvnSyncWait")) return K_SYNC_WAIT;
+  if (name_is(n, "nvnQueueFenceSync")) return K_FENCE_SYNC;
   if (name_has(n, "BuilderSet") || name_has(n, "SetDebugLabel") ||
       name_has(n, "SetDefaults") || name_has(n, "SetFlags") ||
       name_has(n, "SetDevice") || name_has(n, "SetStorage") ||
@@ -150,6 +596,7 @@ static uint64_t proc_addr(const NvnProc *p) {
 static int nvn_specific(Ctx *c, NvnProc *p) {
   const char *n = p->name;
   uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
+  uint64_t a4 = c->x[4], a5 = c->x[5], a6 = c->x[6], a7 = c->x[7];
 
   if (name_is(n, "nvnCommandBufferEndRecording")) {
     c->x[0] = NVN_CMD_HANDLE_BASE + ++g_cmd_serial;
@@ -162,7 +609,7 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   }
   if (name_is(n, "nvnMemoryPoolInitialize")) {
     NvnObj *b = nvn_obj(a1, O_MPB, 0), *o = nvn_obj(a0, O_MEMPOOL, 1);
-    if (o && b) { o->a = b->a; o->b = b->b; }
+    if (o && b) { o->a = b->a; o->b = b->b; o->c = b->c; }
     c->x[0] = 1; return 1;
   }
   if (name_is(n, "nvnMemoryPoolGetCpuAddress") || name_is(n, "nvnMemoryPoolGetGpuAddress")) {
@@ -193,31 +640,538 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   if (name_is(n, "nvnBufferGetMemoryPool")) {
     NvnObj *o = nvn_obj(a0, O_BUFFER, 0); c->x[0] = o ? o->a : 0; return 1;
   }
+  if (name_is(n, "nvnBufferMap")) {
+    /* void* nvnBufferMap(buffer): the CPU address of the buffer's storage —
+       the same guest address nvnBufferGetAddress reports. Returning 0 here
+       dropped every CPU write the game made through the mapping (the boot
+       screen's vertex and index data were all zeros). */
+    NvnObj *o = nvn_obj(a0, O_BUFFER, 0);
+    NvnObj *pool = o ? nvn_obj(o->a, O_MEMPOOL, 0) : NULL;
+    c->x[0] = (o && pool) ? pool->a + o->b : 0;
+    return 1;
+  }
+  if (name_is(n, "nvnMemoryPoolMap")) {
+    /* void* nvnMemoryPoolMap(pool): CPU address of the pool's storage. */
+    NvnObj *o = nvn_obj(a0, O_MEMPOOL, 0);
+    c->x[0] = o ? o->a : 0;
+    return 1;
+  }
+  if (name_is(n, "nvnMemoryPoolMapVirtual")) {
+    /* NVNboolean nvnMemoryPoolMapVirtual(pool, n, NVNmappingRequest[0x28]).
+       A virtual pool (flags 0x200) has no storage of its own; each request
+       maps pages of a physical pool into it. Web approach: alias the virtual
+       pool onto the physical pool's memory (storage + poff - voff), so the
+       virtual addresses read and write the same bytes the physical pool's
+       address range does — the same one-block model the native runtime uses
+       when the mapping is a single contiguous range. */
+    uint64_t cnt = a1, rq = a2;
+    NvnObj *vp = nvn_obj(a0, O_MEMPOOL, 1);
+    int ok = 1;
+    for (uint64_t i = 0; i < cnt && i < 64; i++) {
+      uint64_t base = rq + i * 0x28;
+      uint64_t phys = nx_ld64(c, base);
+      int64_t poff = (int64_t)nx_ld64(c, base + 8);
+      int64_t voff = (int64_t)nx_ld64(c, base + 0x10);
+      uint64_t sz = nx_ld64(c, base + 0x18);
+      NvnObj *ph = phys ? nvn_obj(phys, O_MEMPOOL, 0) : NULL;
+      if (!phys) continue;   /* unmapping: keep the storage as is */
+      if (!ph || !ph->a) { ok = 0; break; }
+      uint64_t b = (uint64_t)((int64_t)ph->a + poff - voff);
+      if (vp->a && vp->a != b) { ok = 0; break; }   /* true sparse: not supported */
+      if (vp) vp->a = b;
+    }
+    c->x[0] = (uint64_t)ok;
+    return 1;
+  }
+  if (name_is(n, "nvnMemoryPoolBuilderSetFlags")) {
+    NvnObj *o = nvn_obj(a0, O_MPB, 1);
+    if (o) o->c = a1;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferUpdateUniformBuffer")) {
+    /* (cb, NVNbufferAddress, size_t size, ptrdiff_t offset, size_t align,
+       const void* data): the GPU reads the block at address+offset, so copy
+       the CPU-side data there. The data used to be dropped. */
+    uint64_t dst = a1 + a3, sz = a2;
+    if (sz && a1 > 0x1000 && a5 > 0x1000 && dst + sz <= nx_mem_size && a5 + sz <= nx_mem_size) {
+      uint64_t d = nx_g2p(dst, (size_t)sz, c->pc);
+      uint64_t s = nx_g2p(a5, (size_t)sz, c->pc);
+      memmove(nx_mem + d, nx_mem + s, (size_t)sz);
+    }
+    c->x[0] = 0; return 1;
+  }
+  /* NVN state objects are packed bitfields written in place (the layouts are
+     the ones the native reference uses in nvn_obj.h). The guest builds every
+     draw's state through these helpers before binding the arrays, so leaving
+     them as no-ops leaves the arrays zero and draw replay without an
+     attribute layout. */
+  if (name_is(n, "nvnVertexAttribStateSetDefaults")) {
+    nx_st32(c, a0, 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnVertexAttribStateSetFormat")) {
+    uint32_t v = nx_ld32(c, a0);
+    v = (v & ~0xffu) | ((uint32_t)a1 & 0xffu);
+    v = (v & ~(0x7ffffu << 8)) | (((uint32_t)a2 & 0x7ffffu) << 8);
+    nx_st32(c, a0, v);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnVertexAttribStateSetStreamIndex")) {
+    uint32_t v = nx_ld32(c, a0);
+    v = (v & 0x7ffffffu) | (((uint32_t)a1 & 0x1fu) << 27);
+    nx_st32(c, a0, v);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnVertexStreamStateSetDefaults")) {
+    nx_st64(c, a0, 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnVertexStreamStateSetStride")) {
+    nx_st32(c, a0, (uint32_t)a1);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnVertexStreamStateSetDivisor")) {
+    nx_st32(c, a0 + 4, (uint32_t)a1);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnBlendStateSetDefaults")) {
+    uint64_t v = ((uint64_t)2 << 3) | ((uint64_t)1 << 10) | ((uint64_t)2 << 17) |
+                 ((uint64_t)1 << 24) | ((uint64_t)1 << 31) | ((uint64_t)1 << 34);
+    nx_st64(c, a0, v); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnBlendStateSetBlendTarget")) {
+    uint64_t v = nx_ld64(c, a0);
+    nx_st64(c, a0, (v & ~7ull) | ((uint64_t)a1 & 7u)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnBlendStateSetBlendFunc")) {
+    uint64_t v = nx_ld64(c, a0);
+    v = (v & ~(0x7full << 3))  | (((uint64_t)a1 & 0x7fu) << 3);
+    v = (v & ~(0x7full << 10)) | (((uint64_t)a2 & 0x7fu) << 10);
+    v = (v & ~(0x7full << 17)) | (((uint64_t)a3 & 0x7fu) << 17);
+    v = (v & ~(0x7full << 24)) | (((uint64_t)a4 & 0x7fu) << 24);
+    nx_st64(c, a0, v); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnBlendStateSetBlendEquation")) {
+    uint64_t v = nx_ld64(c, a0);
+    v = (v & ~(7ull << 31)) | (((uint64_t)a1 & 7u) << 31);
+    v = (v & ~(7ull << 34)) | (((uint64_t)a2 & 7u) << 34);
+    nx_st64(c, a0, v); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnColorStateSetDefaults")) {
+    nx_st32(c, a0, (3u << 8) | (8u << 12)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnColorStateSetBlendEnable")) {
+    uint32_t v = nx_ld32(c, a0), en = v & 0xffu, i = (uint32_t)a1 & 7u;
+    if (a2) en |= 1u << i; else en &= ~(1u << i);
+    nx_st32(c, a0, (v & ~0xffu) | en); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnColorStateSetLogicOp")) {
+    uint32_t v = nx_ld32(c, a0);
+    nx_st32(c, a0, (v & ~(0xfu << 8)) | (((uint32_t)a1 & 0xfu) << 8));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnColorStateSetAlphaTest")) {
+    uint32_t v = nx_ld32(c, a0);
+    nx_st32(c, a0, (v & ~(0xfu << 12)) | (((uint32_t)a1 & 0xfu) << 12));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnChannelMaskStateSetDefaults")) {
+    nx_st32(c, a0, 0xffffffffu); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnChannelMaskStateSetChannelMask")) {
+    uint32_t m = (a2 ? 1u : 0u) | (a3 ? 2u : 0u) | (a4 ? 4u : 0u) | (a5 ? 8u : 0u);
+    uint32_t i = (uint32_t)a1 & 7u, v = nx_ld32(c, a0);
+    v = (v & ~(0xfu << (4 * i))) | (m << (4 * i));
+    nx_st32(c, a0, v); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetDefaults")) {
+    for (int i = 0; i < 10; i++) nx_st8(c, a0 + (uint64_t)i, 0);
+    nx_st8(c, a0, 1); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetMultisampleEnable")) {
+    nx_st8(c, a0, a1 ? 1 : 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetSamples")) {
+    nx_st8(c, a0 + 1, (uint8_t)a1); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetAlphaToCoverageEnable")) {
+    nx_st8(c, a0 + 2, a1 ? 1 : 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetAlphaToCoverageDither")) {
+    nx_st8(c, a0 + 3, a1 ? 1 : 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetRasterSamples")) {
+    nx_st8(c, a0 + 4, (uint8_t)a1); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetCoverageModulationMode")) {
+    nx_st8(c, a0 + 5, (uint8_t)a1); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetCoverageToColorEnable")) {
+    nx_st8(c, a0 + 6, a1 ? 1 : 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetCoverageToColorOutput")) {
+    nx_st8(c, a0 + 7, (uint8_t)a1); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetSampleLocationsEnable")) {
+    nx_st8(c, a0 + 8, a1 ? 1 : 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetSampleLocationsGridEnable")) {
+    nx_st8(c, a0 + 9, a1 ? 1 : 0); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetSampleLocationsGrid")) {
+    nx_st8(c, a0 + 9, (uint8_t)a1); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnMultisampleStateSetSampleLocations") ||
+      name_is(n, "nvnMultisampleStateSetCoverageModulationTable")) {
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnPolygonStateSetDefaults")) {
+    nx_st32(c, a0, (1u << 2) | (2u << 3)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnPolygonStateSetCullFace")) {
+    uint32_t v = nx_ld32(c, a0);
+    nx_st32(c, a0, (v & ~3u) | ((uint32_t)a1 & 3u)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnPolygonStateSetFrontFace")) {
+    uint32_t v = nx_ld32(c, a0);
+    nx_st32(c, a0, (v & ~4u) | (((uint32_t)a1 & 1u) << 2)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnPolygonStateSetPolygonMode")) {
+    uint32_t v = nx_ld32(c, a0);
+    nx_st32(c, a0, (v & ~(3u << 3)) | (((uint32_t)a1 & 3u) << 3)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnPolygonStateSetPolygonOffsetEnables")) {
+    uint32_t v = nx_ld32(c, a0);
+    nx_st32(c, a0, (v & ~(7u << 5)) | (((uint32_t)a1 & 7u) << 5)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDepthStencilStateSetDefaults")) {
+    uint64_t v = (1ull << 1) | (2ull << 2) | (8ull << 7) | (8ull << 11) |
+                 (1ull << 15) | (1ull << 19) | (1ull << 23) |
+                 (1ull << 27) | (1ull << 31) | (1ull << 35);
+    nx_st64(c, a0, v); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDepthStencilStateSetDepthTestEnable")) {
+    uint64_t v = nx_ld64(c, a0);
+    nx_st64(c, a0, (v & ~1ull) | (a1 ? 1ull : 0ull)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDepthStencilStateSetDepthWriteEnable")) {
+    uint64_t v = nx_ld64(c, a0);
+    nx_st64(c, a0, (v & ~2ull) | (a1 ? 2ull : 0ull)); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDepthStencilStateSetDepthFunc")) {
+    uint64_t v = nx_ld64(c, a0);
+    nx_st64(c, a0, (v & ~(0xfull << 2)) | (((uint64_t)a1 & 0xfu) << 2));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDepthStencilStateSetStencilTestEnable")) {
+    uint64_t v = nx_ld64(c, a0);
+    nx_st64(c, a0, (v & ~(1ull << 6)) | (a1 ? 1ull << 6 : 0ull));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDepthStencilStateSetStencilFunc")) {
+    uint64_t v = nx_ld64(c, a0), fn = (uint64_t)a2 & 0xfu;
+    if (a1 & 1u) v = (v & ~(0xfull << 7)) | (fn << 7);
+    if (a1 & 2u) v = (v & ~(0xfull << 11)) | (fn << 11);
+    nx_st64(c, a0, v); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDepthStencilStateSetStencilOp")) {
+    uint64_t v = nx_ld64(c, a0);
+    uint64_t fail = (uint64_t)a2 & 0xfu, zfail = (uint64_t)a3 & 0xfu,
+             zpass = (uint64_t)a4 & 0xfu;
+    if (a1 & 1u) {
+      v = (v & ~(0xfull << 15)) | (fail << 15);
+      v = (v & ~(0xfull << 19)) | (zfail << 19);
+      v = (v & ~(0xfull << 23)) | (zpass << 23);
+    }
+    if (a1 & 2u) {
+      v = (v & ~(0xfull << 27)) | (fail << 27);
+      v = (v & ~(0xfull << 31)) | (zfail << 31);
+      v = (v & ~(0xfull << 35)) | (zpass << 35);
+    }
+    nx_st64(c, a0, v); c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindVertexAttribState")) {
+    g_va_n = a1 < 16 ? (uint32_t)a1 : 16;
+    NvnCbState *s = cb_state(a0);
+    s->nva = g_va_n;
+    if (a2 && a2 + (uint64_t)g_va_n * 4 <= nx_mem_size)
+      memcpy(s->va, nx_mem + nx_g2p(a2, g_va_n * 4, c->pc), g_va_n * 4);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindVertexStreamState")) {
+    g_vs_n = a1 < 16 ? (uint32_t)a1 : 16;
+    NvnCbState *s = cb_state(a0);
+    s->nvs = (uint32_t)g_vs_n;
+    if (a2 && a2 + (uint64_t)g_vs_n * 8 <= nx_mem_size)
+      memcpy(s->vs, nx_mem + nx_g2p(a2, g_vs_n * 8, c->pc), g_vs_n * 8);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferCopyTextureToTexture")) {
+    /* (cb, src, srcView, srcRegion, dst, dstView, dstRegion, flags) */
+    uint32_t li = __atomic_fetch_add(&g_tex_copy_seq, 1, __ATOMIC_RELAXED);
+    NvnCopyTex *C = &g_tex_copies[li % NVN_WRITE_LOG];
+    C->seq = li; C->src = (uint32_t)a1; C->dst = (uint32_t)a4; C->flags = (uint32_t)a7;
+    C->sx = C->sy = C->sz = C->sw = C->sh = C->sd = 0;
+    C->dx = C->dy = C->dz = 0;
+    if (a3) {
+      uint64_t p = nx_g2p(a3, 24, c->pc);
+      if (p + 24 <= nx_mem_size) {
+        int32_t r[6]; memcpy(r, nx_mem + p, sizeof r);
+        C->sx = r[0]; C->sy = r[1]; C->sz = r[2]; C->sw = r[3]; C->sh = r[4]; C->sd = r[5];
+      }
+    }
+    if (a6) {
+      uint64_t p = nx_g2p(a6, 24, c->pc);
+      if (p + 24 <= nx_mem_size) {
+        int32_t r[6]; memcpy(r, nx_mem + p, sizeof r);
+        C->dx = r[0]; C->dy = r[1]; C->dz = r[2];
+      }
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferCopyBufferToTexture")) {
+    /* (cb, srcAddress, texture, view, region, flags): the decoder writes a
+       linear buffer, the GPU copies it into the (block-linear) texture. The
+       replay can apply it with writeTexture against the source bytes. */
+    tex_write_record(c, a2, a3, a4, a1, 0, 0, 2);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnTextureWriteTexels") || name_is(n, "nvnTextureWriteTexelsStrided")) {
+    uint32_t strided = name_is(n, "nvnTextureWriteTexelsStrided");
+    tex_write_record(c, a0, a1, a2, a3,
+                     strided ? (int64_t)a4 : 0, strided ? (int64_t)a5 : 0, strided);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerBuilderSetDefaults")) {
+    NvnObj *o = nvn_obj(a0, O_SAMPLERB, 1);
+    NvnSmpPar d; smp_defaults(&d);
+    if (o) { uint64_t k = o->key; memset(o, 0, sizeof *o); o->key = k; o->kind = O_SAMPLERB;
+             smp_to_obj(o, &d); o->c = 1; }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerBuilderSetMinMagFilter") || name_is(n, "nvnSamplerBuilderSetMinFilter") ||
+      name_is(n, "nvnSamplerBuilderSetMagFilter")) {
+    NvnObj *o = smp_builder(a0);
+    if (o) {
+      if (name_is(n, "nvnSamplerBuilderSetMinFilter")) o->i0 = (int32_t)a1;
+      else if (name_is(n, "nvnSamplerBuilderSetMagFilter")) o->i1 = (int32_t)a1;
+      else { o->i0 = (int32_t)a1; o->i1 = (int32_t)a2; }
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerBuilderSetWrapMode")) {
+    NvnObj *o = smp_builder(a0);
+    if (o) o->i2 = (int32_t)(((uint32_t)a1 & 0xFF) | (((uint32_t)a2 & 0xFF) << 8) | (((uint32_t)a3 & 0xFF) << 16));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerBuilderSetCompare")) {
+    NvnObj *o = smp_builder(a0);
+    if (o) o->i3 = (int32_t)(((uint32_t)a1 & 0xFF) | (((uint32_t)a2 & 0xFF) << 8) | ((uint32_t)o->i3 & 0xFF0000u));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerBuilderSetReductionFilter")) {
+    NvnObj *o = smp_builder(a0);
+    if (o) o->i3 = (int32_t)(((uint32_t)o->i3 & 0xFFFFu) | (((uint32_t)a1 & 0xFF) << 16));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerBuilderSetLodClamp")) {
+    NvnObj *o = smp_builder(a0);
+    if (o) {
+      uint32_t lo, hi;
+      memcpy(&lo, &c->v[0].fs[0], 4); memcpy(&hi, &c->v[1].fs[0], 4);
+      o->e = (uint64_t)lo | ((uint64_t)hi << 32);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerBuilderSetLodBias") || name_is(n, "nvnSamplerBuilderSetMaxAnisotropy")) {
+    NvnObj *o = smp_builder(a0);
+    if (o) {
+      uint32_t bits; memcpy(&bits, &c->v[0].fs[0], 4);
+      if (name_is(n, "nvnSamplerBuilderSetLodBias"))
+        o->d = (o->d & 0xFFFFFFFF00000000ull) | (uint64_t)bits;
+      else
+        o->d = (o->d & 0xFFFFFFFFull) | ((uint64_t)bits << 32);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnSamplerInitialize")) {
+    NvnObj *b = smp_builder_lookup(a1), *o = nvn_obj(a0, O_SAMPLER, 1);
+    if (o) { if (b) *o = *b, o->kind = O_SAMPLER, o->key = a0; else memset(o, 0, sizeof *o), o->key = a0, o->kind = O_SAMPLER; }
+    c->x[0] = 1; return 1;
+  }
+  if (name_is(n, "nvnSamplerPoolInitialize")) { c->x[0] = 1; return 1; }
+  if (name_is(n, "nvnSamplerPoolRegisterSampler") || name_is(n, "nvnSamplerPoolRegisterSamplerBuilder")) {
+    uint64_t id = a1, src = a2;
+    NvnObj *o = src ? nvn_obj(src, name_is(n, "nvnSamplerPoolRegisterSamplerBuilder") ? O_SAMPLERB : O_SAMPLER, 0) : NULL;
+    if (id < NVN_SMP_MAX) {
+      NvnSmpPar p; smp_defaults(&p);
+      if (o) smp_from_obj(o, &p);
+      g_smp_reg[id] = p;
+      g_smp_valid[id >> 5] |= 1u << (id & 31);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDeviceGetSeparateSamplerHandle")) {
+    c->x[0] = ((uint64_t)a1 & 0xFFFu) << 20; return 1;
+  }
+  if (name_is(n, "nvnTextureBuilderSetDefaults")) {
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1);
+    if (o) {
+      uint64_t k = o->key;
+      memset(o, 0, sizeof *o);
+      o->key = k; o->kind = O_TEXB;
+      o->i0 = o->i1 = o->i2 = 1; o->i3 = 1; o->i5 = 1;
+      o->e = 0x5432ull;                 /* RGBA swizzle, the NVN default */
+    }
+    NvnTexState *st = tex_state(c, a0, 1);
+    if (st) {
+      memset(st, 0, sizeof *st);
+      st->magic = NX_TXB_MAGIC;
+      st->width = st->height = st->depth = 1;
+      ts_set_levels(st, 1); ts_set_samples(st, 1); ts_set_swz(st, 0x5432);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnTextureBuilderSetFlags")) {
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) o->i6 = (int32_t)a1;
+    NvnTexState *st = tex_state(c, a0, 1); if (st) st->flags = (uint32_t)a1;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnTextureBuilderSetStride")) {
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1);
+    if (o) o->e = (o->e & 0xFFFFFFFFull) | ((uint64_t)(uint32_t)a1 << 32);
+    NvnTexState *st = tex_state(c, a0, 1); if (st) st->stride = (uint32_t)a1;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnTextureBuilderSetSwizzle")) {
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1);
+    uint32_t sw = ((uint32_t)a1 & 15) | (((uint32_t)a2 & 15) << 4) |
+                  (((uint32_t)a3 & 15) << 8) | (((uint32_t)a4 & 15) << 12);
+    if (o) o->e = (o->e & ~0xFFFFull) | sw;
+    NvnTexState *st = tex_state(c, a0, 1); if (st) ts_set_swz(st, sw);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnTextureBuilderSetPackagedTextureLayout")) {
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1);
+    uint8_t b0 = 0;
+    if (a1) { uint64_t p = nx_g2p(a1, 1, c->pc); if (p < nx_mem_size) b0 = nx_mem[p]; }
+    if (o) o->i7 = (int32_t)b0 + 1;         /* 0 = automatic */
+    NvnTexState *st = tex_state(c, a0, 1); if (st) ts_set_pkg(st, (uint32_t)b0 + 1);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnDeviceGetTextureHandle")) {
+    /* id | sampler << 20: the NVN 53 encoding the replay decodes. */
+    c->x[0] = ((uint64_t)a1 & 0xFFFFFu) | (((uint64_t)a2 & 0xFFFu) << 20); return 1;
+  }
+  if (name_is(n, "nvnDeviceGetTexelFetchHandle") || name_is(n, "nvnDeviceGetImageHandle")) {
+    c->x[0] = (uint64_t)a1 & 0xFFFFFu; return 1;
+  }
+  if (name_is(n, "nvnTexturePoolInitialize")) { c->x[0] = 1; return 1; }
+  if (name_is(n, "nvnTexturePoolRegisterTexture") || name_is(n, "nvnTexturePoolRegisterImage")) {
+    uint64_t id = a1, tp = a2, vv = a3;
+    if (id < NVN_TEX_MAX) {
+      NvnTexReg *r = &g_tex_reg[id];
+      memset(r, 0, sizeof *r);
+      r->tex = tp;
+      r->v_format = r->v_swizzle = 0xffffffffu;
+      if (vv) {
+        uint64_t p = nx_g2p(vv, 16, c->pc);
+        if (p + 16 <= nx_mem_size) {
+          const uint8_t *v = nx_mem + p;
+          uint8_t bits = v[0];
+          if (bits & 1)  { r->v_base_level = v[1]; r->v_levels = v[2]; }
+          if (bits & 2)  { memcpy(&r->v_min_layer, v + 4, 2); memcpy(&r->v_layers, v + 6, 2); }
+          if (bits & 4)  { memcpy(&r->v_format, v + 8, 2); }
+          if (bits & 8)  { r->v_target = v[3]; }
+          if (bits & 16) { r->v_swizzle = (uint32_t)v[12] | (uint32_t)v[13] << 4 | (uint32_t)v[14] << 8 | (uint32_t)v[15] << 12; }
+        }
+      }
+      {   /* Snapshot the descriptor now: the object may be reused later. */
+        NvnTexState *ts = tex_state(c, tp, 0);
+        if (ts && ts->magic == NX_TXT_MAGIC) {
+          r->fmt = ts->format; r->tgt = ts_target(ts);
+          r->w = ts->width; r->h = ts->height; r->d = ts->depth;
+          r->levels = ts_levels(ts); r->samples = ts_samples(ts); r->flags = ts->flags;
+          r->stride = ts->stride; r->pkg = ts_pkg(ts); r->swz = ts_swz(ts);
+          r->pool = ts->pool; r->off = ts->off;
+          r->has_state = 1;
+        } else {
+          NvnObj *t = nvn_obj(tp, O_TEXTURE, 0);
+          if (t && t->d && t->i0 > 0 && t->i1 > 0) {
+            r->fmt = (uint32_t)t->d; r->tgt = (uint32_t)t->i4;
+            r->w = (uint32_t)t->i0; r->h = (uint32_t)t->i1; r->d = (uint32_t)t->i2;
+            r->levels = (uint32_t)t->i3; r->samples = (uint32_t)t->i5; r->flags = (uint32_t)t->i6;
+            r->stride = (uint32_t)(t->e >> 32); r->pkg = (uint32_t)t->i7;
+            r->swz = (uint32_t)(t->e & 0xffffu);
+            r->pool = t->a; r->off = t->b;
+            r->has_state = 1;
+          }
+        }
+      }
+      {
+        uint32_t li = __atomic_fetch_add(&g_tex_log_seq, 1, __ATOMIC_RELAXED);
+        NvnTexLog *L = &g_tex_log[li % NVN_TEX_LOG];
+        L->seq = li; L->id = (uint32_t)id; L->has = r->has_state;
+        L->fmt = r->fmt; L->w = r->w; L->h = r->h; L->tgt = r->tgt; L->levels = r->levels;
+        L->tex = tp; L->pool = r->pool; L->off = r->off; L->storage = 0;
+        L->view_fmt = r->v_format; L->view_tgt = r->v_target;
+        if (id < 4096) {
+          NvnObj *pool = r->pool ? nvn_obj(r->pool, O_MEMPOOL, 0) : NULL;
+          uint32_t si = __atomic_fetch_add(&g_tex_small_seq, 1, __ATOMIC_RELAXED);
+          NvnTexLog *S = &g_tex_small[si % NVN_TEX_LOG];
+          *S = *L;
+          S->seq = si;
+          S->storage = (pool && pool->a) ? pool->a + r->off : 0;
+        }
+      }
+    }
+    c->x[0] = 0; return 1;
+  }
   if (name_is(n, "nvnTextureBuilderSetStorage") || name_is(n, "nvnTextureBuilderSetMemoryPool")) {
     NvnObj *o = nvn_obj(a0, O_TEXB, 1);
     if (o) { o->a = a1; o->b = a2; }
+    NvnTexState *st = tex_state(c, a0, 1);
+    if (st) {
+      st->pool = (uint32_t)a1; st->off = (uint32_t)a2;
+    }
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnTextureBuilderSetSize1D")) {
-    NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) { o->i0 = (int32_t)a1; o->i1 = 1; o->i2 = 1; } c->x[0] = 0; return 1;
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) { o->i0 = (int32_t)a1; o->i1 = 1; o->i2 = 1; }
+    NvnTexState *st = tex_state(c, a0, 1); if (st) { st->width = (uint32_t)a1; st->height = st->depth = 1; }
+    c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnTextureBuilderSetSize2D")) {
-    NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) { o->i0 = (int32_t)a1; o->i1 = (int32_t)a2; o->i2 = 1; } c->x[0] = 0; return 1;
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) { o->i0 = (int32_t)a1; o->i1 = (int32_t)a2; o->i2 = 1; }
+    NvnTexState *st = tex_state(c, a0, 1); if (st) { st->width = (uint32_t)a1; st->height = (uint32_t)a2; st->depth = 1; }
+    c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnTextureBuilderSetSize3D")) {
-    NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) { o->i0 = (int32_t)a1; o->i1 = (int32_t)a2; o->i2 = (int32_t)a3; } c->x[0] = 0; return 1;
+    NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) { o->i0 = (int32_t)a1; o->i1 = (int32_t)a2; o->i2 = (int32_t)a3; }
+    NvnTexState *st = tex_state(c, a0, 1); if (st) { st->width = (uint32_t)a1; st->height = (uint32_t)a2; st->depth = (uint32_t)a3; }
+    c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnTextureBuilderSetWidth") || name_is(n, "nvnTextureBuilderSetHeight") ||
       name_is(n, "nvnTextureBuilderSetDepth") || name_is(n, "nvnTextureBuilderSetLevels") ||
       name_is(n, "nvnTextureBuilderSetSamples") || name_is(n, "nvnTextureBuilderSetFormat") ||
       name_is(n, "nvnTextureBuilderSetTarget")) {
     NvnObj *o = nvn_obj(a0, O_TEXB, 1);
+    NvnTexState *st = tex_state(c, a0, 1);
     if (o) {
       if (name_is(n, "nvnTextureBuilderSetWidth")) o->i0 = (int32_t)a1;
       else if (name_is(n, "nvnTextureBuilderSetHeight")) o->i1 = (int32_t)a1;
       else if (name_is(n, "nvnTextureBuilderSetDepth")) o->i2 = (int32_t)a1;
       else if (name_is(n, "nvnTextureBuilderSetLevels")) o->i3 = (int32_t)a1;
-      else o->d = (uint64_t)(uint32_t)a1;
+      else if (name_is(n, "nvnTextureBuilderSetSamples")) o->i5 = (int32_t)a1;
+      else if (name_is(n, "nvnTextureBuilderSetTarget")) o->i4 = (int32_t)a1;
+      else o->d = (uint64_t)(uint32_t)a1;   /* format */
+    }
+    if (st) {
+      if (name_is(n, "nvnTextureBuilderSetWidth")) st->width = (uint32_t)a1;
+      else if (name_is(n, "nvnTextureBuilderSetHeight")) st->height = (uint32_t)a1;
+      else if (name_is(n, "nvnTextureBuilderSetDepth")) st->depth = (uint32_t)a1;
+      else if (name_is(n, "nvnTextureBuilderSetLevels")) ts_set_levels(st, (uint32_t)a1);
+      else if (name_is(n, "nvnTextureBuilderSetSamples")) ts_set_samples(st, (uint32_t)a1);
+      else if (name_is(n, "nvnTextureBuilderSetTarget")) ts_set_target(st, (uint32_t)a1);
+      else st->format = (uint32_t)a1;
     }
     c->x[0] = 0; return 1;
   }
@@ -231,11 +1185,58 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   if (name_is(n, "nvnTextureInitialize")) {
     NvnObj *b = nvn_obj(a1, O_TEXB, 0), *o = nvn_obj(a0, O_TEXTURE, 1);
     if (o) { if (b) *o = *b, o->kind = O_TEXTURE, o->key = a0; else memset(o, 0, sizeof *o), o->key = a0, o->kind = O_TEXTURE; }
+    /* The copy-safe path: builder state from the guest object, mirrored into
+       the texture object the guest will hand to the pool. */
+    NvnTexState *bs = tex_state(c, a1, 0);
+    NvnTexState *ts = tex_state(c, a0, 1);
+    NvnTexState pre = ts ? *ts : (NvnTexState){0};   /* state before Initialize */
+    if (bs && ts && bs != ts) {
+      memcpy(ts, bs, sizeof *ts);
+      ts->magic = NX_TXT_MAGIC;
+    } else if (ts) {
+      ts->magic = NX_TXT_MAGIC;
+    }
+    if (!bs) {   /* builder state absent: record what the texture memory held */
+      uint32_t li = __atomic_fetch_add(&g_init_log_seq, 1, __ATOMIC_RELAXED);
+      NvnInitLog *L = &g_init_log[li % NVN_INIT_LOG];
+      L->seq = li; L->status = 3;
+      L->fmt = pre.format; L->w = pre.width; L->h = pre.height; L->d = pre.depth;
+      L->tgt = ts_target(&pre); L->lv = ts_levels(&pre);
+      L->pool = pre.pool; L->pool_hi = 0; L->off = pre.off; L->off_hi = 0;
+      L->tex = (uint32_t)a0; L->tex_hi = (uint32_t)(a0 >> 32);
+      L->builder = (uint32_t)a1; L->builder_hi = (uint32_t)(a1 >> 32);
+    }
+    if (bs && ts) {
+      if (o) {   /* keep the host mirror in step for the getters */
+        o->d = bs->format; o->i4 = (int32_t)ts_target(bs);
+        o->i0 = (int32_t)bs->width; o->i1 = (int32_t)bs->height; o->i2 = (int32_t)bs->depth;
+        o->i3 = (int32_t)ts_levels(bs); o->i5 = (int32_t)ts_samples(bs); o->i6 = (int32_t)bs->flags;
+        o->i7 = (int32_t)ts_pkg(bs);
+        o->e = (uint64_t)ts_swz(bs) | ((uint64_t)bs->stride << 32);
+        o->a = bs->pool; o->b = bs->off;
+      }
+      if (!bs->format || !bs->width || !bs->height) g_tex_init_nodims++;
+      else g_tex_init_ok++;
+      {
+        uint32_t li = __atomic_fetch_add(&g_init_log_seq, 1, __ATOMIC_RELAXED);
+        NvnInitLog *L = &g_init_log[li % NVN_INIT_LOG];
+        L->seq = li;
+        L->status = (!bs->format || !bs->width || !bs->height) ? 2 : 1;
+        L->fmt = bs->format; L->w = bs->width; L->h = bs->height; L->d = bs->depth;
+        L->tgt = ts_target(bs); L->lv = ts_levels(bs);
+        L->pool = (uint32_t)bs->pool; L->pool_hi = (uint32_t)(bs->pool >> 32);
+        L->off = (uint32_t)bs->off; L->off_hi = (uint32_t)(bs->off >> 32);
+        L->tex = (uint32_t)a0; L->tex_hi = (uint32_t)(a0 >> 32);
+        L->builder = (uint32_t)a1; L->builder_hi = (uint32_t)(a1 >> 32);
+      }
+    } else if (!b && !bs) {
+      g_tex_init_missing++;
+    }
     c->x[0] = 1; return 1;
   }
-  if (name_is(n, "nvnTextureGetWidth")) { NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = o ? (uint64_t)(uint32_t)o->i0 : 0; return 1; }
-  if (name_is(n, "nvnTextureGetHeight")) { NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = o ? (uint64_t)(uint32_t)o->i1 : 0; return 1; }
-  if (name_is(n, "nvnTextureGetDepth")) { NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = o ? (uint64_t)(uint32_t)o->i2 : 0; return 1; }
+  if (name_is(n, "nvnTextureGetWidth")) { NvnTexState *s = tex_state(c, a0, 0); NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = s ? s->width : (o ? (uint64_t)(uint32_t)o->i0 : 0); return 1; }
+  if (name_is(n, "nvnTextureGetHeight")) { NvnTexState *s = tex_state(c, a0, 0); NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = s ? s->height : (o ? (uint64_t)(uint32_t)o->i1 : 0); return 1; }
+  if (name_is(n, "nvnTextureGetDepth")) { NvnTexState *s = tex_state(c, a0, 0); NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = s ? s->depth : (o ? (uint64_t)(uint32_t)o->i2 : 0); return 1; }
   if (name_is(n, "nvnTextureGetStorageSize")) {
     NvnObj *o = nvn_obj(a0, O_TEXTURE, 0);
     uint64_t px = o ? (uint64_t)(o->i0 > 0 ? o->i0 : 1) * (uint64_t)(o->i1 > 0 ? o->i1 : 1) *
@@ -247,6 +1248,12 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   }
   if (name_is(n, "nvnWindowBuilderSetTextures")) {
     NvnObj *o = nvn_obj(a0, O_WINB, 1); if (o) { o->b = a1; o->c = a2; } c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnWindowBuilderSetTextures")) {
+    NvnObj *o = nvn_obj(a0, O_WINB, 1);
+    if (o) o->i1 = (int32_t)a1;
+    if ((int)a1 > 0) g_swap_count = (int)a1;
+    c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnWindowBuilderSetPresentInterval")) {
     NvnObj *o = nvn_obj(a0, O_WINB, 1); if (o) o->i0 = (int32_t)a1; c->x[0] = 0; return 1;
@@ -296,10 +1303,208 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   }
   if (name_is(n, "nvnSyncInitialize")) { nvn_obj(a0, O_SYNC, 1); c->x[0] = 1; return 1; }
   if (name_is(n, "nvnSyncSetEventValue")) { NvnObj *o = nvn_obj(a0, O_SYNC, 1); if (o) o->a = a1; c->x[0] = 0; return 1; }
-  if (name_is(n, "nvnSyncWait")) { c->x[0] = 0; return 1; }
+  if (name_is(n, "nvnQueueFenceSync")) {
+    /* nvnQueueFenceSync(queue, sync): the queue has already executed every
+       submitted command synchronously, so the fence is complete on return. */
+    NvnObj *o = nvn_obj(a1, O_SYNC, 1);
+    if (o) { o->a = ++g_sync_value; o->i0 = 1; }
+    c->x[0] = 1; return 1;
+  }
+  if (name_is(n, "nvnSyncWait")) {
+    NvnObj *o = nvn_obj(a0, O_SYNC, 0);
+    c->x[0] = 1; return 1;
+  }
+  if (name_is(n, "nvnSyncGetValue")) {
+    NvnObj *o = nvn_obj(a0, O_SYNC, 0);
+    c->x[0] = o ? o->a : 0; return 1;
+  }
+  if (name_is(n, "nvnDeviceGetTimestampInNanoseconds")) {
+    /* Monotonic guest-visible GPU timestamps from the host counter (19.2 MHz). */
+    c->x[0] = (nx_read_counter() * 1250ull) / 24ull; return 1;
+  }
   if (name_is(n, "nvnEventInitialize")) { nvn_obj(a0, O_EVENT, 1); c->x[0] = 1; return 1; }
   if (name_is(n, "nvnEventSetValue")) { NvnObj *o = nvn_obj(a0, O_EVENT, 1); if (o) o->a = a1; c->x[0] = 0; return 1; }
   if (name_is(n, "nvnEventGetValue")) { NvnObj *o = nvn_obj(a0, O_EVENT, 0); c->x[0] = o ? (uint32_t)o->a : 0; return 1; }
+  if (name_is(n, "nvnProgramSetShadersExt") || name_is(n, "nvnProgramSetShaders")) {
+    /* Record each stage's shader key, so the host can look up the prebuilt
+       WGSL variant for the program (Phase C2). NVNshaderData is
+       {NVNbufferAddress data; const void *control}; the Ext form appends a
+       reserved word, making the stride 0x18. */
+    int cnt = (int)a1;
+    unsigned stride = name_is(n, "nvnProgramSetShadersExt") ? 24u : 16u;
+    if (cnt >= 0 && cnt <= 6 && a2 + (uint64_t)cnt * stride <= nx_mem_size) {
+      for (int i = 0; i < cnt; i++) {
+        uint64_t p = nx_g2p(a2 + (uint64_t)i * stride, stride, c->pc);
+        nvn_record_shader_key(c, a0, i,
+                              *(uint64_t *)(nx_mem + p + 8),   /* control */
+                              *(uint64_t *)(nx_mem + p));      /* data */
+      }
+    }
+    c->x[0] = 1; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindProgram")) {
+    cb_state(a0)->prog = a1;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindVertexBuffer")) {
+    NvnCbState *s = cb_state(a0);
+    if (a1 < NVN_STREAMS) {
+      s->vb_addr[a1] = a2; s->vb_size[a1] = a3;
+      if (s->nvb < a1 + 1) s->nvb = (uint32_t)a1 + 1;
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindVertexBuffers")) {
+    /* (cb, first, count, const NVNbufferRange *ranges): {address, size} pairs. */
+    NvnCbState *s = cb_state(a0);
+    for (uint64_t i = 0; i < a2 && a1 + i < NVN_STREAMS; i++) {
+      uint64_t r = a3 + i * 16;
+      if (r + 16 > nx_mem_size) break;
+      uint64_t p = nx_g2p(r, 16, c->pc);
+      uint64_t addr, sz;
+      memcpy(&addr, nx_mem + p, 8);
+      memcpy(&sz, nx_mem + p + 8, 8);
+      s->vb_addr[a1 + i] = addr; s->vb_size[a1 + i] = sz;
+      if (s->nvb < a1 + i + 1) s->nvb = (uint32_t)(a1 + i + 1);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindUniformBuffer")) {
+    if (a1 < NVN_STAGES && a2 < NVN_UB_PER_STAGE) {
+      NvnCbState *s = cb_state(a0);
+      s->ub_addr[a1][a2] = a3; s->ub_size[a1][a2] = a4;
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindUniformBuffers")) {
+    /* (cb, stage, first, count, const NVNbufferRange *ranges). */
+    NvnCbState *s = cb_state(a0);
+    for (uint64_t i = 0; i < a3; i++) {
+      uint64_t idx = a2 + i;
+      uint64_t r = a4 + i * 16;
+      if (idx >= NVN_UB_PER_STAGE) break;
+      if (r + 16 > nx_mem_size) break;
+      uint64_t p = nx_g2p(r, 16, c->pc);
+      uint64_t addr, sz;
+      memcpy(&addr, nx_mem + p, 8);
+      memcpy(&sz, nx_mem + p + 8, 8);
+      if (a1 < NVN_STAGES) { s->ub_addr[a1][idx] = addr; s->ub_size[a1][idx] = sz; }
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindTexture")) {
+    if (a1 < NVN_STAGES && a2 < NVN_TEX_PER_STAGE) {
+      cb_state(a0)->tex[a1][a2] = a3;
+      cb_state(a0)->texsnap[a1][a2] =
+          a3 ? tex_snap_intern((uint32_t)(a3 & 0xFFFFFu)) : 0;
+    }
+    g_tex_binds++;
+    if (a3) g_tex_bind_nz++;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindTextures")) {
+    /* (cb, stage, first, count, const NVNtextureHandle *handles). */
+    NvnCbState *s = cb_state(a0);
+    for (uint64_t i = 0; i < a3; i++) {
+      uint64_t idx = a2 + i, h = 0;
+      if (idx >= NVN_TEX_PER_STAGE) break;
+      if (a4 + i * 8 + 8 > nx_mem_size) break;
+      memcpy(&h, nx_mem + nx_g2p(a4 + i * 8, 8, c->pc), 8);
+      if (a1 < NVN_STAGES) {
+        s->tex[a1][idx] = h;
+        s->texsnap[a1][idx] = h ? tex_snap_intern((uint32_t)(h & 0xFFFFFu)) : 0;
+      }
+      g_tex_binds++;
+      if (h) g_tex_bind_nz++;
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferSetViewport") || name_is(n, "nvnCommandBufferSetViewports")) {
+    NvnCbState *s = cb_state(a0);
+    if (name_is(n, "nvnCommandBufferSetViewport")) {
+      s->vp[0] = (float)(int32_t)a1; s->vp[1] = (float)(int32_t)a2;
+      s->vp[2] = (float)(int32_t)a3; s->vp[3] = (float)(int32_t)a4;
+    } else if (a3 && a2 && a2 <= 16 && a3 + a2 * 16 <= nx_mem_size) {
+      uint64_t p = nx_g2p(a3, (size_t)(a2 * 16), c->pc);
+      memcpy(s->vp, nx_mem + p, 16);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferSetScissor")) {
+    NvnCbState *s = cb_state(a0);
+    s->sc[0] = (int32_t)a1; s->sc[1] = (int32_t)a2;
+    s->sc[2] = (int32_t)a3; s->sc[3] = (int32_t)a4;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferSetScissors")) {
+    NvnCbState *s = cb_state(a0);
+    if (a3 && a2 >= 1 && a2 <= 16 && a3 + a2 * 16 <= nx_mem_size) {
+      uint64_t p = nx_g2p(a3, (size_t)(a2 * 16), c->pc);
+      memcpy(s->sc, nx_mem + p, 16);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferSetDepthRange")) {
+    NvnCbState *s = cb_state(a0);
+    float nz, fz;
+    memcpy(&nz, &a1, 4); memcpy(&fz, &a2, 4);
+    s->dr[0] = nz; s->dr[1] = fz;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferSetRenderTargets")) {
+    /* (cb, n, const NVNtexture *const *color, views, const NVNtexture *depth,
+       depth view). Only the texture pointers matter to the replay. */
+    NvnCbState *s = cb_state(a0);
+    uint64_t n = a1;
+    s->ncolor = n < NVN_RT_COLOR ? (uint32_t)n : NVN_RT_COLOR;
+    for (uint64_t i = 0; i < s->ncolor; i++) {
+      uint64_t h = 0;
+      if (a2 && a2 + i * 8 + 8 <= nx_mem_size)
+        memcpy(&h, nx_mem + nx_g2p(a2 + i * 8, 8, c->pc), 8);
+      s->color[i] = h;
+      s->rtsnap[i] = h ? tex_snap_intern_ptr(h) : 0;
+    }
+    s->depth = a4;
+    s->depthsnap = a4 ? tex_snap_intern_ptr(a4) : 0;
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferClearColor") || name_is(n, "nvnCommandBufferClearColori") ||
+      name_is(n, "nvnCommandBufferClearColorui")) {
+    if (a2 > 0x1000 && a2 + 16 <= nx_mem_size) {
+      uint64_t p = nx_g2p(a2, 16, c->pc);
+      if (name_has(n, "Colori")) {
+        int32_t v[4]; memcpy(v, nx_mem + p, 16);
+        for (int i = 0; i < 4; i++) g_last_clear[i] = (float)v[i];
+      } else if (name_has(n, "Colorui")) {
+        uint32_t v[4]; memcpy(v, nx_mem + p, 16);
+        for (int i = 0; i < 4; i++) g_last_clear[i] = (float)v[i];
+      } else {
+        memcpy(g_last_clear, nx_mem + p, 16);
+      }
+      g_last_clear_mask = a3;
+      g_have_clear = 1;
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferDrawArrays")) {
+    nvn_capture_draw(cb_state(a0), 0, (uint32_t)a1, 0, (uint32_t)a3, 1,
+                     (uint32_t)a2, 0);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferDrawArraysInstanced")) {
+    nvn_capture_draw(cb_state(a0), 0, (uint32_t)a1, 0, (uint32_t)a3, (uint32_t)a5,
+                     (uint32_t)a2, 0);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferDrawElements") ||
+      name_is(n, "nvnCommandBufferDrawElementsInstanced")) {
+    /* (cb, primitive, indexType, count, indexBuffer[, instances]) */
+    uint32_t inst = name_is(n, "nvnCommandBufferDrawElementsInstanced")
+                  ? (uint32_t)a5 : 1u;
+    nvn_capture_draw(cb_state(a0), 1, (uint32_t)a1, (uint32_t)a2,
+                     (uint32_t)a3, inst, 0, a4);
+    c->x[0] = 0; return 1;
+  }
   return 0;
 }
 
@@ -309,6 +1514,15 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
     return 0;
   NvnProc *p = &g_proc[(a - NVN_ENTRY_BASE) / NVN_ENTRY_STRIDE];
   p->calls++;
+  nvn_trace_push((unsigned)(p - g_proc), c->x);
+  if (name_has(p->name, "DrawArrays") || name_has(p->name, "DrawElements") ||
+      name_has(p->name, "DrawTransformFeedback"))
+    g_draw_calls++;
+  if (name_has(p->name, "ClearColor") || name_has(p->name, "ClearDepth"))
+    g_clear_calls++;
+  if (name_has(p->name, "Present")) g_presents++;
+  if (name_has(p->name, "CommandBufferCallCommands") || name_has(p->name, "CommandBufferDraw"))
+    g_cmd_calls++;
   if (nvn_specific(c, p)) return 1;
   switch (p->kind) {
     case K_VOID: c->x[0] = 0; break;
@@ -320,7 +1534,6 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
       unsigned before = g_proc_count;
       NvnProc *q = proc_find(name);
       static unsigned fetched;
-      if (q && g_proc_count > before && fetched++ < 600) fprintf(stderr, "[nvn] proc %s\n", name);
       c->x[0] = q ? proc_addr(q) : 0;
       break;
     }
@@ -334,22 +1547,27 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
       if (pname == 0) v = 0x35;
       else if (pname == 1) v = 0x137;
       if (out) nx_st32(c, out, v);
-      { static unsigned gl; if (gl++ < 16)
-          fprintf(stderr, "[nvn] DeviceGetInteger pname=%llu out=%#llx -> %#x\n",
-                  (unsigned long long)pname, (unsigned long long)out, v); }
       c->x[0] = 0;
       break;
     }
-    case K_WINDOW_ACQ:
-      if (c->x[1]) memset(nx_mem + nx_g2p(c->x[1], 8, c->pc), 0, 8);
-      if (c->x[2]) nx_st32(c, c->x[2], 0);
-      c->x[0] = 0;
+    case K_WINDOW_ACQ: {
+      /* nvnWindowAcquireTexture(window, sync, int *textureIndex): hand back the
+         next swapchain slot and a completed fence for it. */
+      NvnObj *s = nvn_obj(c->x[1], O_SYNC, 1);
+      if (s) { s->a = ++g_sync_value; s->i0 = 1; }
+      int slot = g_swap_slot;
+      g_swap_slot = (g_swap_slot + 1) % (g_swap_count > 0 ? g_swap_count : 2);
+      if (c->x[2]) nx_st32(c, c->x[2], (uint32_t)slot);
+      c->x[0] = 1;
       break;
+    }
     case K_QUEUE_ACQ:
-      if (c->x[2]) nx_st32(c, c->x[2], 0);
-      c->x[0] = 0;
+      if (c->x[2]) nx_st32(c, c->x[2], (uint32_t)g_swap_slot);
+      g_swap_slot = (g_swap_slot + 1) % (g_swap_count > 0 ? g_swap_count : 2);
+      c->x[0] = 1;
       break;
-    case K_SYNC_WAIT: c->x[0] = 0; break;
+    case K_SYNC_WAIT: c->x[0] = 1; break;
+    case K_FENCE_SYNC: c->x[0] = 1; break;
     default:
       if (!p->logged) {
         p->logged = 1;
@@ -363,13 +1581,300 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
   return 1;
 }
 
-/* nvnBootstrapLoader(const char* name): the entry for that proc. */
-void nx_nvn_bootstrap(Ctx *c) {
+/* Renderer interface (exported to the worker): frame counters and the guest's
+   latest clear colour, so the host can present the frame the guest is drawing.
+   Everything here takes/returns integers directly — no pointer arguments, since
+   the JS side has no _malloc. */
+static uint32_t pack_unorm8(float v) {
+  if (!(v > 0.0f)) return 0;
+  if (v >= 1.0f) return 255;
+  return (uint32_t)(v * 255.0f + 0.5f);
+}
+__attribute__((used)) uint32_t nx_nvn_presents(void) { return (uint32_t)g_presents; }
+__attribute__((used)) uint32_t nx_nvn_draws(void) { return (uint32_t)g_draw_calls; }
+__attribute__((used)) uint32_t nx_nvn_clears(void) { return (uint32_t)g_clear_calls; }
+__attribute__((used)) uint32_t nx_nvn_last_clear_rgba(void) {
+  if (!g_have_clear) return 0;
+  return (pack_unorm8(g_last_clear[3]) << 24) | (pack_unorm8(g_last_clear[2]) << 16) |
+         (pack_unorm8(g_last_clear[1]) << 8) | pack_unorm8(g_last_clear[0]);
+}
+/* Optional float form for callers that can supply a scratch address. */
+__attribute__((used)) int nx_nvn_last_clear(float *out) {
+  if (out) memcpy(out, g_last_clear, sizeof g_last_clear);
+  return g_have_clear;
+}
+__attribute__((used)) uint32_t nx_nvn_last_clear_mask(void) { return (uint32_t)g_last_clear_mask; }
+/* Guest window size: the canvas size the host presents until the native-window
+   callbacks are captured (the guest builds the window against 1280x720). */
+__attribute__((used)) uint32_t nx_nvn_window_w(void) { return 1280; }
+__attribute__((used)) uint32_t nx_nvn_window_h(void) { return 720; }
+
+/* Shader-set ring (see NvnShaderKey): total sets recorded, the ring address
+   and its capacity, plus the guest arena so the worker can read both. */
+__attribute__((used)) uint32_t nx_nvn_shader_sets(void) { return g_shader_key_count; }
+__attribute__((used)) uint32_t nx_nvn_shader_set_addr(void) { return (uint32_t)(uintptr_t)g_shader_keys; }
+__attribute__((used)) uint32_t nx_nvn_shader_set_cap(void) { return NVN_SHADER_KEYS; }
+__attribute__((used)) uint32_t nx_nvn_mem_addr(void) { return (uint32_t)(uintptr_t)nx_mem; }
+__attribute__((used)) uint32_t nx_nvn_mem_size(void) { return (uint32_t)nx_mem_size; }
+/* Guest address -> arena offset, with the same PAC fold and alias-window
+   redirection the interpreter uses. The worker adds nx_nvn_mem_addr() to this
+   to read any address a draw packet names. 0xFFFFFFFF = unmapped.
+   Arguments are split lo/hi so JS callers avoid BigInt on the hot path. */
+__attribute__((used)) uint32_t nx_nvn_g2p(uint32_t lo, uint32_t hi) {
+  uint64_t a = (uint64_t)lo | ((uint64_t)hi << 32);
+  if (a > 0xFFFFFFFFull && (uint32_t)a < nx_mem_size) a = (uint32_t)a;
+  if (a >= NX_ALIAS_BASE && a < NX_ALIAS_BASE + NX_ALIAS_SIZE) {
+    uint32_t phys = nx_alias_map[(a - NX_ALIAS_BASE) >> 12];
+    if (phys == NX_PAGE_UNMAPPED) return 0xFFFFFFFFu;
+    a = (uint64_t)phys + (a & 0xFFF);
+  }
+  return a < nx_mem_size ? (uint32_t)a : 0xFFFFFFFFu;
+}
+
+/* C1 trace surface: the raw call ring and the procedure table (name at +0,
+   kind byte at +72). The worker reads both through the wasm heap. */
+__attribute__((used)) uint32_t nx_nvn_trace_count(void) { return g_trace_count; }
+__attribute__((used)) uint32_t nx_nvn_trace_addr(void) { return (uint32_t)(uintptr_t)g_trace; }
+__attribute__((used)) uint32_t nx_nvn_trace_cap(void) { return NVN_TRACE_SLOTS; }
+__attribute__((used)) uint32_t nx_nvn_trace_size(void) { return (uint32_t)sizeof(NvnTrace); }
+__attribute__((used)) uint32_t nx_nvn_proc_count(void) { return g_proc_count; }
+__attribute__((used)) uint32_t nx_nvn_proc_addr(void) { return (uint32_t)(uintptr_t)g_proc; }
+__attribute__((used)) uint32_t nx_nvn_proc_size(void) { return (uint32_t)sizeof(NvnProc); }
+
+/* C1 draw ring (see NvnDrawPacket): the worker reads slots in order and replays
+   each packet once. Counts are monotonic; slot = (seq - 1) % slots. */
+__attribute__((used)) uint32_t nx_nvn_draw_count(void) {
+  return __atomic_load_n(&g_draw_seq, __ATOMIC_ACQUIRE);
+}
+__attribute__((used)) uint32_t nx_nvn_draw_addr(void) { return (uint32_t)(uintptr_t)g_draws; }
+__attribute__((used)) uint32_t nx_nvn_draw_size(void) { return (uint32_t)sizeof(NvnDrawPacket); }
+__attribute__((used)) uint32_t nx_nvn_draw_slots(void) { return NVN_DRAW_SLOTS; }
+
+/* Texture descriptor for a bound handle: fills g_tex_desc (24 u32, layout
+   documented in runtime/web/nvn-replay.js) and returns 1, or returns 0 when
+   the handle does not resolve to a texture with storage. */
+__attribute__((used)) uint32_t nx_nvn_tex_scratch(void) { return (uint32_t)(uintptr_t)g_tex_desc; }
+/* Non-faulting guest->arena resolver for the export path (no Ctx here). */
+static int tex_guest_addr(uint64_t guest, size_t n, uint64_t *out) {
+  uint64_t a = guest;
+  if (a > 0xFFFFFFFFull && (uint32_t)a < nx_mem_size) a = (uint32_t)a;
+  if (a >= NX_ALIAS_BASE && a < NX_ALIAS_BASE + NX_ALIAS_SIZE) {
+    uint32_t phys = nx_alias_map[(a - NX_ALIAS_BASE) >> 12];
+    if (phys == NX_PAGE_UNMAPPED) return 0;
+    a = (uint64_t)phys + (a & 0xFFF);
+  }
+  if (a > nx_mem_size || n > nx_mem_size - a) return 0;
+  *out = a;
+  return 1;
+}
+static int tex_desc_words(uint32_t id, uint32_t *w) {
+  memset(w, 0, 24 * sizeof *w);
+  if (id >= NVN_TEX_MAX) { w[22] = 2; return 0; }
+  NvnTexReg *r = &g_tex_reg[id];
+  w[2] = r->has_state;                                  /* snapshot present? */
+  w[3] = (uint32_t)r->pool;
+  w[23] = (uint32_t)r->tex;
+  if (!r->tex) { w[22] = 3; return 0; }                 /* never registered */
+  uint32_t fmt = r->fmt, tgt = r->tgt, wd = r->w, ht = r->h, dp = r->d;
+  uint32_t lv = r->levels, sm = r->samples, fl = r->flags;
+  uint32_t st = r->stride, pk = r->pkg, sw = r->swz;
+  uint64_t poolg = r->pool, off = r->off, storage = 0;
+  if (!r->has_state) {
+    /* Registration happened before the object was valid; fall back to the
+       live object once, in case registration precedes initialization. */
+    uint64_t gpa;
+    NvnTexState *s = NULL;
+    if (tex_guest_addr(r->tex, sizeof(NvnTexState), &gpa)) {
+      NvnTexState *t = (NvnTexState *)(nx_mem + gpa);
+      if (t->magic == NX_TXT_MAGIC) s = t;
+    }
+    if (s) {
+      fmt = s->format; tgt = ts_target(s); wd = s->width; ht = s->height; dp = s->depth;
+      lv = ts_levels(s); sm = ts_samples(s); fl = s->flags; st = s->stride; pk = ts_pkg(s); sw = ts_swz(s);
+      poolg = s->pool; off = s->off;
+    } else {
+      NvnObj *t = nvn_obj(r->tex, O_TEXTURE, 0);
+      if (!t) { w[22] = 4; return 0; }                  /* no texture object */
+      fmt = (uint32_t)t->d; tgt = (uint32_t)t->i4;
+      wd = (uint32_t)t->i0; ht = (uint32_t)t->i1; dp = (uint32_t)t->i2;
+      lv = (uint32_t)t->i3; sm = (uint32_t)t->i5; fl = (uint32_t)t->i6;
+      st = (uint32_t)(t->e >> 32); pk = (uint32_t)t->i7; sw = (uint32_t)(t->e & 0xffffu);
+      poolg = t->a; off = t->b;
+    }
+  }
+  /* Some engine-built textures (the window swapchain pair, fmt RGB10A2 in a
+     dedicated pool) reach Initialize with format and storage but no size:
+     the engine sets the size through a builder object it does not pass in.
+     The guest window is 1280x720, which is the swapchain size, so use it. */
+  if (fmt && (!wd || !ht) && tgt <= 1) { wd = 1280; ht = 720; }
+  if (!dp) dp = 1;
+  if (!lv) lv = 1;
+  NvnObj *pool = poolg ? nvn_obj(poolg, O_MEMPOOL, 0) : NULL;
+  if (pool && pool->a) storage = pool->a + off;
+  w[0] = (uint32_t)storage; w[1] = (uint32_t)(storage >> 32);
+  w[4] = fmt; w[5] = tgt; w[6] = wd; w[7] = ht; w[8] = dp;
+  w[9] = lv; w[10] = sm; w[11] = st; w[12] = fl; w[13] = pk; w[14] = sw;
+  w[15] = r->v_base_level; w[16] = r->v_levels;
+  w[17] = r->v_min_layer;  w[18] = r->v_layers;
+  w[19] = r->v_format; w[20] = r->v_target; w[21] = r->v_swizzle;
+  if (!fmt || !wd || !ht) { w[22] = 5; return 0; }
+  if (!storage) { w[22] = 6; return 0; }                /* pool without storage */
+  w[22] = 1;
+  return 1;
+}
+
+/* Per-bind descriptor snapshots: the guest reuses both NVNtexture memory and
+   pool ids, so the only correct descriptor for a draw is the one the id had
+   when that draw bound it. Descriptors are interned so a packet carries a
+   small serial instead of 24 words per slot. */
+#define NVN_TEX_SNAP_MAX (1u << 18)
+#define NVN_TEX_SNAP_HASH (1u << 19)
+static uint32_t g_tex_snap[NVN_TEX_SNAP_MAX][24];
+static uint32_t g_tex_snap_hash[NVN_TEX_SNAP_HASH];   /* snapshot index + 1 */
+static uint32_t g_tex_snap_count;
+
+static uint32_t snap_intern_words(const uint32_t *w) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < 24; i++) { h ^= w[i]; h *= 16777619u; }
+  h &= NVN_TEX_SNAP_HASH - 1;
+  obj_lock();
+  for (uint32_t probe = 0; probe < NVN_TEX_SNAP_HASH; probe++) {
+    uint32_t slot = (h + probe) & (NVN_TEX_SNAP_HASH - 1);
+    uint32_t v = g_tex_snap_hash[slot];
+    if (!v) {
+      if (g_tex_snap_count == NVN_TEX_SNAP_MAX) { obj_unlock(); return 0; }
+      uint32_t idx = g_tex_snap_count++;
+      memcpy(g_tex_snap[idx], w, 24 * sizeof(uint32_t));
+      g_tex_snap_hash[slot] = idx + 1;
+      obj_unlock();
+      return idx + 1;
+    }
+    if (!memcmp(g_tex_snap[v - 1], w, 24 * sizeof(uint32_t))) { obj_unlock(); return v; }
+  }
+  obj_unlock();
+  return 0;
+}
+
+static uint32_t tex_snap_intern(uint32_t id) {
+  uint32_t w[24];
+  if (!tex_desc_words(id, w) || w[22] != 1) return 0;
+  return snap_intern_words(w);
+}
+
+/* Same descriptor, resolved from an NVNtexture object pointer (render targets
+   and window textures are named by pointer, not by pool id). */
+static int tex_desc_ptr_words(uint64_t tp, uint32_t *w) {
+  memset(w, 0, 24 * sizeof *w);
+  uint32_t fmt = 0, tgt = 0, wd = 0, ht = 0, dp = 0, lv = 0, sm = 0, fl = 0, st = 0, pk = 0, sw = 0;
+  uint64_t poolg = 0, off = 0, storage = 0, gpa;
+  NvnTexState *s = NULL;
+  if (tp && tex_guest_addr(tp, sizeof(NvnTexState), &gpa)) {
+    NvnTexState *t = (NvnTexState *)(nx_mem + gpa);
+    if (t->magic == NX_TXT_MAGIC) s = t;
+  }
+  if (s) {
+    fmt = s->format; tgt = ts_target(s); wd = s->width; ht = s->height; dp = s->depth;
+    lv = ts_levels(s); sm = ts_samples(s); fl = s->flags; st = s->stride;
+    pk = ts_pkg(s); sw = ts_swz(s); poolg = s->pool; off = s->off;
+  } else {
+    NvnObj *t = tp ? nvn_obj(tp, O_TEXTURE, 0) : NULL;
+    if (!t) { w[22] = 4; w[23] = (uint32_t)tp; return 0; }
+    fmt = (uint32_t)t->d; tgt = (uint32_t)t->i4;
+    wd = (uint32_t)t->i0; ht = (uint32_t)t->i1; dp = (uint32_t)t->i2;
+    lv = (uint32_t)t->i3; sm = (uint32_t)t->i5; fl = (uint32_t)t->i6;
+    st = (uint32_t)(t->e >> 32); pk = (uint32_t)t->i7; sw = (uint32_t)(t->e & 0xffffu);
+    poolg = t->a; off = t->b;
+  }
+  if (fmt && (!wd || !ht) && tgt <= 1) { wd = 1280; ht = 720; }
+  if (!dp) dp = 1;
+  if (!lv) lv = 1;
+  NvnObj *pool = poolg ? nvn_obj(poolg, O_MEMPOOL, 0) : NULL;
+  if (pool && pool->a) storage = pool->a + off;
+  w[0] = (uint32_t)storage; w[1] = (uint32_t)(storage >> 32);
+  w[4] = fmt; w[5] = tgt; w[6] = wd; w[7] = ht; w[8] = dp;
+  w[9] = lv; w[10] = sm; w[11] = st; w[12] = fl; w[13] = pk; w[14] = sw;
+  w[23] = (uint32_t)tp;
+  if (!fmt || !wd || !ht) { w[22] = 5; return 0; }
+  if (!storage) { w[22] = 6; return 0; }
+  w[22] = 1;
+  return 1;
+}
+
+static uint32_t tex_snap_intern_ptr(uint64_t tp) {
+  uint32_t w[24];
+  if (!tex_desc_ptr_words(tp, w) || w[22] != 1) return 0;
+  return snap_intern_words(w);
+}
+
+__attribute__((used)) uint32_t nx_nvn_tex_snap_count(void) { return g_tex_snap_count; }
+__attribute__((used)) int nx_nvn_tex_snap(uint32_t serial) {
+  if (!serial || serial > g_tex_snap_count) return 0;
+  memcpy(g_tex_desc, g_tex_snap[serial - 1], 24 * sizeof(uint32_t));
+  return 1;
+}
+
+/* Descriptor for an NVNtexture object pointer (render targets, write targets). */
+__attribute__((used)) int nx_nvn_tex_ptr_desc(uint32_t lo, uint32_t hi) {
+  uint64_t tp = (uint64_t)lo | ((uint64_t)hi << 32);
+  return tex_desc_ptr_words(tp, g_tex_desc);
+}
+
+__attribute__((used)) int nx_nvn_tex_desc(uint32_t lo, uint32_t hi) {
+  if (hi) { memset(g_tex_desc, 0, 24 * sizeof(uint32_t)); g_tex_desc[22] = 2; return 0; }
+  return tex_desc_words(lo & 0xFFFFFu, g_tex_desc);
+}
+__attribute__((used)) uint32_t nx_nvn_smp_scratch(void) { return (uint32_t)(uintptr_t)g_smp_desc; }
+__attribute__((used)) uint32_t nx_nvn_smp_regs(void) { return g_smp_regs; }
+/* Sampler parameters for one pool id (defaults when it was never registered);
+   returns 1 when the id was registered. */
+__attribute__((used)) int nx_nvn_smp_desc(uint32_t id) {
+  NvnSmpPar p;
+  int ok = 0;
+  if (id < NVN_SMP_MAX && (g_smp_valid[id >> 5] & (1u << (id & 31)))) {
+    p = g_smp_reg[id];
+    ok = 1;
+  } else {
+    smp_defaults(&p);
+  }
+  uint32_t *w = g_smp_desc;
+  w[0] = p.minf; w[1] = p.magf;
+  w[2] = p.ws; w[3] = p.wt; w[4] = p.wr;
+  w[5] = p.cmp_mode; w[6] = p.cmp_func; w[7] = p.reduction;
+  memcpy(&w[8], &p.lod_min, 4); memcpy(&w[9], &p.lod_max, 4);
+  memcpy(&w[10], &p.lod_bias, 4); memcpy(&w[11], &p.aniso, 4);
+  return ok;
+}
+__attribute__((used)) uint32_t nx_nvn_tex_regs(void) { return g_tex_regs; }
+__attribute__((used)) uint32_t nx_nvn_tex_binds(void) { return g_tex_binds; }
+__attribute__((used)) uint32_t nx_nvn_tex_binds_nz(void) { return g_tex_bind_nz; }
+__attribute__((used)) uint32_t nx_nvn_tex_init_ok(void) { return g_tex_init_ok; }
+__attribute__((used)) uint32_t nx_nvn_tex_init_missing(void) { return g_tex_init_missing; }
+__attribute__((used)) uint32_t nx_nvn_tex_init_nodims(void) { return g_tex_init_nodims; }
+__attribute__((used)) uint32_t nx_nvn_tex_log_addr(void) { return (uint32_t)(uintptr_t)g_tex_log; }
+__attribute__((used)) uint32_t nx_nvn_tex_log_count(void) { return __atomic_load_n(&g_tex_log_seq, __ATOMIC_ACQUIRE); }
+__attribute__((used)) uint32_t nx_nvn_tex_log_size(void) { return (uint32_t)sizeof(NvnTexLog); }
+__attribute__((used)) uint32_t nx_nvn_tex_log_cap(void) { return NVN_TEX_LOG; }
+__attribute__((used)) uint32_t nx_nvn_tex_small_addr(void) { return (uint32_t)(uintptr_t)g_tex_small; }
+__attribute__((used)) uint32_t nx_nvn_tex_small_count(void) { return __atomic_load_n(&g_tex_small_seq, __ATOMIC_ACQUIRE); }
+__attribute__((used)) uint32_t nx_nvn_tex_small_size(void) { return (uint32_t)sizeof(NvnTexLog); }
+__attribute__((used)) uint32_t nx_nvn_tex_small_cap(void) { return NVN_TEX_LOG; }
+__attribute__((used)) uint32_t nx_nvn_tex_write_addr(void) { return (uint32_t)(uintptr_t)g_tex_writes; }
+__attribute__((used)) uint32_t nx_nvn_tex_write_count(void) { return __atomic_load_n(&g_tex_write_seq, __ATOMIC_ACQUIRE); }
+__attribute__((used)) uint32_t nx_nvn_tex_write_size(void) { return (uint32_t)sizeof(NvnWriteTexels); }
+__attribute__((used)) uint32_t nx_nvn_tex_write_cap(void) { return NVN_WRITE_LOG; }
+__attribute__((used)) uint32_t nx_nvn_tex_copy_addr(void) { return (uint32_t)(uintptr_t)g_tex_copies; }
+__attribute__((used)) uint32_t nx_nvn_tex_copy_count(void) { return __atomic_load_n(&g_tex_copy_seq, __ATOMIC_ACQUIRE); }
+__attribute__((used)) uint32_t nx_nvn_tex_copy_size(void) { return (uint32_t)sizeof(NvnCopyTex); }
+__attribute__((used)) uint32_t nx_nvn_tex_copy_cap(void) { return NVN_WRITE_LOG; }
+__attribute__((used)) uint32_t nx_nvn_init_log_addr(void) { return (uint32_t)(uintptr_t)g_init_log; }
+__attribute__((used)) uint32_t nx_nvn_init_log_count(void) { return __atomic_load_n(&g_init_log_seq, __ATOMIC_ACQUIRE); }
+__attribute__((used)) uint32_t nx_nvn_init_log_size(void) { return (uint32_t)sizeof(NvnInitLog); }
+__attribute__((used)) uint32_t nx_nvn_init_log_cap(void) { return NVN_INIT_LOG; }
+
+/* nvnBootstrapLoader(const char* name): the entry for that proc. */void nx_nvn_bootstrap(Ctx *c) {
   char name[72];
   guest_str_at(c, c->x[0], name, sizeof name);
   NvnProc *p = proc_find(name);
-  static unsigned logged;
-  if (p && !p->logged && logged++ < 600) fprintf(stderr, "[nvn] proc %s\n", name);
   c->x[0] = p ? proc_addr(p) : 0;
   if (!p) fprintf(stderr, "[nvn] bootstrap: no proc for \"%s\"\n", name);
   (void)g_sampling;
