@@ -230,11 +230,16 @@ export class NvnReplayer {
 
   /* Render-target texture: same store, created as an attachment (no upload). */
   targetTexture(device, serial) {
+    const why = (k) => { this.rtWhy = this.rtWhy || {}; this.rtWhy[k] = (this.rtWhy[k] || 0) + 1;
+                         this.rtFail = (this.rtFail || 0) + 1; };
     const desc = this.textureDesc(0, serial);
-    if (!desc) { this.rtFail = (this.rtFail || 0) + 1; return null; }
-    if (desc.samples > 1) { this.rtFail = (this.rtFail || 0) + 1; return null; }
+    if (!desc) { why('noDesc'); return null; }
+    /* WebGPU only supports sampleCount 4; NVN samples >= 2 map to it. The
+       storage-keyed entry stays the singl-sampled resolve target so sampling
+       and blitting keep working unchanged. */
+    const msaa = desc.samples > 1 ? 4 : 1;
     const fb = formatBinding(desc.format);
-    if (!fb || fb.block) { this.rtFail = (this.rtFail || 0) + 1; return null; }
+    if (!fb || fb.block) { why('fmt' + (desc.format >>> 0).toString(16)); return null; }
     const key = this.storageKey(desc, fb.wgsl);
     const hit = this.store.get(key);
     if (hit) return hit;
@@ -246,6 +251,14 @@ export class NvnReplayer {
       });
       const entry = { tex, view: tex.createView(), format: fb.wgsl,
                       width: desc.width, height: desc.height, rt: true };
+      if (msaa > 1) {
+        try {
+          entry.msaa = device.createTexture({
+            size: [desc.width, desc.height, 1], format: fb.wgsl, sampleCount: msaa,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT });
+          entry.msaaView = entry.msaa.createView();
+        } catch (e) { why('msaaCreate' + fb.wgsl); return null; }
+      }
       this.store.set(key, entry);
       this.rtCreated = (this.rtCreated || 0) + 1;
       if (this.rtCreated === 1)
@@ -253,7 +266,7 @@ export class NvnReplayer {
                   ' ' + fb.wgsl + ' (fmt 0x' + desc.format.toString(16) + ')');
       return entry;
     } catch (e) {
-      this.rtFail = (this.rtFail || 0) + 1;
+      why('error');
       if (this.rtFail === 1)
         this.push('nvn-replay: render target error: ' + String((e && e.message) || e).slice(0, 200));
       return null;
@@ -445,17 +458,20 @@ export class NvnReplayer {
   }
 
   /* Depth/stencil attachment for a render-target descriptor. */
-  depthTexture(device, serial) {
+  depthTexture(device, serial, sampleCount) {
     const desc = this.textureDesc(0, serial);
     if (!desc) { this.rtFail = (this.rtFail || 0) + 1; return null; }
     const dfmt = depthFormat(desc.format);
-    if (!dfmt) { this.rtFail = (this.rtFail || 0) + 1; return null; }
-    const key = 'd' + desc.guest + ':' + desc.width + 'x' + desc.height + ':' + dfmt;
+    if (!dfmt) { this.rtWhy = this.rtWhy || {}; this.rtWhy['dfmt' + desc.format.toString(16)] =
+                   (this.rtWhy['dfmt' + desc.format.toString(16)] || 0) + 1;
+                 this.rtFail = (this.rtFail || 0) + 1; return null; }
+    const sc = sampleCount > 1 ? 4 : 1;
+    const key = 'd' + desc.guest + ':' + desc.width + 'x' + desc.height + ':' + dfmt + ':' + sc;
     const hit = this.store.get(key);
     if (hit) return hit;
     try {
       const tex = device.createTexture({
-        size: [desc.width, desc.height, 1], format: dfmt,
+        size: [desc.width, desc.height, 1], format: dfmt, sampleCount: sc,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       });
       const entry = { tex, view: tex.createView(), format: dfmt,
@@ -482,6 +498,13 @@ export class NvnReplayer {
                 ' (' + stage + ', prog 0x' + (prog >>> 0).toString(16) +
                 ') — skipping draw');
     }
+  }
+
+  sampleCountFor(p) {
+    const serial = p.rtsnap && p.rtsnap.find((x) => x);
+    if (!serial) return 1;
+    const desc = this.textureDesc(0, serial);
+    return desc && desc.samples > 1 ? 4 : 1;
   }
 
   depthFormatFor(p) {
@@ -577,7 +600,9 @@ export class NvnReplayer {
        part of the pipeline identity. */
     const tfmt = this.targetFormat(pkt);
     const dfmt = this.depthFormatFor(pkt);
-    const sig = this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-');
+    const sc = this.sampleCountFor(pkt);
+    const sig = this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-') +
+                '|s' + sc;
     let cached = this.pipeCache.get(sig);
     if (!cached) {
       if (budget && budget.left <= 0) { this.skip('pipelineBudget'); return null; }
@@ -587,7 +612,7 @@ export class NvnReplayer {
         const r = await createPipeline(gpu.device,
           { code: vsCode.code, label: 'vs:' + base.vs.slice(0, 8) },
           { code: psCode.code, label: 'ps:' + base.ps.slice(0, 8) },
-          { format: tfmt, topology, vertexBuffers: buffers,
+          { format: tfmt, topology, vertexBuffers: buffers, sampleCount: sc,
             depth: dfmt ? { format: dfmt, compare: 'less', write: true } : undefined });
         cached = { pipeline: r.pipeline, shift: r.shift, vsBindings: r.vsBindings,
                    psBindings: r.psBindings, vs: base.vs, ps: base.ps };
@@ -873,15 +898,18 @@ export class NvnReplayer {
             const k = 'c' + serial;
             const first = !touched.has(k);
             touched.add(k);
-            colors.push({ view: t.view, storeOp: 'store',
+            const att = { view: t.msaa ? t.msaaView : t.view,
+                          storeOp: t.msaa ? 'discard' : 'store',
                           loadOp: first ? 'clear' : 'load',
-                          clearValue: { r: clear[0], g: clear[1], b: clear[2], a: 1 } });
+                          clearValue: { r: clear[0], g: clear[1], b: clear[2], a: 1 } };
+            if (t.msaa) att.resolveTarget = t.view;
+            colors.push(att);
           }
           if (!ok || !colors.length) { this.skip('renderTarget'); continue; }
           let depth = null;
           const ds = g.items[0].p.depthsnap;
           if (ds) {
-            const dt = this.depthTexture(device, ds);
+            const dt = this.depthTexture(device, ds, this.sampleCountFor(g.items[0].p));
             if (!dt) { this.skip('renderTarget'); continue; }
             const dk = 'd' + ds;
             const first = !touched.has(dk);

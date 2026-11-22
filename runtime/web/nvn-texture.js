@@ -60,6 +60,12 @@ export function formatBinding(format) {
     /* Keep RGB10A2 native: render targets sample it directly, and
        nvnTextureWriteTexels can then write raw texels with writeTexture. */
     case 0x3d: return { kind: 'copy', wgsl: 'rgb10a2unorm' };
+    case 0x3e: return { kind: 'copy', wgsl: 'rgb10a2uint' };
+    case 0x3f: return { kind: 'copy', wgsl: 'rg11b10ufloat' };
+    case 0x40: return { kind: 'copy', wgsl: 'rgb9e5ufloat' };
+    case 0x2e: return { kind: 'copy', wgsl: 'rgba32float' };
+    case 0x2f: return { kind: 'copy', wgsl: 'rgba32uint' };
+    case 0x30: return { kind: 'copy', wgsl: 'rgba32sint' };
     case 0x41: case 0x42: return { kind: 'raw', wgsl: 'bc1-rgba-unorm', block: true };
     case 0x43: return { kind: 'raw', wgsl: 'bc2-rgba-unorm', block: true };
     case 0x44: return { kind: 'raw', wgsl: 'bc3-rgba-unorm', block: true };

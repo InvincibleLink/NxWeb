@@ -176,6 +176,7 @@ export async function createPipeline(device, vs, ps, state = {}) {
     vertex: { module: vsModule, entryPoint: 'main', buffers: vertexBuffers },
     fragment: { module: psModule, entryPoint: 'main', targets: [{ format }] },
     primitive: { topology: state.topology || 'triangle-list', cullMode: state.cullMode || 'none' },
+    multisample: { count: state.sampleCount || 1 },
   };
   if (state.depth) {
     descriptor.depthStencil = {

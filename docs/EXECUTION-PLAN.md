@@ -366,3 +366,18 @@
   - `[hack3]` 清掉 `[scene+0x8c9]` 后，`0x1e0c130` 的入参变为 `x1=0`，切换使能 `b40b=1` 也成立；但 `0x1e10470` 仍未进入。新增子状态探针显示：该函数每次进入都在**子状态 `[0x3c9f438]=5`**（`0x1e0c6f8` 分支），`f43c=0x101`，`[scene+0x8d0]+0x40=3`（d40=0x3），`e5=0 e6=1`。
   - 子状态 5 是**淡入淡出/加载进度**：用 `[0x3d1fd78]` 的 done/total（+0x28c/+0x290）与 `[0x3c9f430]` 计算 0..1 的进度，写入 `[x19+0x24]`；`f43c bit0` 置位且 `[scene+0x8d0]+0x40 == 6` 时才置 `[scene+0x8c8]=1` 并离开；实测 d40=3 ≠ 6，故一直停在子状态 5，场景切换处理器不会调用。
   - 结论：**场景切换依赖真实的加载完成（d800+0x40 到 6 且加载进度 1.0）**。阶梯只跳过了 4/5/7 的等待状态，没有产生真实数据加载，所以进度停在 3；这与“上游生产者（瓦片后台/资源队列/applet 会话）未运行”的结论一致。要让标题画面出现，必须补齐这条 guest 侧数据/会话管线，而不是继续强行推进状态。
+
+- **提交记录（2026-11-22 19:30）**：
+  - `2841c80` web: NVN texture upload and draw replay on WebGPU（`nvn-texture.js`/`nvn-replay.js`/`gpu-shader.js` + 本计划文档 + `.gitignore`）。
+  - `5a384e9` tools/lifter: streaming jump-table recovery, probe injection, pack overlay（`nso.py`/`emit.py`/`lift_nso.py`/`extract_pack_overlay.py`）。
+  - 未提交：`runtime/src/nvn_hle.c` 等运行时捕获代码仍含多轮 TEMP DEBUG 探针，需剥离后再提交；`make_dispatch.py` 的 +1000 行同样是临时调度器探针，保持未提交；`probes.json`、`zz_*.spec.mjs`、`diag-pre.js` 等诊断文件不入库。
+
+- **加载进度对象的答案（2026-11-22 19:35）——从未被创建**：
+  - 运行时读数：状态 11 时 `[0x3d1fd78]`（加载进度对象指针）= **0**（110 次采样全部 `g2=0`）；`[0x3c9f0d78]` 是我早期读错地址，正确地址为 `0x3c9fd78`（修正后下一轮复核）。`[lp]` 的写入监视因此从未安装成功（对象不存在）。
+  - 静态：`main.img` 中 `[0x3d1fd78]` 的静态值为 0；主模块/sdk/subsdk0 的升格代码中都没有对该地址的写入，重定位表也没有该地址的 RELATIVE 项 → **没有任何已链接代码创建或赋值这个进度对象**。
+  - 因果链：子状态 5 的淡入读取该对象（cbz 跳过进度计算）→ `[scene+0x8d0]+0x40` 始终停在 3（要求 6）→ `[scene+0x8c8]` 永不置 1 → 不调用 `0x1e10470` → 不切场景。结论：**加载进度对象没有任何推进者**；它应由 SDK/装载器/会话层创建并更新，而该层在本实现中未初始化（与 applet 会话、viewer 工厂、瓦片后台生产者是同一缺口）。
+
+- **进度对象复核与渲染目标格式缺口（2026-11-22 19:50）**：
+  - `[g12]` 直接写监视（0x3d1fd78 / 0x3c9fd78）：整轮只有**一次**对 `0x3c9fd78` 的写入（pc `0x1df5a84`，值 `0xb3ef5c50`，启动期）；`0x3d1fd78`（加载进度对象）**零写入、恒为 0**。确认：加载进度对象没有任何创建者/推进者，淡入门 `d800+0x40==6` 无从满足。
+  - `rtWhy` 统计（360 s）：`renderTarget` 跳过 2080 次，原因全部是**格式缺口**：`fmt3f`=R11G11B10F 1562 次、`fmt2e`=RGBA32F 518 次（不是 MSAA）。
+  - 已补映射：0x2e RGBA32F、0x2f RGBA32UI、0x30 RGBA32I、0x3e RGB10A2UI、0x3f R11G11B10F、0x40 RGB9E5F（原生 WebGPU 格式 + 行拷贝），并在可用时请求 `float32-filterable`；同时实现 MSAA 渲染目标（NVN samples≥2 → WebGPU sampleCount 4，MSAA 纹理 + resolve 到存储键纹理，pipeline/depth 采样数一致，创建失败按因计数）。
