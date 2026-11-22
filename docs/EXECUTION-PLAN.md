@@ -381,3 +381,27 @@
   - `[g12]` 直接写监视（0x3d1fd78 / 0x3c9fd78）：整轮只有**一次**对 `0x3c9fd78` 的写入（pc `0x1df5a84`，值 `0xb3ef5c50`，启动期）；`0x3d1fd78`（加载进度对象）**零写入、恒为 0**。确认：加载进度对象没有任何创建者/推进者，淡入门 `d800+0x40==6` 无从满足。
   - `rtWhy` 统计（360 s）：`renderTarget` 跳过 2080 次，原因全部是**格式缺口**：`fmt3f`=R11G11B10F 1562 次、`fmt2e`=RGBA32F 518 次（不是 MSAA）。
   - 已补映射：0x2e RGBA32F、0x2f RGBA32UI、0x30 RGBA32I、0x3e RGB10A2UI、0x3f R11G11B10F、0x40 RGB9E5F（原生 WebGPU 格式 + 行拷贝），并在可用时请求 `float32-filterable`；同时实现 MSAA 渲染目标（NVN samples≥2 → WebGPU sampleCount 4，MSAA 纹理 + resolve 到存储键纹理，pipeline/depth 采样数一致，创建失败按因计数）。
+
+- **noProgram 的根因：shader-key 环形缓冲过小（2026-11-22 19:55）**：
+  - 复核实现在 `runtime/src/nvn_hle.c`：`NVN_SHADER_KEYS 256`（每槽 64 B）。worker 每 100 ms 轮询一次，但启动/加载期新键成批出现，256 槽在两次轮询之间会被覆盖，导致部分 program 永远拿不到 vs/ps 中某一阶段的键 → `pipelineFor` 无 pipeline → `noProgram`（实测 8252 次跳过，而 manifest 真正的 miss 只有 35 个键）。
+  - 已把环形缓冲增大到 **8192**（512 KiB），worker 通过 `_nx_nvn_shader_set_cap()` 自适应；正在验证 `noProgram` 是否随之消失。另加 `lateNoProg`（frames>300 后仍 noProgram 的计数）区分“编译延迟”与“永久缺键”。
+
+- **环形缓冲验证与编译吞吐（2026-11-22 20:05）**：
+  - 256→8192 后同一 360 s 场景的 `keys` 从 **1152 涨到 2372**（programs 784→1634），证明旧环形缓冲确实在两次 100 ms 轮询之间丢键。
+  - 新的瓶颈立刻暴露：`pumpShaderQueue` 每 60 ms 只编译 **1** 个键（≈16.7/s），2372 键需要 ~142 s 且持续有新键，导致大量 program 有 vs/ps 却拿不到 pipeline（`noProgram` 25572，frames 回落到 925）。
+  - 已改为每个 tick 最多 **16 个并发**编译（`compileInFlight` 计数，异步 fetch+createShaderModule 并行），并新增 `stages` 统计（vsOnly/psOnly/both/bothNoPipe）用于区分“缺阶段”和“编译积压”。验证运行中。
+
+- **noProgram 真正根因：按 shader key 去重时漏注册 program 阶段（2026-11-22 20:15）**：
+  - 加大环形缓冲与并发编译后：`keys=2372, compiled=2290, queued=0, compileFailed=0`，`frames` 恢复到 6731、`draws=19575`；但 `noProgram` 仍有 6922（全部 late），`stages={"vsOnly":669,"psOnly":217,"both":734,"other":18,"bothNoPipe":30}`。
+  - 根因：`noteShaderKey` 先按 **shader key** 全局去重（`shaderSeen`），命中就 `return`，而同一 key 会被许多 program 复用——于是只有第一个使用该 key 的 program 记录了阶段，其余 program 永远缺 vs 或 ps，`pipelineFor` 只能报 `noProgram`。
+  - 修复：去重前先更新 `shaderPrograms.get(prog).stages[stage] = key` 并尝试建 pipeline；`shaderSeen` 只用于统计与编译去重。验证运行中。
+
+- **共享 shader key 的 pipeline 重建 + 更多格式（2026-11-22 20:25）**：
+  - 修复后同场景：`stages={"vsOnly":4,"psOnly":42,"both":2642,...}`，`noProgram` 445、`draws=25220`、`frames=6731`。剩余 `bothNoPipe=821` 的根因：共享 key 首次编译完成时只对“创建该 key 记录的那个 program”调用 `maybeBuildPipeline`，其它复用该 key 的 program 永远等不到建管线。
+  - 已加 `keyPrograms: key -> Set(prog)`：注册阶段时登记，key 编译完成时对**所有**使用者建管线。
+  - 新出现的渲染目标格式缺口已补：0x01 R8、0x03/0x04 R8UI/I、0x05 R16F、0x06 R16（unorm→half 转换，已验证 f16 位型）、0x08/0x09 R16UI/I、0x0a-0x0c R32F/UI/I、0x0d RG8、0x0f/0x10 RG8UI/I、0x11 RG16F、0x16 RG32F。验证运行中。
+
+- **缓存维护指令导致的中止与真实资源流（2026-11-22 20:10）**：
+  - 清理 worker 后的 360 s 运行在 guest 174 s 处 `ABORT: native code called abort()`；全量日志显示原因：`[nx] unsupported instruction at 0x3243d0: mrs ctr_el0`（实际 sdk VA `0x43243d0`，报错打印的是 base 相对偏移），紧接着同一函数还有 `dc civac` 自旋循环。
+  - 中止前的 `[fs]` 日志证明**装载器已经在流式读取真实资源**：`content:/UI/MapTex/MainField/MapTex3_*.sbmaptex`（地图贴图）、`Sound/Resource/M_Mt_Soil.bars` 等，说明阶梯把舞台推进到状态 11 后，UI/场景资源装载真的开始了。
+  - 修复：lifter `emit.py` 支持 `mrs ctr_el0`（Cortex-A57 值 `0x8444C004`，64 B 行）并把 `dc/ic/tlbi` 作为 no-op（wasm 内存与宿主一致，无需缓存/TLB 维护）；同时对当前生成树做了等价热补丁（`build/lift/sdk/part_0013.c`、`part_0016.c`、`part_0026.c` 共 3 处 mrs + 4 处 dc/ic），重建后 wasm 中不再有 `mrs ctr_el0`。提交 `ca6a1c9` 记录了 lifter 侧的持久修复。

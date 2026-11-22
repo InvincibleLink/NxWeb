@@ -1,25 +1,94 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>NxWeb — BOTW</title>
 <style>body{font:13px/1.5 ui-monospace,Menlo,monospace;background:#0b0d12;color:#d7dce5;margin:20px}
-.ok{color:#6ee7a8}.bad{color:#ff7b7b}pre{white-space:pre-wrap;background:#121722;padding:10px;max-height:70vh;overflow:auto}</style>
+.ok{color:#6ee7a8}.bad{color:#ff7b7b}pre{white-space:pre-wrap;background:#121722;padding:10px;max-height:70vh;overflow:auto}
+#screen{display:block;width:min(100%,1280px);aspect-ratio:16/9;background:#000;border:1px solid #232a38;border-radius:6px}
+#hud{position:relative;margin:6px 0 12px;color:#8fa2c0}</style>
 </head><body><h1>NxWeb — Breath of the Wild bring-up</h1>
+<canvas id="screen" width="1280" height="720"></canvas>
+<div id="hud">frames — waits — pc —</div>
 <div id="status">booting in worker…</div>
 <pre id="log">—</pre>
 <script type="module">
 const logs = [];
+window.__nxLogs = logs;              /* live log array for test milestones */
+const nxm = (window.__nxm = {});
+const MARK = [
+  ['[boot] entering', 'entering'],
+  ['sm: Initialize', 'smInit'],
+  ['ConnectToNamedPort', 'connect'],
+  ['[boot] nnMain reached', 'nnMain'],
+  ['[nvn] proc nvnDeviceInitialize', 'nvnInit'],
+  ['[gt] pthread_create', 'pthread'],
+  ['MapMemory dst=', 'mapMemory'],
+  ['DeviceGetInteger pname=0', 'devInt0'],
+  ['DeviceGetInteger pname=1', 'devInt1'],
+];
 const status = document.getElementById('status');
 const logel = document.getElementById('log');
-const worker = new Worker('/runtime/web/botw-worker.js', { type: 'module' });
+/* Re-rendering the whole log per message is O(n^2): at boot the guest emits
+   >100k lines and the page falls hours behind, hiding the final status. */
+let logDirty = false;setInterval(() => {
+  if (!logDirty) return;
+  logDirty = false;
+  logel.textContent = logs.slice(-500).join('\n');
+}, 500);
+const worker = new Worker('/runtime/web/botw-worker.js' + location.search, { type: 'module' });
+/* TEMP DEBUG: guest-memory needle search (shader code location). */
+const findWaiters = new Map();
+let findSeq = 0;
+window.__nxFind = (hex, max) => new Promise((res) => {
+  const id = ++findSeq;
+  findWaiters.set(id, res);
+  worker.postMessage({ type: 'find', id, hex, max });
+});
+window.__nxDump = (off, len) => new Promise((res) => {
+  const id = ++findSeq;
+  findWaiters.set(id, res);
+  worker.postMessage({ type: 'dump', id, off, len });
+});
+const hud = document.getElementById('hud');
+/* C1: hand the canvas to the worker (WebGPU swapchain lives there, next to the
+   wasm that owns the guest memory). */
+try {
+  const canvas = document.getElementById('screen');
+  const off = canvas.transferControlToOffscreen();
+  worker.postMessage({ type: 'screen', canvas: off }, [off]);
+} catch (e) {
+  console.log('offscreen canvas unavailable: ' + e);
+}
 worker.onmessage = (e) => {
   const m = e.data;
+  if (m.type === 'frames') {
+    hud.textContent = 'presents ' + (m.presents ?? '—') + ' — draws ' + (m.draws ?? '—') +
+                      ' — audren ' + m.frames + ' — waits ' + m.waits +
+                      ' — pc 0x' + (m.pc >>> 0).toString(16);
+    return;
+  }
+  if (m.type === 'shaders') {
+    window.__nxShaders = m;
+    return;
+  }
+  if (m.type === 'nvnframe') {
+    window.__nxNvn = m.nvn;
+    return;
+  }
+  if (m.type === 'find') {
+    const w = findWaiters.get(m.id);
+    if (w) { findWaiters.delete(m.id); w(m); }
+    return;
+  }
   if (m.type === 'log') {
     logs.push(m.s);
     console.log(m.s);
-    logel.textContent = logs.join('\n');
+    logDirty = true;
+    for (const [needle, key] of MARK)
+      if (!nxm[key] && m.s.includes(needle)) nxm[key] = true;
     return;
   }
   if (m.type === 'done') {
-    window.__botw = { rc: m.rc, status: m.status, error: m.error, logs: m.logs || logs };
+    window.__botw = { rc: m.rc, status: m.status, error: m.error, logs: m.logs || logs,
+                      frames: m.frames, waits: m.waits, shaders: m.shaders };
     status.textContent = m.error ? 'ERROR: ' + m.error.split('\n')[0] : ('rc=' + m.rc + ' ' + (m.status || ''));
     status.className = m.error ? 'bad' : 'ok';
     window.__botwDone = true;

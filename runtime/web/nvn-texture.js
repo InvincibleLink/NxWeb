@@ -63,6 +63,21 @@ export function formatBinding(format) {
     case 0x3e: return { kind: 'copy', wgsl: 'rgb10a2uint' };
     case 0x3f: return { kind: 'copy', wgsl: 'rg11b10ufloat' };
     case 0x40: return { kind: 'copy', wgsl: 'rgb9e5ufloat' };
+    case 0x01: return { kind: 'copy', wgsl: 'r8unorm' };
+    case 0x03: return { kind: 'copy', wgsl: 'r8uint' };
+    case 0x04: return { kind: 'copy', wgsl: 'r8sint' };
+    case 0x05: return { kind: 'copy', wgsl: 'r16float' };
+    case 0x06: return { kind: 'r16', wgsl: 'r16float' };   /* unorm -> half */
+    case 0x08: return { kind: 'copy', wgsl: 'r16uint' };
+    case 0x09: return { kind: 'copy', wgsl: 'r16sint' };
+    case 0x0a: return { kind: 'copy', wgsl: 'r32float' };
+    case 0x0b: return { kind: 'copy', wgsl: 'r32uint' };
+    case 0x0c: return { kind: 'copy', wgsl: 'r32sint' };
+    case 0x0d: return { kind: 'copy', wgsl: 'rg8unorm' };
+    case 0x0f: return { kind: 'copy', wgsl: 'rg8uint' };
+    case 0x10: return { kind: 'copy', wgsl: 'rg8sint' };
+    case 0x11: return { kind: 'copy', wgsl: 'rg16float' };
+    case 0x16: return { kind: 'copy', wgsl: 'rg32float' };
     case 0x2e: return { kind: 'copy', wgsl: 'rgba32float' };
     case 0x2f: return { kind: 'copy', wgsl: 'rgba32uint' };
     case 0x30: return { kind: 'copy', wgsl: 'rgba32sint' };
@@ -279,6 +294,22 @@ export function deswizzleLevel(desc, layout, level, layer, heap, hostBase, dst, 
 
 /* Convert one linear source row to the WebGPU binding's row layout. `w` is the
    row width in texels (blocks for compressed formats). */
+/* float32 -> IEEE half bits (round to nearest, no denormal rounding tricks). */
+function f16bits(v) {
+  if (v <= 0) return 0;
+  if (v >= 1) return 0x3c00;
+  const s = v < 0 ? 0x8000 : 0;
+  v = Math.abs(v);
+  let e = Math.floor(Math.log2(v));
+  let m = v / Math.pow(2, e) - 1;
+  let exp = e + 15;
+  if (exp <= 0) return s;
+  let man = Math.round(m * 1024);
+  if (man === 1024) { man = 0; exp++; }
+  if (exp >= 31) return s | 0x7bff;
+  return s | (exp << 10) | man;
+}
+
 function convertRow(kind, src, srcOff, w, dst, dstOff, littleEndian) {
   const dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
   switch (kind) {
@@ -340,6 +371,14 @@ function convertRow(kind, src, srcOff, w, dst, dstOff, littleEndian) {
     case 'rgba16f':
       dst.set(src.subarray(srcOff, srcOff + w * 8), dstOff);
       return w * 8;
+    case 'r16': {
+      const out = new DataView(dst.buffer, dst.byteOffset, dst.byteLength);
+      for (let i = 0; i < w; i++) {
+        const v = dv.getUint16(srcOff + i * 2, littleEndian) / 65535;
+        out.setUint16(dstOff + i * 2, f16bits(v), littleEndian);
+      }
+      return w * 2;
+    }
     default:
       return 0;
   }
@@ -391,8 +430,8 @@ export function decodeTexture(desc, layout, heap, hostBase) {
     /* Compressed textures need 256-aligned rows for writeTexture. */
     const pitch = fb.block ? Math.ceil(g.rowBytes / 256) * 256 : g.rowBytes;
     const texels = g.rowBytes / bytesPerTexel;
-    const outRow = (fb.kind === 'raw' || fb.kind === 'copy' || fb.kind === 'rgba16f')
-      ? pitch : texels * 4;
+    const outRow = (fb.kind === 'raw' || fb.kind === 'copy' || fb.kind === 'rgba16f' ||
+                    fb.kind === 'r16') ? pitch : texels * 4;
     const planes = [];
     /* A 3D level is one contiguous plane of `slices` slices; array layers are
        independent planes uploaded at their own array index. */

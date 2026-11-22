@@ -1,9 +1,710 @@
 // Runs the wasm game in a Web Worker so synchronous Range reads (XHR) and
 // Atomics.wait are legal, and the page stays responsive. The guest boots on its
 // own thread so this worker can report progress while it runs.
+import { createPipeline } from './gpu-shader.js';
+import { NvnReplayer } from './nvn-replay.js';
+/* How long the guest may run before the worker reports `done`. The page
+   forwards its query string to this worker, so `botw.html?limit=600000` turns
+   a soak run into a ten-minute one; the default suits the short bring-up
+   specs. */
+const RUN_LIMIT_MS = (() => {
+  try {
+    const v = Number(new URL(self.location.href).searchParams.get('limit'));
+    return Number.isFinite(v) && v > 0 ? v : 150000;
+  } catch { return 150000; }
+})();
 let logs = [];
 function post(type, extra) { postMessage({ type, ...extra }); }
-function push(s) { const t = String(s); logs.push(t); if (logs.length > 6000) logs.shift(); post('log', { s: t }); }
+function push(s) { const t = String(s); logs.push(t); if (logs.length > 400000) logs.shift(); post('log', { s: t }); }
+
+/* ---------- C1: WebGPU swapchain in the worker ----------
+   The page transfers an OffscreenCanvas here. The first MVP is a clear+present
+   loop whose animation phase is driven by the guest's audio-frame counter, so a
+   visible canvas proves the present path end to end. NVN draw translation
+   (Phase C2) will replace the test shader. */
+let screenCanvas = null;
+let nxModule = null;
+let gpu = null;               /* { device, ctx, pipeline, ubo, format } */
+let gpuFailed = false;
+let nvnReplay = null;         /* NvnReplayer: captured NVN draws -> WebGPU */
+
+async function setupGpu() {
+  if (gpu || gpuFailed || !screenCanvas) return;
+  try {
+    if (!navigator.gpu) { throw new Error('navigator.gpu unavailable'); }
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) throw new Error('no WebGPU adapter');
+    /* BC1/3/4/5/6H/7 textures are uploaded in their compressed form. */
+    const requiredFeatures = [];
+    if (adapter.features.has('texture-compression-bc'))
+      requiredFeatures.push('texture-compression-bc');
+    /* HDR targets are RGBA32F; filtering them needs this optional feature. */
+    if (adapter.features.has('float32-filterable'))
+      requiredFeatures.push('float32-filterable');
+    const device = await adapter.requestDevice({ requiredFeatures });
+    device.lost.then((info) => push('webgpu device lost: ' + info.message));
+    const ctx = screenCanvas.getContext('webgpu');
+    const format = navigator.gpu.getPreferredCanvasFormat();
+    ctx.configure({ device, format, alphaMode: 'opaque' });
+    const module = device.createShaderModule({
+      code: `
+        struct U { phase: f32, frames: f32, waits: f32, pad: f32 };
+        @group(0) @binding(0) var<uniform> u: U;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+          var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+          return vec4f(p[i], 0.0, 1.0);
+        }
+        @fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+          let uv = pos.xy / vec2f(1280.0, 720.0);
+          let sweep = smoothstep(0.08, 0.0, abs(uv.x - fract(u.phase * 0.25)));
+          let grid = step(0.982, fract(uv.x * 32.0)) + step(0.984, fract(uv.y * 18.0));
+          let a = 0.12 * sweep + 0.06 * min(grid, 1.0);
+          return vec4f(1.0, 1.0, 1.0, a);
+        }` });
+    const pipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs' },
+      fragment: {
+        module, entryPoint: 'fs',
+        targets: [{
+          format,
+          blend: {
+            color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+          },
+        }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+    const ubo = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const bind = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: ubo } }],
+    });
+    gpu = { device, ctx, pipeline, ubo, bind, format,
+            canvasW: screenCanvas.width, canvasH: screenCanvas.height };
+    push('webgpu: adapter ready (' + format + ')');
+    nvnReplay = new NvnReplayer({
+      getModule: () => nxModule,
+      getGpu: () => gpu,
+      getManifest: () => shaderManifest,
+      programs: shaderPrograms,
+      pipelines: programPipelines,
+      compiled: shaderCompiled,
+      push,
+    });
+    setInterval(renderFrame, 16);
+  } catch (e) {
+    gpuFailed = true;
+    push('webgpu setup failed: ' + (e && e.message || e));
+  }
+}
+
+function lastClear() {
+  if (!nxModule || typeof nxModule._nx_nvn_last_clear_rgba !== 'function') return null;
+  const clears = (typeof nxModule._nx_nvn_clears === 'function') ? Number(nxModule._nx_nvn_clears()) : 1;
+  if (!clears) return null;
+  const v = nxModule._nx_nvn_last_clear_rgba() >>> 0;
+  return [ (v & 0xff) / 255, ((v >>> 8) & 0xff) / 255,
+           ((v >>> 16) & 0xff) / 255, ((v >>> 24) & 0xff) / 255 ];
+}
+
+function renderFrame() {
+  if (!gpu) return;
+  const clear = lastClear() || [0.01, 0.02, 0.04, 1];
+  /* Once the guest submits real draws, the placeholder sweep steps aside: each
+     tick replays the packets captured since the last one. */
+  if (nvnReplay) {
+    try { scanDraws(); } catch (e) { /* keep the loop alive */ }
+    if (!nvnReplay.busy && nvnReplay.pending.length) {
+      const batch = nvnReplay.pending.splice(0, nvnReplay.maxDraws);
+      nvnReplay.render(batch, clear).catch(() => {});
+      return;
+    }
+    if (nvnReplay.frames > 0) return;   /* keep the last replayed frame */
+  }
+  try {
+    const frames = nxModule ? Number(nxModule._nx_frames()) : 0;
+    const waits = nxModule ? Number(nxModule._nx_frame_waits()) : 0;
+    const presents = (nxModule && typeof nxModule._nx_nvn_presents === 'function')
+      ? Number(nxModule._nx_nvn_presents()) : 0;
+    /* Drift the sweep with real presents once the NVN HLE reports them. */
+    const phase = ((presents ? presents : frames) % 600) / 100.0;
+    gpu.device.queue.writeBuffer(gpu.ubo, 0,
+      new Float32Array([phase, frames, waits, presents]));
+    const clearValue = { r: clear[0], g: clear[1], b: clear[2], a: 1 };
+    const enc = gpu.device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: gpu.ctx.getCurrentTexture().createView(),
+        clearValue,
+        loadOp: 'clear', storeOp: 'store',
+      }],
+    });
+    pass.setPipeline(gpu.pipeline);
+    pass.setBindGroup(0, gpu.bind);
+    pass.draw(3);
+    pass.end();
+    gpu.device.queue.submit([enc.finish()]);
+  } catch (e) {
+    gpu = null; gpuFailed = true;
+    push('webgpu render failed: ' + (e && e.message || e));
+  }
+}
+
+/* ---------- C2: resolve captured shader keys against the offline cache ----------
+   nvnProgramSetShaders hashes (control[:key_len] || code[:code_len]) into
+   NvnShaderKey records (48 B: prog u64, stage u32, seq u32, key[32]) and
+   publishes them with a release store. The worker scans the ring, names each
+   key with the prebuilt WGSL manifest, and creates the shader module. A key
+   absent from the manifest is reported and its draw will be skipped. */
+const STAGE_NAMES = ['vs', 'ps', 'gs', 'tesc', 'tese', 'cs'];
+let shaderManifest = null;
+let shaderManifestError = null;
+let shaderSeqHigh = 0;
+const shaderSeen = new Map();       /* key hex -> record (first sighting) */
+const shaderPrograms = new Map();   /* prog handle -> {vs, ps, ...} keys */
+const keyPrograms = new Map();      /* shader key -> Set(prog) that use it */
+const shaderCompiled = new Map();   /* key hex -> { module, code, stage } */
+const programPipelines = new Map(); /* prog -> { pipeline, vs, ps } */
+const shaderQueue = [];
+const shaderStats = { keys: 0, hits: 0, misses: 0, compiled: 0,
+                      compileFailed: 0, queued: 0, pipelines: 0,
+                      pipelineFailed: 0, errors: [], pipelineErrors: [] };
+
+async function loadShaderManifest() {
+  try {
+    const r = await fetch('/build/shader-cache/manifest.json');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    shaderManifest = await r.json();
+    const n = shaderManifest && shaderManifest.shaders
+      ? Object.keys(shaderManifest.shaders).length : 0;
+    push('shader-cache: manifest ' + n + ' shaders');
+  } catch (e) {
+    shaderManifestError = String((e && e.message) || e);
+    push('shader-cache: manifest unavailable: ' + shaderManifestError);
+  }
+}
+
+function readKeyHex(heap, off) {
+  let s = '';
+  for (let i = 0; i < 32; i++) s += (heap[off + i] < 16 ? '0' : '') + heap[off + i].toString(16);
+  return s;
+}
+
+function noteShaderKey(key, stage, prog, control, code) {
+  const stageName = STAGE_NAMES[stage] || ('stage' + stage);
+  /* The same shader key is shared by many programs, so the program's stage
+     map must be updated for every record, not only the first time the key is
+     seen; otherwise most programs never get both stages and their draws are
+     skipped as noProgram. */
+  if (prog) {
+    let p = shaderPrograms.get(prog);
+    if (!p) { p = { prog, stages: {} }; shaderPrograms.set(prog, p); }
+    if (p.stages[stageName] !== key) {
+      p.stages[stageName] = key;
+      let list = keyPrograms.get(key);
+      if (!list) keyPrograms.set(key, list = new Set());
+      list.add(prog);
+      maybeBuildPipeline(prog);
+    }
+  }
+  const prev = shaderSeen.get(key);
+  if (prev) { prev.sets++; return; }
+  const rec = { key, stage, stageName, prog, control, code,
+                sets: 1, entry: null, module: null };
+  shaderSeen.set(key, rec);
+  shaderStats.keys++;
+  const entry = shaderManifest && shaderManifest.shaders
+    ? shaderManifest.shaders[key] : undefined;
+  if (!entry) {
+    shaderStats.misses++;
+    if (shaderStats.misses <= 8)
+      push('shader-cache: miss ' + rec.stageName + ' ' + key.slice(0, 16));
+    return;
+  }
+  shaderStats.hits++;
+  rec.entry = entry;
+  if (entry.stage !== rec.stageName)
+    push('shader-cache: stage mismatch ' + key.slice(0, 16) +
+         ' record=' + rec.stageName + ' manifest=' + entry.stage);
+  shaderQueue.push(rec);
+  shaderStats.queued = shaderQueue.length;
+  maybeBuildPipeline(prog);
+}
+
+function scanShaderRing() {
+  if (!nxModule || !shaderManifest) return;
+  const heap = nxModule.HEAPU8;
+  if (!heap) return;                       /* needs -sEXPORTED_RUNTIME_METHODS=HEAPU8 */
+  const addr = Number(nxModule._nx_nvn_shader_set_addr());
+  const cap = Number(nxModule._nx_nvn_shader_set_cap());
+  if (!addr || !cap) return;
+  for (let i = 0; i < cap; i++) {
+    const off = addr + i * 64;
+    const seq = (heap[off + 12] | (heap[off + 13] << 8) |
+                 (heap[off + 14] << 16) | (heap[off + 15] << 24)) >>> 0;
+    if (!seq || seq <= shaderSeqHigh) continue;
+    const stage = (heap[off + 8] | (heap[off + 9] << 8) |
+                   (heap[off + 10] << 16) | (heap[off + 11] << 24)) >>> 0;
+    const prog = (heap[off] | (heap[off + 1] << 8) | (heap[off + 2] << 16) |
+                  (heap[off + 3] << 24)) >>> 0 +
+                 (heap[off + 4] | (heap[off + 5] << 8) | (heap[off + 6] << 16) |
+                  (heap[off + 7] << 24)) * 4294967296;
+    const key = readKeyHex(heap, off + 16);
+    /* The publish protocol is a release store on seq; re-reading it detects a
+       slot overwritten while the key was being copied (only possible after a
+       full ring wrap between polls). */
+    const again = (heap[off + 12] | (heap[off + 13] << 8) |
+                   (heap[off + 14] << 16) | (heap[off + 15] << 24)) >>> 0;
+    if (again !== seq) continue;
+    shaderSeqHigh = seq;
+    const control = (heap[off + 48] | (heap[off + 49] << 8) | (heap[off + 50] << 16) |
+                     (heap[off + 51] << 24)) >>> 0 +
+                    (heap[off + 52] | (heap[off + 53] << 8) | (heap[off + 54] << 16) |
+                     (heap[off + 55] << 24)) * 4294967296;
+    const code = (heap[off + 56] | (heap[off + 57] << 8) | (heap[off + 58] << 16) |
+                  (heap[off + 59] << 24)) >>> 0 +
+                 (heap[off + 60] | (heap[off + 61] << 8) | (heap[off + 62] << 16) |
+                  (heap[off + 63] << 24)) * 4294967296;
+    noteShaderKey(key, stage, prog, control, code);
+  }
+}
+
+/* C2: once both stages of one program are compiled, link them into a pipeline.
+   The offline translation normalises bindings per stage, so createPipeline
+   shifts the fragment module's bindings past the vertex ones. */
+async function maybeBuildPipeline(prog) {
+  if (!gpu || programPipelines.has(prog)) return;
+  const p = shaderPrograms.get(prog);
+  if (!p) return;
+  const vk = p.stages.vs, pk = p.stages.ps;
+  if (!vk || !pk) return;
+  const vs = shaderCompiled.get(vk), ps = shaderCompiled.get(pk);
+  if (!vs || !ps) return;
+  try {
+    const r = await createPipeline(gpu.device,
+      { code: vs.code, label: 'vs:' + vk.slice(0, 8) },
+      { code: ps.code, label: 'ps:' + pk.slice(0, 8) },
+      { format: gpu.format, topology: 'triangle-list' });
+    programPipelines.set(prog, { ...r, vs: vk, ps: pk });
+    shaderStats.pipelines++;
+  } catch (e) {
+    programPipelines.set(prog, { error: String((e && e.message) || e) });
+    shaderStats.pipelineFailed++;
+    if (shaderStats.pipelineErrors.length < 8) {
+      const s = 'shader-cache: pipeline failed vs=' + vk.slice(0, 8) +
+                ' ps=' + pk.slice(0, 8) + ': ' + ((e && e.message) || e);
+      shaderStats.pipelineErrors.push(s);
+      push(s);
+    }
+  }
+}
+
+let compileInFlight = 0;
+function pumpShaderQueue() {
+  if (!gpu) return;
+  while (compileInFlight < 16 && shaderQueue.length) {
+    const rec = shaderQueue.shift();
+    shaderStats.queued = shaderQueue.length;
+    if (shaderCompiled.has(rec.key)) { maybeBuildPipeline(rec.prog); continue; }
+    compileInFlight++;
+    const url = '/build/shader-cache/' + rec.entry.wgsl;
+    fetch(url)
+      .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then((code) => {
+        const mod = gpu.device.createShaderModule({ code, label: rec.key.slice(0, 16) });
+        return mod.getCompilationInfo().then((info) => {
+          const errs = info.messages.filter((m) => m.type === 'error');
+          if (errs.length)
+            throw new Error(errs.map((m) => m.lineNum + ':' + m.linePos + ' ' + m.message).join('; '));
+          shaderCompiled.set(rec.key, { module: mod, code, stage: rec.stageName });
+          rec.module = mod;
+          shaderStats.compiled++;
+          const users = keyPrograms.get(rec.key);
+          if (users) for (const prog of users) maybeBuildPipeline(prog);
+          else maybeBuildPipeline(rec.prog);
+        });
+      })
+      .catch((e) => {
+        shaderStats.compileFailed++;
+        if (shaderStats.errors.length < 8) {
+          const s = 'shader-cache: compile failed ' + rec.stageName + ' ' +
+                    rec.key.slice(0, 16) + ': ' + ((e && e.message) || e);
+          shaderStats.errors.push(s);
+          push(s);
+        }
+      })
+      .finally(() => { compileInFlight--; });
+  }
+}
+
+/* ---------- C1: draw packet ring ----------
+   One packet per NVN draw, published with the command-buffer state that was
+   live at submission (program, vertex arrays/streams/buffers, uniforms,
+   textures, viewport/scissor, render targets). Layout mirrors NvnDrawPacket in
+   runtime/src/nvn_hle.c; the wasm size export guards against drift. */
+const NVN_DRAW_SIZE = 1784;
+const NVN_DRAW_SAMPLE_MAX = 32;
+let drawSeen = 0;
+let drawLayout = null;
+const drawStats = { total: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
+                    withUb: 0, withTex: 0, withColor: 0, withDepth: 0 };
+let drawSamples = [];
+const drawSampleRoom = { all: 8, prog: 8, vb: 8, va: 8 };
+
+function drawSnapshot() {
+  return { seen: drawSeen, samples: drawSamples,
+           layout: drawLayout, stats: { ...drawStats } };
+}
+
+function scanDraws() {
+  if (!nxModule || typeof nxModule._nx_nvn_draw_count !== 'function') return;
+  const heap = nxModule.HEAPU8;
+  if (!heap) return;
+  const total = Number(nxModule._nx_nvn_draw_count()) >>> 0;
+  const addr = Number(nxModule._nx_nvn_draw_addr()) >>> 0;
+  const size = Number(nxModule._nx_nvn_draw_size()) >>> 0;
+  const slots = Number(nxModule._nx_nvn_draw_slots()) >>> 0;
+  drawLayout = { size, slots, addr: !!addr };
+  if (!total || !addr || !slots || size < NVN_DRAW_SIZE) return;
+  if (total - drawSeen > slots) drawSeen = total - slots;      /* host fell behind */
+  const dv = new DataView(heap.buffer);
+  const at = addr;                                            /* heap address of slot 0 */
+  const u64 = (o) => dv.getUint32(o, true) + dv.getUint32(o + 4, true) * 4294967296;
+  for (let i = drawSeen; i < total; i++) {
+    const p = at + (i % slots) * size;
+    const seq = dv.getUint32(p, true);
+    if (!seq) continue;
+    /* Scalar header first, then re-check the sequence after the body: the
+       publish is a release store, so a stable seq means the copy is complete. */
+    const indexed = dv.getUint32(p + 4, true);
+    const prim = dv.getUint32(p + 8, true);
+    const itype = dv.getUint32(p + 12, true);
+    const count = dv.getUint32(p + 16, true);
+    const instances = dv.getUint32(p + 20, true);
+    const first = dv.getUint32(p + 24, true);
+    /* These are guest virtual addresses, reported raw for now; the replay
+       layer maps them through the NVN memory window later. */
+    const cb = u64(p + 32), prog = u64(p + 40), indexAddr = u64(p + 48);
+    const nva = Math.min(dv.getUint32(p + 56, true), 16);
+    const nvs = Math.min(dv.getUint32(p + 60, true), 16);
+    const nvb = Math.min(dv.getUint32(p + 64, true), 16);
+    const ncolor = Math.min(dv.getUint32(p + 68, true), 8);
+    const pkt = { seq, slot: i % slots, indexed, prim, itype, count, instances, first,
+                  cb, prog, indexAddr, nva, nvs, nvb, ncolor,
+                  va: [], vs: [], vb: [], ub: [], tex: [],
+                  color: 0, depth: 0, vp: [], dr: [], sc: [] };
+    for (let k = 0; k < nva; k++) pkt.va.push(dv.getUint32(p + 72 + k * 4, true));
+    for (let k = 0; k < nvs; k++) pkt.vs.push(u64(p + 136 + k * 8));
+    for (let k = 0; k < nvb; k++) {
+      pkt.vb.push({ addr: u64(p + 264 + k * 8), size: u64(p + 392 + k * 8) });
+    }
+    for (let s = 0; s < 6; s++) for (let k = 0; k < 4; k++) {
+      const a = u64(p + 520 + (s * 4 + k) * 8), n = u64(p + 712 + (s * 4 + k) * 8);
+      if (a || n) pkt.ub.push({ stage: s, idx: k, addr: a, size: n });
+    }
+    let ntex = 0;
+    const snapOK = size >= NVN_DRAW_SIZE + 6 * 16 * 4;
+    for (let s = 0; s < 6; s++) for (let k = 0; k < 16; k++) {
+      const h = u64(p + 904 + (s * 16 + k) * 8);
+      const sn = snapOK ? dv.getUint32(p + NVN_DRAW_SIZE + (s * 16 + k) * 4, true) : 0;
+      if (h) { if (ntex < 8) pkt.tex.push({ stage: s, idx: k, handle: h, serial: sn }); ntex++; }
+    }
+    pkt.rtsnap = [];
+    pkt.depthsnap = 0;
+    if (size >= NVN_DRAW_SIZE + 6 * 16 * 4 + 8 * 4 + 4) {
+      for (let k = 0; k < ncolor; k++)
+        pkt.rtsnap.push(dv.getUint32(p + NVN_DRAW_SIZE + 384 + k * 4, true));
+      pkt.depthsnap = dv.getUint32(p + NVN_DRAW_SIZE + 384 + 32, true);
+      pkt.frame = size >= NVN_DRAW_SIZE + 384 + 36 + 4
+        ? dv.getUint32(p + NVN_DRAW_SIZE + 384 + 36, true) : 0;
+    }
+    pkt.colorIds = [];
+    for (let k = 0; k < ncolor; k++) {
+      const c = u64(p + 1672 + k * 8);
+      if (c) { pkt.color++; if (pkt.colorIds.length < 8) pkt.colorIds.push(c); }
+    }
+    pkt.depth = u64(p + 1736);
+    for (let k = 0; k < 4; k++) pkt.vp.push(dv.getFloat32(p + 1744 + k * 4, true));
+    for (let k = 0; k < 2; k++) pkt.dr.push(dv.getFloat32(p + 1760 + k * 4, true));
+    for (let k = 0; k < 4; k++) pkt.sc.push(dv.getInt32(p + 1768 + k * 4, true));
+    if (dv.getUint32(p, true) !== seq) continue;              /* overwritten mid-read */
+    drawSeen = i + 1;
+    drawStats.total++;
+    if (indexed) drawStats.indexed++; else drawStats.arrays++;
+    if (prog) drawStats.withProg++;
+    if (nvb || pkt.vb.some((v) => v.addr || v.size)) drawStats.withVb++;
+    if (pkt.ub.length) drawStats.withUb++;
+    if (ntex) drawStats.withTex++;
+    if (pkt.color) drawStats.withColor++;
+    if (pkt.depth) drawStats.withDepth++;
+    /* Hand drawable packets to the WebGPU replay path. Packets without a bound
+       program are loading-time command buffers; they have no geometry. */
+    if (prog && count && nvnReplay) nvnReplay.enqueue(pkt);
+    const tag = (prog && drawSampleRoom.prog > 0) ? 'prog'
+              : (pkt.vb.length && drawSampleRoom.vb > 0) ? 'vb'
+              : (pkt.va.length && drawSampleRoom.va > 0) ? 'va'
+              : (drawSampleRoom.all > 0) ? 'all' : null;
+    if (tag && drawSamples.length < NVN_DRAW_SAMPLE_MAX) {
+      drawSampleRoom[tag]--;
+      drawSamples.push({ tag, ...pkt });
+      if (drawSamples.length === 1)
+        push('nvd: first packet seq=' + seq + ' prog=0x' + prog.toString(16) +
+             ' va=' + nva + ' vb=' + nvb + ' ub=' + pkt.ub.length +
+             ' tex=' + ntex + ' indexed=' + indexed + ' count=' + count);
+    }
+  }
+}
+
+function texStat(name) {
+  const f = nxModule && nxModule[name];
+  return typeof f === 'function' ? Number(f()) >>> 0 : -1;
+}
+
+/* Full history of registrations with small ids (the boot/UI textures). */
+function texRegHistory() {
+  const m = nxModule;
+  if (!m || typeof m._nx_nvn_tex_small_addr !== 'function') return null;
+  const addr = Number(m._nx_nvn_tex_small_addr()) >>> 0;
+  const count = Number(m._nx_nvn_tex_small_count()) >>> 0;
+  const size = Number(m._nx_nvn_tex_small_size()) >>> 0;
+  const cap = Number(m._nx_nvn_tex_small_cap()) >>> 0;
+  if (!addr || !count || !size || size < 20) return { count, small: [] };
+  const n = Math.min(count, cap);
+  const u = new Uint32Array(m.HEAPU8.buffer, addr, (cap * size) / 4);
+  const small = new Map();
+  for (let i = 0; i < n; i++) {
+    const o = (((count - n + i) % cap) * size) / 4;   /* chronological order */
+    const id = u[o + 1];
+    small.set(id, { seq: u[o], has: u[o + 2], fmt: u[o + 3], w: u[o + 4], h: u[o + 5],
+                    tgt: u[o + 6], levels: u[o + 7], tex: u[o + 8],
+                    pool: u[o + 10], off: u[o + 12], storage: u[o + 14] });
+  }
+  return { count, small: [...small.entries()].slice(0, 12), probe: texProbe() };
+}
+
+/* Initialize history: entries whose builder lacked format/dims, plus any
+   RGB10A2 initializations (the swapchain format). */
+function initHistory() {
+  const m = nxModule;
+  if (!m || typeof m._nx_nvn_init_log_addr !== 'function') return null;
+  const addr = Number(m._nx_nvn_init_log_addr()) >>> 0;
+  const count = Number(m._nx_nvn_init_log_count()) >>> 0;
+  const size = Number(m._nx_nvn_init_log_size()) >>> 0;
+  const cap = Number(m._nx_nvn_init_log_cap()) >>> 0;
+  if (!addr || !count || !size) return { count };
+  const n = Math.min(count, cap);
+  const u = new Uint32Array(m.HEAPU8.buffer, addr, (cap * size) / 4);
+  const bad = [], win = [], tgt = [];
+  for (let i = 0; i < n; i++) {
+    const o = (((count - n + i) % cap) * size) / 4;
+    const e = { seq: u[o], st: u[o + 1], fmt: u[o + 2], w: u[o + 3], h: u[o + 4],
+                d: u[o + 5], tgt: u[o + 6], lv: u[o + 7],
+                pool: u[o + 8], off: u[o + 10], tex: u[o + 12], builder: u[o + 14] };
+    if (e.st !== 1) { if (bad.length < 8) bad.push(e); }
+    else if (e.fmt === 0x3d) { if (win.length < 8) win.push(e); }
+    if ((e.tex === 0x9efe118 || e.tex === 0x9efe150) && tgt.length < 8) tgt.push(e);
+  }
+  return { count, bad, win, tgt };
+}
+
+/* Registry state for the ids the loading screens bind (0x200 = the first
+   combined texture|sampler handle): status, has_state, format, dimensions. */
+function texProbe() {
+  const m = nxModule;
+  if (!m || typeof m._nx_nvn_tex_desc !== 'function') return null;
+  const sc = Number(m._nx_nvn_tex_scratch()) >>> 0;
+  if (!sc) return null;
+  const ids = [0x200, 0x201, 1, 2, 0x100, 0x300];
+  const w = new Uint32Array(m.HEAPU8.buffer, sc, 24);
+  const out = [];
+  for (const id of ids) {
+    const ok = m._nx_nvn_tex_desc(id, 0);
+    out.push({ id, ok: !!ok, st: w[22], has: w[2], fmt: w[4], w: w[6], h: w[7],
+               tgt: w[5], lv: w[9], tex: w[23] >>> 0, storage: w[0] >>> 0 });
+  }
+  return out;
+}
+
+function stageStats() {
+  let vsOnly = 0, psOnly = 0, both = 0, other = 0, bothNoPipe = 0;
+  for (const p of shaderPrograms.values()) {
+    const hasVs = !!p.stages.vs, hasPs = !!p.stages.ps;
+    if (hasVs && hasPs) {
+      both++;
+      if (!programPipelines.has(p.prog)) bothNoPipe++;
+    } else if (hasVs) vsOnly++;
+    else if (hasPs) psOnly++;
+    else other++;
+  }
+  return { vsOnly, psOnly, both, other, bothNoPipe };
+}
+
+function shaderSnapshot() {
+  return { keys: shaderStats.keys, stages: stageStats(), hits: shaderStats.hits,
+           misses: shaderStats.misses, compiled: shaderStats.compiled,
+           compileFailed: shaderStats.compileFailed,
+           pipelines: shaderStats.pipelines,
+           pipelineFailed: shaderStats.pipelineFailed,
+           pipelineErrors: shaderStats.pipelineErrors,
+           programs: shaderPrograms.size,
+           queued: shaderQueue.length, manifest: !!shaderManifest,
+           manifestError: shaderManifestError, errors: shaderStats.errors,
+           records: [...shaderSeen.values()].map((r) => ({ key: r.key, stage: r.stage,
+             stageName: r.stageName, prog: r.prog, control: r.control, code: r.code,
+             hit: !!r.entry })),
+           draws: drawSnapshot(),
+           replay: nvnReplay ? { frames: nvnReplay.frames, draws: nvnReplay.draws,
+                                 skipped: nvnReplay.skipped, reasons: nvnReplay.reasons,
+                                 pending: nvnReplay.pending.length,
+                                 cached: nvnReplay.pipeCache.size,
+                                 textures: nvnReplay.texUploaded,
+                                 textureSkips: nvnReplay.texSkipped,
+                                 textureCache: nvnReplay.texCache.size,
+                                 texRegs: texStat('_nx_nvn_tex_regs'),
+                                 texBinds: texStat('_nx_nvn_tex_binds'),
+                                 texBindsNz: texStat('_nx_nvn_tex_binds_nz'),
+                                 texInitOk: texStat('_nx_nvn_tex_init_ok'),
+                                 texInitMissing: texStat('_nx_nvn_tex_init_missing'),
+                                 texInitNoDims: texStat('_nx_nvn_tex_init_nodims'),
+                                 rtCreated: nvnReplay.rtCreated || 0,
+                                 texWrites: nvnReplay.writesSeen || 0,
+                                 texWritesApplied: nvnReplay.writesApplied || 0,
+                                 texWritten: nvnReplay.texWritten || 0,
+                                 texRefreshed: nvnReplay.texRefreshed || 0,
+                                 texCopies: nvnReplay.copiesSeen || 0,
+                                 texCopiesApplied: nvnReplay.copiesApplied || 0,
+                                 rtFail: nvnReplay.rtFail || 0,
+                                 rtWhy: nvnReplay.rtWhy || {},
+                                 lateNoProg: nvnReplay.lateNoProg || 0,
+                                 blits: nvnReplay.blits || 0,
+                                 texHistory: texRegHistory(),
+                                 initHistory: initHistory(),
+                                 last: (nvnReplay.stats && nvnReplay.stats.last) || null } : null };
+}
+
+/* ---------- C1: raw NVN call trace ----------
+   Every NVN bootstrap entry lands in g_trace (seq, proc index, x0..x5). The
+   procedure table carries the names. A frame is the slice between two present
+   entries; this summarises one early frame so the replay state list is driven
+   by what the guest actually calls. */
+const NVN_TRACE_REC = 56;
+let nvnTraceSeen = 0;
+let nvnTraceInfo = null;
+let nvnFrameNo = 0;
+let nvnCallList = [];
+const nvnFrames = [];
+const nvnFrame = { calls: 0, hist: {}, draws: [], binds: {}, textures: [] };
+
+function procName(heap, procBase, procSize, idx) {
+  const off = procBase + idx * procSize;
+  let s = '';
+  for (let i = 0; i < 72 && heap[off + i]; i++) s += String.fromCharCode(heap[off + i]);
+  return s;
+}
+
+function shortName(n) { return n.replace(/^nvn/, ''); }
+
+function scanNvnTrace() {
+  if (!nxModule || typeof nxModule._nx_nvn_trace_count !== 'function') return;
+  const heap = nxModule.HEAPU8;
+  if (!heap) return;
+  const cap = Number(nxModule._nx_nvn_trace_cap());
+  const addr = Number(nxModule._nx_nvn_trace_addr());
+  const procBase = Number(nxModule._nx_nvn_proc_addr());
+  const procSize = Number(nxModule._nx_nvn_proc_size());
+  const total = Number(nxModule._nx_nvn_trace_count());
+  if (!cap || !addr || !total) return;
+  if (total - nvnTraceSeen > cap) nvnTraceSeen = total - cap;   /* host fell behind */
+  for (let i = nvnTraceSeen; i < total; i++) {
+    const off = addr + (i % cap) * NVN_TRACE_REC;
+    const seq = (heap[off] | (heap[off + 1] << 8) | (heap[off + 2] << 16) | (heap[off + 3] << 24)) >>> 0;
+    if (!seq) continue;
+    const proc = (heap[off + 4] | (heap[off + 5] << 8) | (heap[off + 6] << 16) | (heap[off + 7] << 24)) >>> 0;
+    const x = [];
+    for (let k = 0; k < 6; k++) {
+      const o = off + 8 + k * 8;
+      x.push((heap[o] | (heap[o + 1] << 8) | (heap[o + 2] << 16) | (heap[o + 3] << 24)) >>> 0 +
+             (heap[o + 4] | (heap[o + 5] << 8) | (heap[o + 6] << 16) | (heap[o + 7] << 24)) * 4294967296);
+    }
+    const again = (heap[off] | (heap[off + 1] << 8) | (heap[off + 2] << 16) | (heap[off + 3] << 24)) >>> 0;
+    if (again !== seq) continue;          /* slot overwritten while reading */
+    nvnTraceSeen = i + 1;
+    if (!nvnTraceInfo) nvnTraceInfo = { procs: [], presentProc: -1, drawProc: [] };
+    const name = procName(heap, procBase, procSize, proc);
+    const sname = shortName(name);
+    nvnFrame.calls++;
+    nvnFrame.hist[sname] = (nvnFrame.hist[sname] || 0) + 1;
+    if (nvnFrameNo < 3 && !/Present/.test(sname) && nvnCallList.length < 4000)
+      nvnCallList.push({ n: sname, x });          /* full first-frames record */
+    if (/Present/.test(sname)) {
+      if (nvnFrameNo < 3 && nvnCallList.length > 1) {
+        nvnFrames.push({ frame: nvnFrameNo, calls: nvnFrame.calls,
+                         list: nvnCallList.slice() });
+        nvnCallList = [];
+        nvnFrameNo++;
+      }
+      if (!nvnTraceInfo.firstFrame && nvnFrame.calls > 1) {
+        nvnTraceInfo.firstFrame = {
+          calls: nvnFrame.calls,
+          hist: nvnFrame.hist,
+          draws: nvnFrame.draws.slice(0, 24),
+          binds: nvnFrame.binds,
+          callsList: (nvnFrames[0] && nvnFrames[0].list || []).slice(0, 2000),
+        };
+        nvnTraceInfo.firstFramePresent = Number(nxModule._nx_nvn_presents());
+        const f = nvnTraceInfo.firstFrame;
+        push('nvt: first frame ' + f.calls + ' calls, ' + f.draws.length + ' draws, ' +
+             'hist=' + Object.entries(f.hist).sort((a, b) => b[1] - a[1])
+               .slice(0, 10).map(([k, v]) => k + ':' + v).join(','));
+        for (const d of f.draws.slice(0, 12))
+          push('nvt: draw ' + d.cmd + ' mode=' + d.mode + ' type=' + d.type +
+               ' count=' + d.count + ' idx=0x' + d.idx.toString(16) +
+               ' prog=0x' + d.prog.toString(16));
+      }
+      nvnFrame.calls = 0;
+      nvnFrame.hist = {};
+      nvnFrame.draws = [];
+      nvnFrame.binds = { uniform: 0, texture: 0, storage: 0, program: 0 };
+    } else if (/DrawElements|DrawArrays/.test(sname)) {
+      nvnFrame.draws.push({ cmd: sname, mode: x[1], type: x[2], count: x[3],
+                            idx: x[4], prog: x[5] });
+    } else if (/BindUniformBuffer/.test(sname)) {
+      nvnFrame.binds.uniform++;
+    } else if (/BindTexture/.test(sname)) {
+      nvnFrame.binds.texture++;
+    } else if (/BindStorageBuffer|BindImage/.test(sname)) {
+      nvnFrame.binds.storage++;
+    } else if (/BindProgram/.test(sname)) {
+      nvnFrame.binds.program++;
+    }
+  }
+  nvnTraceSeen = total;
+}
+
+self.onmessage = (e) => {
+  if (e.data && e.data.type === 'screen' && e.data.canvas) {
+    screenCanvas = e.data.canvas;
+    setupGpu();
+  } else if (e.data && e.data.type === 'shader-stats') {
+    post('shaders', shaderSnapshot());
+    post('nvnframe', { nvn: nvnTraceInfo && nvnTraceInfo.firstFrame || null });
+  }
+};
+
+/* Emscripten spawns guest threads as nested workers; their console is proxied
+   through this worker, but their uncaught errors are not. Surface them so a
+   failing guest thread is visible even when the main module keeps running. */
+try {
+  const BaseWorker = self.Worker;
+  self.Worker = function (url, opts) {
+    const w = new BaseWorker(url, opts);
+    w.addEventListener('error', (e) => push('nested worker error: ' + ((e && (e.message || e.stack)) || e) +
+      ' @ ' + ((e && e.filename) || '?') + ':' + ((e && e.lineno) || 0)));
+    return w;
+  };
+} catch (e) { push('worker wrap failed: ' + e); }
 
 try {
   const { default: createNxBotw } = await import('/build/wasm/botw_main.js');
@@ -14,15 +715,49 @@ try {
     onAbort: (w) => push('ABORT: ' + w),
   });
   push('phase: instantiated');
+  nxModule = m;
+  if (new URLSearchParams(location.search).get('exp') === '1' &&
+      typeof m._nx_set_experiments === 'function')
+    m._nx_set_experiments(1);
+  setupGpu();
+  loadShaderManifest();
+  setInterval(scanShaderRing, 100);
+  setInterval(scanNvnTrace, 100);
+  setInterval(scanDraws, 200);
+  setInterval(pumpShaderQueue, 60);
   m._nx_boot_async();
   const started = Date.now();
   const timer = setInterval(() => {
     const running = m._nx_boot_done_flag() === 0;
     const status = m.UTF8ToString(m._nx_status());
-    if (running) push('phase: running ' + status + ' (' + Math.round((Date.now() - started) / 1000) + 's)');
-    if (!running || Date.now() - started > 40000) {
+    const elapsed = Date.now() - started;
+    if (running && (Math.floor(elapsed / 1000) === 60 || Math.floor(elapsed / 1000) === 120)) {
+      m._nx_guest_bt();
+      m._nx_guest_threads();
+    }
+    if (running && elapsed > 100000 && Math.floor(elapsed / 1000) % 120 === 0) {
+      m._nx_svc_hist_dump();
+      push('phase: svc hist @' + Math.floor(elapsed / 1000) + 's');
+    }
+    if (running) push('phase: running ' + status + ' frames=' + m._nx_frames() +
+                      ' waits=' + m._nx_frame_waits() +
+                      ' pc=0x' + m._nx_guest_pc().toString(16) +
+                      ' lr=0x' + m._nx_get_x(30).toString(16) +
+                      ' (' + Math.round((Date.now() - started) / 1000) + 's)');
+    if (running) {
+      const presents = (typeof m._nx_nvn_presents === 'function') ? Number(m._nx_nvn_presents()) : undefined;
+      const draws = (typeof m._nx_nvn_draws === 'function') ? Number(m._nx_nvn_draws()) : undefined;
+      post('frames', { frames: m._nx_frames(), waits: m._nx_frame_waits(),
+                       pc: Number(m._nx_guest_pc()), presents, draws });
+      post('shaders', shaderSnapshot());
+      post('nvnframe', { nvn: nvnTraceInfo && nvnTraceInfo.firstFrame || null });
+    }
+    if (!running || Date.now() - started > RUN_LIMIT_MS) {
       clearInterval(timer);
-      post('done', { rc: 0, status, running, logs });
+      post('done', { rc: 0, status, running, logs,
+                     frames: m._nx_frames(), waits: m._nx_frame_waits(),
+                     shaders: shaderSnapshot(),
+                     nvn: nvnTraceInfo && nvnTraceInfo.firstFrame || null });
     }
   }, 2000);
 } catch (e) {

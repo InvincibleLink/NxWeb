@@ -589,7 +589,12 @@ export class NvnReplayer {
 
   async pipelineFor(pkt, budget) {
     const base = this.pipelines.get(pkt.prog);
-    if (!base || !base.pipeline) { this.noteMissing(pkt.prog); this.skip('noProgram'); return null; }
+    if (!base || !base.pipeline) {
+      if (this.frames > 300) this.lateNoProg = (this.lateNoProg || 0) + 1;
+      this.noteMissing(pkt.prog);
+      this.skip('noProgram');
+      return null;
+    }
     const vsCode = this.compiled.get(base.vs);
     const psCode = this.compiled.get(base.ps);
     if (!vsCode || !psCode) { this.skip('noCode'); return null; }
