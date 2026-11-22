@@ -1,0 +1,1067 @@
+// Replays NVN draw packets captured by runtime/src/nvn_hle.c into WebGPU.
+//
+// The runtime records one packet per nvnCommandBufferDraw* call with the
+// command-buffer state that was live at submission: bound program, vertex
+// attribute/stream arrays, vertex buffers, uniform buffers, textures, viewport,
+// scissor and render targets. Each packet names guest addresses; this module
+// resolves them through nx_nvn_g2p + nx_nvn_mem_addr and turns them into WebGPU
+// buffers and draws.
+//
+// Scope of the current milestone: geometry + uniforms + solid-colour pipelines.
+// Textures are bound as 1x1 dummies (no draw has bound a texture yet) and
+// offscreen render targets are ignored, so every batch goes to the canvas.
+
+import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
+import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat } from './nvn-texture.js';
+
+/* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
+   24-bit packed formats have no WebGPU equivalent and are omitted; an attribute
+   with one of those falls back to the shader's own layout guess. */
+const VERTEX_FMT = {
+  0x0a: ['float32', 4], 0x0b: ['uint32', 4], 0x0c: ['sint32', 4],
+  0x0d: ['unorm8x2', 2], 0x0f: ['uint8x2', 2], 0x10: ['sint8x2', 2],
+  0x11: ['float16x2', 4], 0x14: ['uint16x2', 4], 0x15: ['sint16x2', 4],
+  0x16: ['float32x2', 8], 0x17: ['uint32x2', 8], 0x18: ['sint32x2', 8],
+  0x22: ['float32x3', 12], 0x23: ['uint32x3', 12], 0x24: ['sint32x3', 12],
+  0x25: ['unorm8x4', 4], 0x27: ['uint8x4', 4], 0x28: ['sint8x4', 4],
+  0x29: ['float16x4', 8], 0x2a: ['unorm16x4', 8], 0x2c: ['uint16x4', 8],
+  0x2d: ['sint16x4', 8], 0x2e: ['float32x4', 16], 0x2f: ['uint32x4', 16],
+  0x30: ['sint32x4', 16], 0x38: ['unorm8x4', 4],
+};
+
+const TOPOLOGY = {
+  0: 'point-list', 1: 'line-list', 2: 'line-strip', 3: 'line-strip',
+  4: 'triangle-list', 5: 'triangle-strip',
+};
+
+const INDEX_BYTES = [1, 2, 4];
+
+function align4(n) { return (n + 3) & ~3; }
+
+export class NvnReplayer {
+  constructor(opts) {
+    this.getModule = opts.getModule;
+    this.getGpu = opts.getGpu;
+    this.getManifest = opts.getManifest;
+    this.programs = opts.programs;     /* prog -> { stages } */
+    this.pipelines = opts.pipelines;   /* prog -> createPipeline result + vs/ps */
+    this.compiled = opts.compiled;     /* key -> { code, stage } */
+    this.push = opts.push || (() => {});
+    this.pending = [];
+    this.pendingMax = 4096;
+    this.busy = false;
+    this.maxDraws = 512;
+    this.frames = 0;
+    this.draws = 0;
+    this.skipped = 0;
+    this.reasons = {};
+    this.stats = { last: null };
+    this.pipeCache = new Map();        /* layout signature -> pipeline | {error} */
+    this.dummies = new Map();
+    this.sampler = null;
+    this.samplerCmp = null;
+    this.texCache = new Map();         /* handle:guest -> { tex, view } | { fail } */
+    this.smpCache = new Map();         /* sampler id -> GPUSampler */
+    this.store = new Map();            /* guest storage -> { tex, view } (RT and sampled share) */
+    this.texUploaded = 0;
+    this.texSkipped = 0;
+    this.missing = new Set();          /* shader keys absent from the manifest */
+  }
+
+  enqueue(pkt) {
+    if (!pkt.count || !pkt.prog) return;
+    this.pending.push(pkt);
+    if (this.pending.length > this.pendingMax) this.pending.shift();
+  }
+
+  skip(reason) {
+    this.skipped++;
+    this._lastReason = reason;
+    this.reasons[reason] = (this.reasons[reason] || 0) + 1;
+  }
+
+  /* Guest address -> wasm heap offset (HEAPU8 index), or -1. */
+  hostOffset(guest) {
+    const m = this.getModule();
+    if (!m || !m.HEAPU8) return -1;
+    const lo = guest >>> 0, hi = Math.floor(guest / 4294967296);
+    let off;
+    if (typeof m._nx_nvn_g2p === 'function') {
+      off = m._nx_nvn_g2p(lo, hi) >>> 0;
+    } else {
+      const size = Number(m._nx_nvn_mem_size()) >>> 0;
+      off = lo < size && !hi ? lo : 0xffffffff;
+    }
+    if (off === 0xffffffff) return -1;
+    const base = Number(m._nx_nvn_mem_addr()) >>> 0;
+    const host = (base + off) >>> 0;
+    return host < m.HEAPU8.length ? host : -1;
+  }
+
+  guestBuffer(device, guest, len, usage) {
+    const m = this.getModule();
+    const host = this.hostOffset(guest);
+    if (host < 0) return null;
+    const heap = m.HEAPU8;
+    len = Math.min(len >>> 0, heap.length - host);
+    if (!len) return null;
+    const size = Math.max(4, align4(len));
+    const buf = device.createBuffer({ size, usage, mappedAtCreation: true });
+    new Uint8Array(buf.getMappedRange()).set(heap.subarray(host, host + len));
+    buf.unmap();
+    return buf;
+  }
+
+  /* ---------- textures ----------
+     The runtime keeps a table of registered pool textures and resolves a
+     NVNtextureHandle (texture id | sampler id << 20) to the descriptor it was
+     registered with. The descriptor words are documented next to
+     nx_nvn_tex_desc() in runtime/src/nvn_hle.c. */
+
+  textureDesc(handle, serial) {
+    const m = this.getModule();
+    if (!m || typeof m._nx_nvn_tex_desc !== 'function') return null;
+    const lo = handle >>> 0, hi = Math.floor(handle / 4294967296);
+    /* A per-bind descriptor serial is authoritative: ids and texture objects
+       are both reused by the guest, so resolving the id now can hit a
+       different texture than the draw bound. */
+    const ok = serial && typeof m._nx_nvn_tex_snap === 'function'
+      ? m._nx_nvn_tex_snap(serial)
+      : m._nx_nvn_tex_desc(lo, hi);
+    const addr = Number(m._nx_nvn_tex_scratch()) >>> 0;
+    if (!addr) return null;
+    const u = new Uint32Array(m.HEAPU8.buffer, addr, 24);
+    if (!ok) {
+      /* Status word (u[22]): 2 id, 3 not registered, 4 no object, 5 no
+         dimensions, 6 pool without storage. One line per status. */
+      this.descFail = this.descFail || {};
+      const st = u[22];
+      if (!this.descFail[st]) {
+        this.descFail[st] = 1;
+        this.push('nvn-replay: texture desc fail status=' + st + ' id=' + (lo & 0xfffff) +
+                  ' has=' + u[2] + ' reg=' + (u[23] >>> 0).toString(16) +
+                  ' fmt=0x' + u[4].toString(16) +
+                  ' ' + u[6] + 'x' + u[7] + ' storage=0x' + u[0].toString(16));
+      }
+      return null;
+    }
+    const guest = u[0] + u[1] * 4294967296;
+    const host = this.hostOffset(guest);
+    if (host < 0) return null;
+    return {
+      guest, host, size: u[2] + u[3] * 4294967296,
+      format: u[4], target: u[5], width: u[6], height: u[7], depth: u[8],
+      levels: u[9], samples: u[10], stride: u[11], flags: u[12],
+      pkg_block_h: u[13],
+      swizzle: [u[14] & 15, (u[14] >>> 4) & 15, (u[14] >>> 8) & 15, (u[14] >>> 12) & 15],
+      view: { baseLevel: u[15], levels: u[16], minLayer: u[17], layers: u[18],
+              format: u[19] === 0xffffffff ? -1 : u[19], target: u[20],
+              swizzle: u[21] === 0xffffffff ? null
+                : [u[21] & 15, (u[21] >>> 4) & 15, (u[21] >>> 8) & 15, (u[21] >>> 12) & 15] },
+    };
+  }
+
+  /* One GPUTexture per guest storage range. A render target and a sampled
+     texture that name the same storage are the same image; looking the store
+     up first is also what keeps sampling a just-rendered target correct. */
+  storageKey(desc, wgsl) {
+    return desc.guest + ':' + desc.width + 'x' + desc.height + ':' + wgsl;
+  }
+
+  textureFor(device, handle, serial) {
+    const desc = this.textureDesc(handle, serial);
+    if (!desc) { this.texSkipped++; return null; }
+    const fb = formatBinding(desc.format);
+    if (!fb) {
+      this.texSkipped++;
+      if (!this.fmtLogged) {
+        this.fmtLogged = 1;
+        this.push('nvn-replay: unsupported texture format 0x' + desc.format.toString(16));
+      }
+      return null;
+    }
+    const key = this.storageKey(desc, fb.wgsl);
+    const hit = this.store.get(key);
+    if (hit) return hit;
+    const layout = texLayout(desc);
+    const decoded = decodeTexture(desc, layout, this.getModule().HEAPU8, desc.host);
+    if (!decoded) {
+      this.texSkipped++;
+      if (this.texSkipped === 1)
+        this.push('nvn-replay: texture decode skip handle=' + (handle >>> 0).toString(16) +
+                  ' serial=' + (serial >>> 0) + ' fmt=0x' + desc.format.toString(16) + ' ' +
+                  desc.width + 'x' + desc.height + ' flags=0x' + desc.flags.toString(16));
+      return null;
+    }
+    try {
+      const tex = uploadTexture(device, decoded);
+      const v = desc.view || {};
+      let baseMipLevel = Math.max(0, Math.min(v.baseLevel || 0, decoded.mipLevelCount - 1));
+      let mipLevelCount = v.levels ? Math.min(v.levels, decoded.mipLevelCount - baseMipLevel)
+                                   : decoded.mipLevelCount - baseMipLevel;
+      let baseArrayLayer = v.minLayer || 0;
+      let arrayLayerCount = v.layers || (decoded.depthOrArrayLayers - baseArrayLayer);
+      if (decoded.viewDimension === 'cube' || decoded.viewDimension === 'cube-array') {
+        baseArrayLayer = Math.floor(baseArrayLayer / 6) * 6;
+        arrayLayerCount = Math.max(6, Math.floor(arrayLayerCount / 6) * 6);
+      }
+      const viewDesc = { dimension: decoded.viewDimension, baseMipLevel,
+                         mipLevelCount, baseArrayLayer, arrayLayerCount };
+      const sw = desc.view && desc.view.swizzle ? desc.view.swizzle : decoded.swizzle;
+      if (sw) viewDesc.swizzle = sw;
+      const entry = { tex, view: tex.createView(viewDesc), format: decoded.format,
+                      width: decoded.width, height: decoded.height,
+                      refresh: { desc, host: desc.host, size: layout.size } };
+      entry.sig = this.storageSig(desc.host, layout.size);
+      this.store.set(key, entry);
+      this.texUploaded++;
+      if (this.texUploaded === 1)
+        this.push('nvn-replay: first texture ' + decoded.width + 'x' + decoded.height +
+                  ' ' + decoded.format + ' (' + desc.width + 'x' + desc.height +
+                  ' fmt 0x' + desc.format.toString(16) + ')');
+      return entry;
+    } catch (e) {
+      this.texSkipped++;
+      if (this.texSkipped === 1)
+        this.push('nvn-replay: texture upload error: ' + String((e && e.message) || e).slice(0, 200));
+      return null;
+    }
+  }
+
+  /* Render-target texture: same store, created as an attachment (no upload). */
+  targetTexture(device, serial) {
+    const desc = this.textureDesc(0, serial);
+    if (!desc) { this.rtFail = (this.rtFail || 0) + 1; return null; }
+    if (desc.samples > 1) { this.rtFail = (this.rtFail || 0) + 1; return null; }
+    const fb = formatBinding(desc.format);
+    if (!fb || fb.block) { this.rtFail = (this.rtFail || 0) + 1; return null; }
+    const key = this.storageKey(desc, fb.wgsl);
+    const hit = this.store.get(key);
+    if (hit) return hit;
+    try {
+      const tex = device.createTexture({
+        size: [desc.width, desc.height, 1], format: fb.wgsl,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
+               GPUTextureUsage.COPY_SRC,
+      });
+      const entry = { tex, view: tex.createView(), format: fb.wgsl,
+                      width: desc.width, height: desc.height, rt: true };
+      this.store.set(key, entry);
+      this.rtCreated = (this.rtCreated || 0) + 1;
+      if (this.rtCreated === 1)
+        this.push('nvn-replay: first render target ' + desc.width + 'x' + desc.height +
+                  ' ' + fb.wgsl + ' (fmt 0x' + desc.format.toString(16) + ')');
+      return entry;
+    } catch (e) {
+      this.rtFail = (this.rtFail || 0) + 1;
+      if (this.rtFail === 1)
+        this.push('nvn-replay: render target error: ' + String((e && e.message) || e).slice(0, 200));
+      return null;
+    }
+  }
+
+  /* Cheap fingerprint of a guest storage range: catches a pool that the game
+     fills after the first bind (file reads, CPU decode) without uploading
+     every frame. */
+  storageSig(host, size) {
+    const heap = this.getModule().HEAPU8;
+    const dv = new DataView(heap.buffer);
+    let h = 2166136261;
+    const n = Math.max(1, Math.min(128, Math.floor(size / 4)));
+    const step = Math.max(4, Math.floor(size / n / 4) * 4);
+    for (let i = 0; i < n; i++) {
+      const off = host + i * step;
+      if (off + 4 > heap.length) break;
+      h ^= dv.getUint32(off, true);
+      h = Math.imul(h, 16777619);
+    }
+    return (h ^ (size >>> 0)) >>> 0;
+  }
+
+  /* Re-upload sampled textures whose guest bytes changed. */
+  refreshTextures(device) {
+    const heap = this.getModule().HEAPU8;
+    for (const [key, e] of this.store) {
+      if (!e.refresh) continue;
+      const { desc, host, size } = e.refresh;
+      if (host < 0 || host + size > heap.length) continue;
+      const sig = this.storageSig(host, size);
+      if (sig === e.sig) continue;
+      e.sig = sig;
+      const decoded = decodeTexture(desc, texLayout(desc), heap, host);
+      if (!decoded) continue;
+      try {
+        if (decoded.mipLevelCount === e.tex.mipLevelCount &&
+            decoded.depthOrArrayLayers === e.tex.depthOrArrayLayers)
+          uploadTexture(device, decoded, e.tex);
+        else {
+          const t = uploadTexture(device, decoded);
+          e.tex = t; e.view = t.createView();
+        }
+        this.texRefreshed = (this.texRefreshed || 0) + 1;
+      } catch (err) { /* keep the old contents */ }
+    }
+  }
+
+  /* Descriptor from an NVNtexture pointer into a plain object. */
+  descFromPtr(ptr) {
+    const m = this.getModule();
+    if (!m || !ptr || typeof m._nx_nvn_tex_ptr_desc !== 'function') return null;
+    if (!m._nx_nvn_tex_ptr_desc(ptr, 0)) return null;
+    const sc = Number(m._nx_nvn_tex_scratch()) >>> 0;
+    const w = new Uint32Array(m.HEAPU8.buffer, sc, 24);
+    const fb = formatBinding(w[4]);
+    if (!fb) return null;
+    return { storage: w[0] + w[1] * 4294967296, width: w[6], height: w[7],
+             levels: Math.max(1, w[9]), format: w[4], wgsl: fb.wgsl };
+  }
+
+  /* Create/lookup a texture for a descriptor without uploading guest bytes. */
+  ensureStoreTexture(device, d) {
+    if (!d || !d.width || !d.height) return null;
+    const key = d.storage + ':' + d.width + 'x' + d.height + ':' + d.wgsl;
+    const hit = this.store.get(key);
+    if (hit) return hit;
+    try {
+      const tex = device.createTexture({
+        size: [d.width, d.height, 1], format: d.wgsl, mipLevelCount: d.levels,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+               GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      const e = { tex, view: tex.createView(), format: d.wgsl,
+                  width: d.width, height: d.height };
+      this.store.set(key, e);
+      return e;
+    } catch (err) { return null; }
+  }
+
+  /* Apply nvnCommandBufferCopyTextureToTexture records. */
+  drainCopies(device) {
+    const m = this.getModule();
+    if (!m || typeof m._nx_nvn_tex_copy_addr !== 'function') return;
+    const addr = Number(m._nx_nvn_tex_copy_addr()) >>> 0;
+    const count = Number(m._nx_nvn_tex_copy_count()) >>> 0;
+    const size = Number(m._nx_nvn_tex_copy_size()) >>> 0;
+    const cap = Number(m._nx_nvn_tex_copy_cap()) >>> 0;
+    if (!addr || !size) return;
+    if (this.copiesSeen === undefined || count - this.copiesSeen > cap)
+      this.copiesSeen = Math.max(0, count - cap);
+    if (count === this.copiesSeen) return;
+    const u = new Uint32Array(m.HEAPU8.buffer, addr, (cap * size) / 4);
+    const enc = device.createCommandEncoder();
+    let n = 0;
+    for (let i = this.copiesSeen; i < count; i++) {
+      const o = ((i % cap) * size) / 4;
+      const src = u[o + 1], dst = u[o + 2];
+      const sx = u[o + 4] | 0, sy = u[o + 5] | 0, sz = u[o + 6] | 0;
+      const sw = u[o + 7] | 0, sh = u[o + 8] | 0, sd = u[o + 9] | 0;
+      const dx = u[o + 10] | 0, dy = u[o + 11] | 0, dz = u[o + 12] | 0;
+      const se = this.ensureStoreTexture(device, this.descFromPtr(src));
+      const de = this.ensureStoreTexture(device, this.descFromPtr(dst));
+      if (!se || !de) continue;
+      const w = sw || de.width, h = sh || de.height, d = sd || 1;
+      try {
+        enc.copyTextureToTexture({ texture: se.tex, mipLevel: 0, origin: [sx, sy, sz] },
+                                 { texture: de.tex, mipLevel: 0, origin: [dx, dy, dz] },
+                                 [Math.min(w, se.width), Math.min(h, se.height), d]);
+        n++;
+      } catch (err) { /* formats/extents differ */ }
+    }
+    if (n) {
+      device.queue.submit([enc.finish()]);
+      this.copiesApplied = (this.copiesApplied || 0) + n;
+      if (this.copiesApplied === n)
+        this.push('nvn-replay: first texture copy ' + n + ' applied');
+    }
+    this.copiesSeen = count;
+  }
+
+  /* Apply nvnTextureWriteTexels records to WebGPU textures. The source rows
+     are linear, exactly what writeTexture wants, so no swizzle is needed. */
+  drainWrites(device) {
+    const m = this.getModule();
+    if (!m || typeof m._nx_nvn_tex_write_addr !== 'function') return;
+    const addr = Number(m._nx_nvn_tex_write_addr()) >>> 0;
+    const count = Number(m._nx_nvn_tex_write_count()) >>> 0;
+    const size = Number(m._nx_nvn_tex_write_size()) >>> 0;
+    const cap = Number(m._nx_nvn_tex_write_cap()) >>> 0;
+    if (!addr || !size || !count) { this.writesSeen = count; return; }
+    if (this.writesSeen === undefined || count - this.writesSeen > cap)
+      this.writesSeen = Math.max(0, count - cap);
+    if (count === this.writesSeen) return;
+    const u = new Uint32Array(m.HEAPU8.buffer, addr, (cap * size) / 4);
+    const heap = m.HEAPU8;
+    let applied = 0;
+    for (let i = this.writesSeen; i < count; i++) {
+      const o = ((i % cap) * size) / 4;
+      const texPtr = u[o + 1];
+      if (!texPtr || !m._nx_nvn_tex_ptr_desc(texPtr, 0)) continue;
+      const sc = Number(m._nx_nvn_tex_scratch()) >>> 0;
+      const w = new Uint32Array(m.HEAPU8.buffer, sc, 24);
+      const fmt = w[4], dW = w[6], dH = w[7], levels = Math.max(1, w[9]);
+      const storage = w[0] + w[1] * 4294967296;
+      const fb = formatBinding(fmt);
+      if (!fb || !dW || !dH) continue;
+      const key = storage + ':' + dW + 'x' + dH + ':' + fb.wgsl;
+      let e = this.store.get(key);
+      if (!e) {
+        try {
+          const tex = device.createTexture({
+            size: [dW, dH, 1], format: fb.wgsl, mipLevelCount: levels,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+                   GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+          });
+          e = { tex, view: tex.createView(), format: fb.wgsl, width: dW, height: dH };
+          this.store.set(key, e);
+          this.texWritten = (this.texWritten || 0) + 1;
+          if (this.texWritten === 1)
+            this.push('nvn-replay: first texel write ' + dW + 'x' + dH + ' ' + fb.wgsl);
+        } catch (err) { continue; }
+      }
+      const level = u[o + 2], layer = u[o + 3];
+      const x = u[o + 5] | 0, y = u[o + 6] | 0, z = u[o + 7] | 0;
+      const cw = u[o + 8] | 0, ch = u[o + 9] | 0, cd = Math.max(1, u[o + 10] | 0);
+      if (!cw || !ch) continue;
+      const info = fmtInfo(fmt);
+      const bpb = info.bpb || 4;
+      const strideRow = (u[o + 14] || u[o + 15]) ? u[o + 14] + u[o + 15] * 4294967296 : cw * bpb;
+      const strideImg = (u[o + 16] || u[o + 17]) ? u[o + 16] + u[o + 17] * 4294967296 : strideRow * ch;
+      const src = u[o + 12] + u[o + 13] * 4294967296;
+      const host = this.hostOffset(src);
+      if (host < 0) continue;
+      const total = Math.min(strideImg * (cd - 1) + strideRow * ch, heap.length - host);
+      if (total <= 0) continue;
+      try {
+        device.queue.writeTexture(
+          { texture: e.tex, mipLevel: Math.min(level, levels - 1), origin: [x, y, layer + z] },
+          heap.subarray(host, host + total),
+          { bytesPerRow: strideRow, rowsPerImage: ch },
+          { width: cw, height: ch, depthOrArrayLayers: cd });
+        applied++;
+      } catch (err) { /* region outside the texture */ }
+    }
+    this.writesSeen = count;
+    this.writesApplied = (this.writesApplied || 0) + applied;
+  }
+
+  /* Depth/stencil attachment for a render-target descriptor. */
+  depthTexture(device, serial) {
+    const desc = this.textureDesc(0, serial);
+    if (!desc) { this.rtFail = (this.rtFail || 0) + 1; return null; }
+    const dfmt = depthFormat(desc.format);
+    if (!dfmt) { this.rtFail = (this.rtFail || 0) + 1; return null; }
+    const key = 'd' + desc.guest + ':' + desc.width + 'x' + desc.height + ':' + dfmt;
+    const hit = this.store.get(key);
+    if (hit) return hit;
+    try {
+      const tex = device.createTexture({
+        size: [desc.width, desc.height, 1], format: dfmt,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      const entry = { tex, view: tex.createView(), format: dfmt,
+                      width: desc.width, height: desc.height, rt: true, depth: true };
+      this.store.set(key, entry);
+      this.rtCreated = (this.rtCreated || 0) + 1;
+      return entry;
+    } catch (e) {
+      this.rtFail = (this.rtFail || 0) + 1;
+      return null;
+    }
+  }
+
+  noteMissing(prog) {
+    if (!this.missing) this.missing = new Set();
+    const p = this.programs.get(prog);
+    const man = this.getManifest();
+    if (!p || !p.stages) return;
+    for (const [stage, key] of Object.entries(p.stages)) {
+      if (!key || this.compiled.has(key) || this.missing.has(key)) continue;
+      if (man && man.shaders && man.shaders[key]) continue;
+      this.missing.add(key);
+      this.push('nvn-replay: missing shader variant ' + key.slice(0, 16) +
+                ' (' + stage + ', prog 0x' + (prog >>> 0).toString(16) +
+                ') — skipping draw');
+    }
+  }
+
+  depthFormatFor(p) {
+    if (!p.depthsnap) return null;
+    const desc = this.textureDesc(0, p.depthsnap);
+    return desc ? depthFormat(desc.format) : null;
+  }
+
+  /* Format of the first render target this packet draws into; the canvas
+     format when it draws straight to the swapchain. */
+  targetFormat(p) {
+    const serial = p.rtsnap && p.rtsnap.find((x) => x);
+    if (!serial) return this.getGpu().format;
+    const desc = this.textureDesc(0, serial);
+    const fb = desc && formatBinding(desc.format);
+    return fb && !fb.block ? fb.wgsl : this.getGpu().format;
+  }
+
+  buildVertexState(code, pkt) {
+    const declared = parseVertexLayout(code);
+    const shaderAttrs = (declared && declared.attributes) || [];
+    const captured = new Map();
+    for (let i = 0; i < pkt.va.length; i++) {
+      const w = pkt.va[i] >>> 0;
+      const fmt = w & 0xff;
+      const m = VERTEX_FMT[fmt];
+      if (!m) continue;
+      const stream = (w >>> 27) & 0x1f;
+      if (stream > 15) continue;
+      captured.set(i, { format: m[0], bytes: m[1],
+                        offset: (w >>> 8) & 0x7ffff, stream });
+    }
+    const attrs = [];
+    if (shaderAttrs.length) {
+      for (const a of shaderAttrs) {
+        const c = captured.get(a.shaderLocation);
+        attrs.push(c ? { shaderLocation: a.shaderLocation, offset: c.offset,
+                         format: c.format, bytes: c.bytes, stream: c.stream }
+                     : { shaderLocation: a.shaderLocation, offset: a.offset,
+                         format: a.format, bytes: a.size, stream: 0, guessed: true });
+      }
+    } else {
+      for (const [loc, c] of captured)
+        attrs.push({ shaderLocation: loc, offset: c.offset, format: c.format,
+                     bytes: c.bytes, stream: c.stream });
+    }
+    if (!attrs.length) return null;
+
+    const streams = new Map();
+    for (const a of attrs) {
+      let list = streams.get(a.stream);
+      if (!list) streams.set(a.stream, list = []);
+      list.push(a);
+    }
+    const buffers = [];
+    for (const [slot, list] of [...streams].sort((x, y) => x[0] - y[0])) {
+      const vs = Number(pkt.vs[slot] || 0);
+      const stride = vs % 4294967296;
+      const divisor = Math.floor(vs / 4294967296);
+      const need = Math.max(...list.map((a) => a.offset + a.bytes));
+      let arrayStride = stride >>> 0;
+      if (!arrayStride || arrayStride < need) arrayStride = align4(need);
+      buffers.push({
+        slot, arrayStride,
+        stepMode: divisor ? 'instance' : 'vertex',
+        attributes: list.map((a) => ({ shaderLocation: a.shaderLocation,
+                                       offset: a.offset, format: a.format })),
+      });
+    }
+    return buffers;
+  }
+
+  layoutSignature(prog, buffers, topology) {
+    let s = prog.toString(16) + '|' + topology;
+    for (const b of buffers) {
+      s += '|' + b.slot + ':' + b.arrayStride + ':' + b.stepMode;
+      for (const a of b.attributes)
+        s += ',' + a.shaderLocation + '@' + a.offset + '.' + a.format;
+    }
+    return s;
+  }
+
+  async pipelineFor(pkt, budget) {
+    const base = this.pipelines.get(pkt.prog);
+    if (!base || !base.pipeline) { this.noteMissing(pkt.prog); this.skip('noProgram'); return null; }
+    const vsCode = this.compiled.get(base.vs);
+    const psCode = this.compiled.get(base.ps);
+    if (!vsCode || !psCode) { this.skip('noCode'); return null; }
+    const topology = TOPOLOGY[pkt.prim] || 'triangle-list';
+    const buffers = this.buildVertexState(vsCode.code, pkt);
+    if (!buffers) { this.skip('noVertexState'); return null; }
+    /* The fragment target format and the presence of a depth attachment are
+       part of the pipeline identity. */
+    const tfmt = this.targetFormat(pkt);
+    const dfmt = this.depthFormatFor(pkt);
+    const sig = this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-');
+    let cached = this.pipeCache.get(sig);
+    if (!cached) {
+      if (budget && budget.left <= 0) { this.skip('pipelineBudget'); return null; }
+      if (budget) budget.left--;
+      const gpu = this.getGpu();
+      try {
+        const r = await createPipeline(gpu.device,
+          { code: vsCode.code, label: 'vs:' + base.vs.slice(0, 8) },
+          { code: psCode.code, label: 'ps:' + base.ps.slice(0, 8) },
+          { format: tfmt, topology, vertexBuffers: buffers,
+            depth: dfmt ? { format: dfmt, compare: 'less', write: true } : undefined });
+        cached = { pipeline: r.pipeline, shift: r.shift, vsBindings: r.vsBindings,
+                   psBindings: r.psBindings, vs: base.vs, ps: base.ps };
+        this.pipeCache.set(sig, cached);
+        if (this.pipeCache.size > 256) {
+          const first = this.pipeCache.keys().next().value;
+          this.pipeCache.delete(first);
+        }
+      } catch (e) {
+        cached = { error: String((e && e.message) || e) };
+        this.pipeCache.set(sig, cached);
+        this.skip('pipelineError');
+        if (this.skipped === 1) this.push('nvn-replay: pipeline error: ' + cached.error.slice(0, 300));
+      }
+    }
+    if (cached.error) { this.skip('pipelineError'); return null; }
+    /* The cache entry is shared by every packet with this layout; hang the
+       program/buffer metadata off it once (a spread copy would lose the plan). */
+    if (!cached.base) { cached.base = base; cached.buffers = buffers; cached.topology = topology; }
+    return cached;
+  }
+
+  /* ---------- samplers ---------- */
+
+  /* The sampler id is the high 20 bits of the combined texture handle the
+     draw bound for the texture this sampler is paired with (the manifest's
+     `samplers` map links the two by old binding). */
+  samplerFor(device, pipe, pkt, b) {
+    const cmp = /comparison/.test(b.wgslType || '');
+    let sid = 0;
+    const paired = this.planFor(pipe).find((x) => x.stage === b.stage && x.old === b.old &&
+                                               x.space !== 'uniform' && x.space !== 'sampler');
+    if (paired) {
+      const ord = this.textureOrdinal(pipe, paired);
+      const bound = ord >= 0 ? pkt.tex.find((t) => t.stage === b.stage && t.idx === ord) : null;
+      if (bound) sid = Math.floor(bound.handle / 1048576);
+    }
+    const key = (cmp ? 'c' : 'f') + sid;
+    let s = this.smpCache.get(key);
+    if (s) return s;
+    const st = this.samplerState(sid);
+    const wrap = (m) => m === 1 ? 'repeat' : m === 6 ? 'mirror-repeat' : 'clamp-to-edge';
+    const desc = {
+      addressModeU: wrap(st.ws), addressModeV: wrap(st.wt), addressModeW: wrap(st.wr),
+      magFilter: st.magf ? 'linear' : 'nearest',
+      minFilter: (st.minf & 1) ? 'linear' : 'nearest',
+      mipmapFilter: (st.minf >= 4) ? 'linear' : 'nearest',
+    };
+    if (Number.isFinite(st.lodMin) && st.lodMin > -1000) desc.lodMinClamp = st.lodMin;
+    if (Number.isFinite(st.lodMax) && st.lodMax < 1000) desc.lodMaxClamp = st.lodMax;
+    if (st.aniso > 1) desc.maxAnisotropy = Math.min(16, st.aniso);
+    if (cmp || st.cmp) {
+      const fn = ['never', 'never', 'less', 'equal', 'less-equal', 'greater',
+                  'not-equal', 'greater-equal', 'always'][st.cmpfn & 15] || 'less';
+      desc.compare = fn;
+    }
+    try {
+      s = device.createSampler(desc);
+    } catch (e) {
+      s = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    }
+    this.smpCache.set(key, s);
+    return s;
+  }
+
+  /* Sampler pool parameters (defaults when the id was never registered). */
+  samplerState(sid) {
+    const fallback = { minf: 1, magf: 1, ws: 0, wt: 0, wr: 0, cmp: 0, cmpfn: 2,
+                       lodMin: 0, lodMax: 0, aniso: 1 };
+    const m = this.getModule();
+    if (!sid || !m || typeof m._nx_nvn_smp_desc !== 'function') return fallback;
+    const ok = m._nx_nvn_smp_desc(sid);
+    const addr = Number(m._nx_nvn_smp_scratch()) >>> 0;
+    if (!ok || !addr) return fallback;
+    const u = new Uint32Array(m.HEAPU8.buffer, addr, 16);
+    const f = new Float32Array(u.buffer, u.byteOffset, 16);
+    return { minf: u[0], magf: u[1], ws: u[2], wt: u[3], wr: u[4],
+             cmp: u[5], cmpfn: u[6], lodMin: f[8], lodMax: f[9], aniso: f[11] };
+  }
+
+  /* ---------- bind group ---------- */
+
+  planFor(pipe) {
+    if (pipe.plan) return pipe.plan;
+    const man = this.getManifest();
+    const out = [];
+    const add = (bindings, key, stage, shift) => {
+      const entry = man && man.shaders && man.shaders[key];
+      const byNew = new Map(((entry && entry.resources) || []).map((r) => [r.binding, r]));
+      const samplerOld = new Map();
+      for (const [oldTex, newSamp] of Object.entries((entry && entry.samplers) || {}))
+        samplerOld.set(Number(newSamp), Number(oldTex));
+      for (const [b, info] of bindings) {
+        let old = byNew.has(b) ? byNew.get(b).old_binding : undefined;
+        if (info.space === 'sampler' && (old === undefined || old >= 0x7fffffff))
+          old = samplerOld.get(b);
+        out.push({ binding: b + shift, space: info.space, stage,
+                   wgslType: info.wgslType,
+                   old: old === undefined ? -1 : (old >>> 0) });
+      }
+    };
+    add(pipe.vsBindings, pipe.vs, 0, 0);
+    add(pipe.psBindings, pipe.ps, 1, pipe.shift);
+    pipe.plan = out;
+    return out;
+  }
+
+  dummyTexture(device, space) {
+    const dim = /_cube/.test(space) ? 'cube' : /_3d/.test(space) ? '3d' : '2d';
+    let d = this.dummies.get(dim);
+    if (d) return d;
+    const depth = /depth/.test(space);
+    const tex = device.createTexture({
+      size: dim === '2d' ? [1, 1, 1] : dim === '3d' ? [1, 1, 1] : [1, 1, 6],
+      dimension: dim, format: depth ? 'depth32float' : 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    if (!depth) {
+      device.queue.writeTexture({ texture: tex }, new Uint8Array([255, 255, 255, 255]),
+                                 { bytesPerRow: 4 }, { width: 1, height: 1 });
+    }
+    d = { view: tex.createView({ dimension: dim === '2d' ? '2d' : dim }),
+          space };
+    this.dummies.set(dim, d);
+    return d;
+  }
+
+  /* The guest binds textures by per-stage slot (0,1,2...), while the shader's
+     original bindings number every resource in one sequence (uniforms and
+     textures interleaved), so the slot is the texture's rank among the stage's
+     texture bindings, not its binding number. */
+  textureOrdinal(pipe, b) {
+    if (!pipe.texOrd) {
+      const map = new Map();
+      const per = new Map();
+      for (const x of this.planFor(pipe)) {
+        if (x.space === 'uniform' || x.space === 'sampler' || x.space === 'storageTexture') continue;
+        if (!per.has(x.stage)) per.set(x.stage, []);
+        per.get(x.stage).push(x);
+      }
+      for (const [stage, list] of per) {
+        list.sort((a, c) => a.old - c.old);
+        list.forEach((x, i) => map.set(x.binding, i));
+      }
+      pipe.texOrd = map;
+    }
+    return pipe.texOrd.has(b.binding) ? pipe.texOrd.get(b.binding) : -1;
+  }
+
+  bindGroup(device, pipe, pkt, cache) {
+    const gpu = this.getGpu();
+    const entries = [];
+    for (const b of this.planFor(pipe)) {
+      if (b.space === 'uniform') {
+        const ub = pkt.ub.find((u) => u.stage === b.stage && u.idx === b.old);
+        const guest = ub ? ub.addr : 0;
+        const want = ub ? Math.min(Math.max(16, ub.size || 16), 65536) : 256;
+        const key = 'u:' + guest + ':' + want;
+        let buf = cache.get(key);
+        if (!buf && guest) {
+          buf = this.guestBuffer(device, guest, want,
+                                 GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+        }
+        if (!buf) {
+          buf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM,
+                                      mappedAtCreation: true });
+          buf.unmap();
+        }
+        cache.set(key, buf);
+        entries.push({ binding: b.binding, resource: { buffer: buf } });
+      } else if (b.space === 'sampler') {
+        entries.push({ binding: b.binding,
+                       resource: this.samplerFor(device, pipe, pkt, b) });
+      } else if (b.space === 'storageTexture') {
+        this.skip('storageTexture');
+        return null;
+      } else {
+        let view = null;
+        const ord = this.textureOrdinal(pipe, b);
+        const bound = ord >= 0 ? pkt.tex.find((t) => t.stage === b.stage && t.idx === ord) : null;
+        if (bound) {
+          const t = this.textureFor(device, bound.handle, bound.serial);
+          if (t) view = t.view;
+        } else {
+          this.texUnbound = (this.texUnbound || 0) + 1;
+          if (this.texUnbound === 1)
+            this.push('nvn-replay: no texture bound for ' + (b.wgslType || 'texture') +
+                      ' stage=' + b.stage + ' ord=' + ord + ' old=' + b.old);
+        }
+        if (!view) view = this.dummyTexture(device, b.wgslType || 'texture_2d<f32>').view;
+        entries.push({ binding: b.binding, resource: view });
+      }
+    }
+    try {
+      return device.createBindGroup({ layout: pipe.pipeline.getBindGroupLayout(0), entries });
+    } catch (e) {
+      this.skip('bindGroup');
+      if (this.reasons.bindGroup === 1)
+        this.push('nvn-replay: bind group error: ' + String((e && e.message) || e).slice(0, 300));
+      return null;
+    }
+  }
+
+  /* ---------- batch ---------- */
+
+  async render(packets, clear) {
+    if (this.busy) return;
+    const gpu = this.getGpu();
+    if (!gpu || !packets.length) return;
+    this.busy = true;
+    const deferred = [];
+    try {
+      const device = gpu.device;
+      this.drainCopies(device);
+      this.drainWrites(device);
+      this.refreshTextures(device);
+
+      /* Only render complete guest frames: the newest frame may still be
+         recording. Without frame ids (older builds) treat everything as one. */
+      const hasFrames = packets.some((p) => p.frame !== undefined);
+      const maxFrame = hasFrames ? Math.max(...packets.map((p) => p.frame)) : 0;
+      const ready = hasFrames ? packets.filter((p) => p.frame < maxFrame) : packets;
+      const newest = hasFrames ? packets.filter((p) => p.frame === maxFrame) : [];
+      if (!ready.length) {
+        if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
+        return;
+      }
+
+      const todo = [];
+      const budget = { left: 8 };      /* new pipeline layouts per tick */
+      for (const p of ready) {
+        const pipe = await this.pipelineFor(p, budget);
+        if (pipe) todo.push({ p, pipe });
+        else if (this._lastReason === 'pipelineBudget') deferred.push(p);
+        if (todo.length >= this.maxDraws) break;
+      }
+      if (!todo.length) {
+        if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
+        return;
+      }
+
+      const cache = new Map();
+      const enc = device.createCommandEncoder();
+      let lastTarget = null;
+
+      /* Group by guest frame, then by render-target set inside the frame. */
+      const byFrame = new Map();
+      for (const item of todo) {
+        const f = item.p.frame !== undefined ? item.p.frame : 0;
+        if (!byFrame.has(f)) byFrame.set(f, []);
+        byFrame.get(f).push(item);
+      }
+      for (const f of [...byFrame.keys()].sort((a, b) => a - b)) {
+        const items = byFrame.get(f);
+        const touched = new Set();     /* first pass per target this frame clears */
+        const groups = [];
+        const keyOf = (p) => (p.rtsnap && p.rtsnap.some((x) => x)
+          ? p.rtsnap.join(',') + '|' + (p.depthsnap || 0) : '');
+        for (const item of items) {
+          const key = keyOf(item.p);
+          const last = groups[groups.length - 1];
+          if (last && last.key === key) last.items.push(item);
+          else groups.push({ key, items: [item] });
+        }
+        let frameTarget = null;
+        for (const g of groups) {
+          if (!g.key) {
+            const pass = enc.beginRenderPass({ colorAttachments: [{
+              view: gpu.ctx.getCurrentTexture().createView(),
+              clearValue: { r: clear[0], g: clear[1], b: clear[2], a: 1 },
+              loadOp: 'clear', storeOp: 'store' }] });
+            pass.setViewport(0, 0, gpu.canvasW, gpu.canvasH, 0, 1);
+            for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu);
+            pass.end();
+            continue;
+          }
+          const colors = [];
+          let ok = true;
+          for (const serial of g.items[0].p.rtsnap) {
+            if (!serial) continue;
+            const t = this.targetTexture(device, serial);
+            if (!t) { ok = false; break; }
+            const k = 'c' + serial;
+            const first = !touched.has(k);
+            touched.add(k);
+            colors.push({ view: t.view, storeOp: 'store',
+                          loadOp: first ? 'clear' : 'load',
+                          clearValue: { r: clear[0], g: clear[1], b: clear[2], a: 1 } });
+          }
+          if (!ok || !colors.length) { this.skip('renderTarget'); continue; }
+          let depth = null;
+          const ds = g.items[0].p.depthsnap;
+          if (ds) {
+            const dt = this.depthTexture(device, ds);
+            if (!dt) { this.skip('renderTarget'); continue; }
+            const dk = 'd' + ds;
+            const first = !touched.has(dk);
+            touched.add(dk);
+            depth = { view: dt.view, depthStoreOp: 'store',
+                      depthLoadOp: first ? 'clear' : 'load', depthClearValue: 1.0 };
+          }
+          const pass = enc.beginRenderPass({ colorAttachments: colors,
+                                             depthStencilAttachment: depth || undefined });
+          const t0 = this.targetTexture(device, g.items[0].p.rtsnap.find((x) => x));
+          pass.setViewport(0, 0, t0.width, t0.height, 0, 1);
+          for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0);
+          pass.end();
+          frameTarget = t0;
+        }
+        if (frameTarget) {
+          this.blitToCanvas(device, enc, gpu, frameTarget);
+          lastTarget = frameTarget;
+        }
+        this.frames++;
+      }
+
+      if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
+      if (lastTarget && this.frames % 120 === 109) await this.probeTarget(device, lastTarget);
+      device.queue.submit([enc.finish()]);
+      if (this.frames === 1)
+        this.push('nvn-replay: first frame ' + todo.length + ' draws, ' +
+                  this.pipeCache.size + ' layouts, clear ' +
+                  clear.map((v) => v.toFixed(2)).join(','));
+    } catch (e) {
+      this.skip('frameError');
+      if (this.reasons.frameError === 1)
+        this.push('nvn-replay: frame error: ' + String((e && e.message) || e).slice(0, 300));
+    } finally {
+      if (deferred.length)
+        this.pending = deferred.concat(this.pending).slice(0, this.pendingMax);
+      this.busy = false;
+    }
+  }
+
+  /* Apply nvnTextureWriteTexels records to WebGPU textures. The source rows
+     are linear, exactly what writeTexture wants, so no swizzle is needed. */
+  /* One draw inside an already-open pass. */
+  drawPacket(pass, { p, pipe }, device, cache, gpu, target) {
+    const bg = this.bindGroup(device, pipe, p, cache);
+    if (!bg) return;
+    const heap = this.getModule().HEAPU8;
+    const bufs = [];
+    let ok = true;
+    for (const vb of pipe.buffers) {
+      const bound = p.vb[vb.slot];
+      if (!bound || !bound.addr) { ok = false; break; }
+      const host = this.hostOffset(bound.addr);
+      if (host < 0) { ok = false; break; }
+      const size = Math.max(bound.size >>> 0, vb.arrayStride * Math.max(1, p.count));
+      const len = Math.min(size, heap.length - host);
+      if (!len) { ok = false; break; }
+      const gb = device.createBuffer({ size: Math.max(4, align4(len)),
+                                       usage: GPUBufferUsage.VERTEX,
+                                       mappedAtCreation: true });
+      new Uint8Array(gb.getMappedRange()).set(heap.subarray(host, host + len));
+      gb.unmap();
+      bufs.push({ slot: vb.slot, buf: gb });
+    }
+    let ib = null, ifmt = null;
+    if (p.indexed) {
+      const esz = INDEX_BYTES[p.itype] || 2;
+      const bytes = esz * p.count;
+      if (esz === 1) {
+        /* WebGPU has no uint8 index format: widen to uint16. */
+        const host = this.hostOffset(p.indexAddr);
+        if (host >= 0 && host + bytes <= heap.length) {
+          const out = new Uint16Array(p.count);
+          for (let i = 0; i < p.count; i++) out[i] = heap[host + i];
+          ib = device.createBuffer({ size: align4(p.count * 2),
+                                     usage: GPUBufferUsage.INDEX,
+                                     mappedAtCreation: true });
+          new Uint8Array(ib.getMappedRange()).set(new Uint8Array(out.buffer));
+          ib.unmap();
+          ifmt = 'uint16';
+        }
+      } else {
+        ib = this.guestBuffer(device, p.indexAddr, bytes, GPUBufferUsage.INDEX);
+        ifmt = esz === 2 ? 'uint16' : 'uint32';
+      }
+      if (!ib) ok = false;
+    }
+    if (!ok) { this.skip('buffers'); return; }
+
+    const W = target ? target.width : gpu.canvasW;
+    const H = target ? target.height : gpu.canvasH;
+    pass.setPipeline(pipe.pipeline);
+    pass.setBindGroup(0, bg);
+    for (const { slot, buf } of bufs) pass.setVertexBuffer(slot, buf);
+    if (p.indexed) pass.setIndexBuffer(ib, ifmt);
+    if (p.vp.length === 4 && p.vp[2] > 0 && p.vp[3] > 0)
+      pass.setViewport(p.vp[0], p.vp[1], p.vp[2], p.vp[3], 0, 1);
+    if (p.sc.length === 4 && p.sc[2] > 0 && p.sc[3] > 0) {
+      const x = Math.max(0, Math.min(p.sc[0], W));
+      const y = Math.max(0, Math.min(p.sc[1], H));
+      const w = Math.max(0, Math.min(p.sc[2], W - x));
+      const h = Math.max(0, Math.min(p.sc[3], H - y));
+      if (w && h) pass.setScissorRect(x, y, w, h);
+    }
+    const instances = Math.max(1, p.instances >>> 0);
+    if (p.indexed) pass.drawIndexed(p.count, instances);
+    else pass.draw(p.count, instances, p.first >>> 0, 0);
+    this.draws++;
+    this.stats.last = { prog: p.prog, count: p.count, indexed: !!p.indexed,
+                        buffers: bufs.length, ub: p.ub.length };
+  }
+
+  /* Read back the final target now and then: evidence of whether the draws
+     put any colour on screen independent of when a screenshot is taken. */
+  async probeTarget(device, src) {
+    if (!src || src.format !== 'rgba8unorm') return;
+    const bpr = Math.ceil(src.width * 4 / 256) * 256;
+    let buf;
+    try {
+      buf = device.createBuffer({ size: bpr * src.height,
+                                  usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const enc = device.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: src.tex, mipLevel: 0, origin: [0, 0, 0] },
+                              { buffer: buf, bytesPerRow: bpr, rowsPerImage: src.height },
+                              [src.width, src.height, 1]);
+      device.queue.submit([enc.finish()]);
+      await buf.mapAsync(GPUMapMode.READ);
+      const a = new Uint8Array(buf.getMappedRange());
+      let nz = 0, maxv = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        const v = a[i] + a[i + 1] + a[i + 2];
+        if (v) nz++;
+        if (v > maxv) maxv = v;
+      }
+      const total = (a.length / 4) || 1;
+      buf.unmap();
+      buf.destroy();
+      this.push('nvn-replay: target ' + src.width + 'x' + src.height + ' non-black ' +
+                (100 * nz / total).toFixed(1) + '% max ' + maxv + ' @frame ' + this.frames);
+    } catch (e) {
+      try { if (buf) { buf.destroy(); } } catch (e2) {}
+      if (this.probeErr !== 1) { this.probeErr = 1;
+        this.push('nvn-replay: target probe failed: ' + String((e && e.message) || e).slice(0, 160)); }
+    }
+  }
+
+  /* Copy the final target onto the swapchain with a fullscreen triangle. */
+  blitToCanvas(device, enc, gpu, src) {
+    if (!this._blit) {
+      const code = '@group(0) @binding(0) var samp: sampler;\n' +
+        '@group(0) @binding(1) var img: texture_2d<f32>;\n' +
+        'struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n' +
+        '@vertex fn vs(@builtin(vertex_index) i: u32) -> V {\n' +
+        '  var p = array<vec2<f32>,3>(vec2(-1.0,-1.0), vec2(-1.0,3.0), vec2(3.0,-1.0));\n' +
+        '  var t = array<vec2<f32>,3>(vec2(0.0,1.0), vec2(0.0,-1.0), vec2(2.0,1.0));\n' +
+        '  return V(vec4<f32>(p[i], 0.0, 1.0), t[i]);\n' +
+        '}\n' +
+        '@fragment fn fs(v: V) -> @location(0) vec4<f32> { return textureSample(img, samp, v.uv); }\n';
+      const mod = device.createShaderModule({ code });
+      this._blit = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module: mod, entryPoint: 'vs' },
+        fragment: { module: mod, entryPoint: 'fs', targets: [{ format: gpu.format }] },
+        primitive: { topology: 'triangle-list' },
+      });
+      this._blitSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    }
+    const bg = device.createBindGroup({
+      layout: this._blit.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: this._blitSampler },
+                { binding: 1, resource: src.view }],
+    });
+    const pass = enc.beginRenderPass({ colorAttachments: [{
+      view: gpu.ctx.getCurrentTexture().createView(),
+      clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }] });
+    pass.setPipeline(this._blit);
+    pass.setBindGroup(0, bg);
+    pass.draw(3);
+    pass.end();
+    this.blits = (this.blits || 0) + 1;
+    if (this.blits === 1) this.push('nvn-replay: first blit ' + src.width + 'x' + src.height + ' ' + src.format);
+  }
+}

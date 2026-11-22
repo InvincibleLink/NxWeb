@@ -43,3 +43,6 @@ shader-cache/
 
 # Local editor state
 .vscode/*.local.json
+
+# Claude Code personal overrides (project rules live in .claude/CLAUDE.md)
+.claude/settings.local.json
