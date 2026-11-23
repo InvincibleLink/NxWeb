@@ -851,3 +851,11 @@
   - `[sg]` 观测：主线程**确实**向 worker 的 cond `0xaaba1190` 广播（`lr=0x4325edc`，位于 SDK `MessageQueue::Send`，tls=主线程）；worker 被唤醒后自信号 `0xaaba118c`（`lr=0x43263b8`）并**立即再次等待**。即唤醒/futex 链路正常，worker 醒来后没有取到可执行任务。
   - `Job::TryStart`（`0x226dbb0`）语义：仅当 `[job+0xd4] ∈ {3,4,5}` 且 `item == [job+0xc8]` 时才 `Send(cb=job+0x38)`/Jam，否则返回 0。全轮 `[ts]` 从未对本 Job 触发。
   - 结论（已验证）：worker 与消息队列机制工作正常；缺的是**任务入队/启动的一方**（或任务状态 `+0xd4/+0xc8` 与取用条件不匹配）。下一步：从 `[stacktop-32]` 取 worker 真实入口并转储 owner `0xaaba41c0`，确认 worker 的取任务条件与任务链。
+
+- **装载 worker 的任务循环语义（静态，2026-11-24 00:20）**：
+  - worker 线程入口链：SDK trampoline `0x432e240` → `[stacktop-32]`=`0x4329e20`（线程包装：等 `[arg+0x40]` 状态就绪）→ invoker `0x226cec0(x0=线程对象 0xaaba1118)`。
+  - 线程对象 `0xaaba1118` 的 vtable **`0x3bec4c0`** 是 Job 子类（与 `0x3bceae8` 同族）：`+0x98=0x226dbb0(TryStart)`、`+0xa0=0x226dc10(Pop)`；**`+0x80=0x226db10`（Execute 循环）**、`+0x88=0x29305b0`（命令处理）。
+  - `0x226db10`（Execute）：对嵌入队列 `this+0x38` 做 `Receive`/`TryReceive`；若取到的 item `== [this+0xc8]`（完成哨兵）则返回（线程结束）；否则调用 `[vt+0x88]=0x29305b0` 后继续循环。
+  - `0x29305b0`（命令处理）：先等待 `this+0x100` 的事件，再遍历 `this+0x138` 的请求链，逐项调用其虚方法（`+32`）并处理完成标志（`+0x40/+64`）。
+  - 即：worker 的“装载请求”在 `this+0x138` 链表里；消息只是唤醒信号。全轮 `[sg]` 显示主线程两次向 worker cond 发广播（worker 醒来后立即回到 Receive），且 `[itm]` 证明请求 Job 的载荷从未填充 —— **请求链 `this+0x138` 为空** 或链路未建立。
+  - 下一步：`exp=12`（TEMP DEBUG）在 state-4 停驻时向 worker 队列投递唤醒消息，观察 `this+0x138` 链是否被处理、AIDef 是否被打开；据此区分“丢失唤醒”与“请求链为空/未被挂接”。
