@@ -639,3 +639,11 @@
   - 现象：场景事件（`0xa06e35d8` 等）确实在被 `SignalToAddress` 反复置位并被等待者取走，但外层 loader 的状态 `+0x9c` 从未推进到 0。
   - 嫌疑：我们的 `svc_wait_address` 有两条返回路径——收到 token 时返回 **0**，靠字变化自检时返回 **NX_RESULT_INVALID_STATE (0xfa01)**。SDK 的 `TimedWaitLightEvent` 对非 0 结果走错误分支（L_325030），可能因此跳过“事件已触发”的后续记账（而不会 Abort）。
   - 验证方法（只读）：在 `svc_wait_address` 返回前对场景事件地址（`0xa0..–0xb0..`）记录**返回码与路径**（token/自检/超时），确认事件被消费时返回的是 0 还是 0xfa01；若大多是 0xfa01，则修正返回语义（自检命中按成功返回 0，与 Horizon 行为一致），再复测 state 4 是否推进。
+
+- **返回码假设已排除（2026-11-23 02:30）**：
+  - 逐行核对 SDK `TimedWaitLightEventImpl`（0x4324fb8..0x4324ffc）：
+    - `result == 0` → 返回 true；
+    - `result == 0xea01`（超时）→ `(0xea01|0x1000)&0x3fffff == 0xfa01` → 走 `L_324ffc` 返回 false；
+    - `result == 0xfa01`（我们的自检命中）→ `(0xfa01|0x1000)&0x3fffff == 0xfa01` → 同样走 `L_324ffc` 返回 **true**。
+  - 因此“自检路径返回 0xfa01 会被当成错误”是错的；我们的 WaitForAddress 返回语义与 SDK 期望一致，不是死锁原因。
+  - 下一步回到装载完成写入者的排查：优先查构造 `ldr+0x9c=2` 的代码同族分支（写 0/清理的分支），以及装载 tick `0x1dfd8b0` 内部依赖的计数器（子对象 B `+0x18=0x100` 等）。
