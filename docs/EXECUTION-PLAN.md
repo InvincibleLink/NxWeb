@@ -908,3 +908,10 @@
   - 节点计时：`byte[this+0x4d]`（仅由 vtable `+0x28` 完成设置器置 1）为门；置位后 poll 每次把 `float[this+0x40]` 累加一个常量并夹到 `float[this+0x3c]`；处理器的完成判定正是 `float[nodeBase+0x40] > 0`。
   - 结论（已验证）：**模式的“启动计时”闸门 `byte[+0x4d]` 从未被置位**（设置器 0x2930580 从未调用），因此即便反复 poll，计时进度也不会前进。
   - 下一步：`exp=13`（向 worker 队列突发投递唤醒消息）验证“重复 poll 是否推进计时”；同时定位应为节点调用 `vt[+0x28]`（Activate）的一方——它才是死锁链真正缺失的调用者。
+
+- **exp=13 结果：重复 poll 不推进计时；Clear 被调用、Activate 从未调用（2026-11-24 03:00，已验证）**：
+  - 在 stage-4 向 worker 队列突发投递消息（cap=1，实测送达 20 条，worker 逐条处理）：节点计时字段始终 `f40=0 f50=0 b4d=0` —— **仅靠重复处理/轮询不会推进计时**。
+  - `[nset] a=0x29305a0 x0=0xaaba4cb8 lr=0x29303e4 tid=18`（以及 `0xaaba53a0`）：**Clear 设置器（vtable `+0x48` 槽）在 boot 期被 poll 的“无表”分支调用**（`[this+0x30] != 0` 时调用 `vt[+0x48]` 并清零 index）。
+  - 关键否定：**Activate 设置器 `0x2930580`（vtable `+0x28` 槽，置 `byte[+0x4d]=1`、`float[+0x50]=1.0`）从未被调用**；没有它，poll 的计时分支永不执行。
+  - 证实节点 `this` == 节点基址（`0xaaba4cb8`），字段 `+0x4d/+0x50` 与 ours 采样一致。
+  - 下一步（已构建，build61）：`[ndvt]` 在 `a∈{0xaaba4cb8,0xaaba53a0} 且 v==0x3bec478` 时记录构造瞬间的 `pc/lr`，定位节点构造者，并在其邻域查找应有的 Activate 调用。
