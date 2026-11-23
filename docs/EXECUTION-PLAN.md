@@ -844,3 +844,10 @@
   - 全轮 `[fs] open` 中**没有 AIDef_Game.product.byml**：请求在“flow → 编排器 → worker/fs”之间丢失；worker 线程（tid=18，entry `0x432e240`，arg `0xaaba4000`）启动后一直阻塞在 sdk 消息队列，未收到任何装载命令。
   - 编排器在 `0x2837eac..0x2838190` 创建 Job（vt `0x3bceae8`、state 3、`memset(payload,0,0x480)`）并链入 `[owner+0x148]`，此后再无启动/填参。
   - 结论（已验证）：**flow 的装载请求没有被 worker 消费**；下一步用 `[ct] arg…` 转储 worker 参数块（含真实线程函数指针与 Job 字段），并对“谁应向该 worker 队列投递”加只读探针；并行用 `exp=1` 阶梯 + 新计数器语义观察 state 11 的标题装载是否改变。
+
+- **装载 worker 的真实身份与唤醒链路（2026-11-24 00:05）**：
+  - `[ct] arg…` 转储（arg=`0xaaba4000`）：`+0x48=0xaaba2000`（栈底）、`+0x50=0x64ff000`、`+0x58=0x2000`（栈）、`+0x60=0xaaba1118`（线程对象，vtable **`0x3bec4c0`**，即编排器在 `0x2837f9c` 处构造的对象）、`+0x68=0x226cec0`（SDK 线程 trampoline 的 invoker）；`arg+0x348`=Job（vt `0x3bceae8`、`+0x18=3`、owner=`0xaaba41c0`）。
+  - SDK trampoline `0x432e240` 的实际线程函数取自 `[stacktop-32]`（`stacktop=[arg+0x50]+[arg+0x58]`），已加入 `[wk2]` 转储。
+  - `[sg]` 观测：主线程**确实**向 worker 的 cond `0xaaba1190` 广播（`lr=0x4325edc`，位于 SDK `MessageQueue::Send`，tls=主线程）；worker 被唤醒后自信号 `0xaaba118c`（`lr=0x43263b8`）并**立即再次等待**。即唤醒/futex 链路正常，worker 醒来后没有取到可执行任务。
+  - `Job::TryStart`（`0x226dbb0`）语义：仅当 `[job+0xd4] ∈ {3,4,5}` 且 `item == [job+0xc8]` 时才 `Send(cb=job+0x38)`/Jam，否则返回 0。全轮 `[ts]` 从未对本 Job 触发。
+  - 结论（已验证）：worker 与消息队列机制工作正常；缺的是**任务入队/启动的一方**（或任务状态 `+0xd4/+0xc8` 与取用条件不匹配）。下一步：从 `[stacktop-32]` 取 worker 真实入口并转储 owner `0xaaba41c0`，确认 worker 的取任务条件与任务链。
