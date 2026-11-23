@@ -602,6 +602,25 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     c->x[0] = NVN_CMD_HANDLE_BASE + ++g_cmd_serial;
     return 1;
   }
+  if (name_is(n, "nvnCommandBufferReportCounter")) {
+    /* The GPU reports a monotonic timestamp into the counter slot the guest
+       handed us ((cb, counter kind, address)).  Our command stream executes
+       synchronously, so write the value now; keep it strictly increasing so a
+       start/end pair always yields a positive delta. */
+    uint64_t addr = a2 >= 0x10000ull ? a2 : (a1 >= 0x10000ull ? a1 : 0);
+    if (addr && addr + 8 <= nx_mem_size) {
+      static uint64_t last;
+      uint64_t now = (nx_read_counter() * 1250ull) / 24ull;
+      if (now <= last) now = last + 1;
+      last = now;
+      nx_st64(c, addr, now);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferResetCounter")) {
+    /* Reset marker: nothing guest-visible to clear in our synchronous stream. */
+    c->x[0] = 0; return 1;
+  }
   if (name_is(n, "nvnMemoryPoolBuilderSetStorage")) {
     NvnObj *o = nvn_obj(a0, O_MPB, 1);
     if (o) { o->a = a1; o->b = a2; }
@@ -1533,7 +1552,8 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
       guest_str_at(c, c->x[1], name, sizeof name);
       unsigned before = g_proc_count;
       NvnProc *q = proc_find(name);
-      static unsigned fetched;
+      /* Announce each newly resolved proc once: bring-up tests key off these. */
+      if (q && g_proc_count != before) fprintf(stderr, "[nvn] proc %s\n", name);
       c->x[0] = q ? proc_addr(q) : 0;
       break;
     }
@@ -1544,8 +1564,15 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
          device that satisfies those and zero for anything else. */
       uint64_t pname = c->x[1], out = c->x[2];
       uint32_t v = 0;
-      if (pname == 0) v = 0x35;
-      else if (pname == 1) v = 0x137;
+      /* Log the feature-level answers once: the bring-up tests and the page
+         milestone markers key off these lines. */
+      if (pname == 0) {
+        v = 0x35;
+        { static int once; if (!once++) fprintf(stderr, "[nvn] DeviceGetInteger pname=0 -> 0x35\n"); }
+      } else if (pname == 1) {
+        v = 0x137;
+        { static int once; if (!once++) fprintf(stderr, "[nvn] DeviceGetInteger pname=1 -> 0x137\n"); }
+      }
       if (out) nx_st32(c, out, v);
       c->x[0] = 0;
       break;
@@ -1649,6 +1676,30 @@ __attribute__((used)) uint32_t nx_nvn_draw_count(void) {
 __attribute__((used)) uint32_t nx_nvn_draw_addr(void) { return (uint32_t)(uintptr_t)g_draws; }
 __attribute__((used)) uint32_t nx_nvn_draw_size(void) { return (uint32_t)sizeof(NvnDrawPacket); }
 __attribute__((used)) uint32_t nx_nvn_draw_slots(void) { return NVN_DRAW_SLOTS; }
+
+/* Stage-loader state the host uses to pace the replay: while the guest is
+   still loading, replaying every draw competes with its loader threads. */
+__attribute__((used)) uint32_t nx_nvn_stage_state(void) {
+  uint32_t st = 0xffffffffu;
+  if (0x3c9f420ull + 4 <= nx_mem_size) memcpy(&st, nx_mem + 0x3c9f420ull, 4);
+  return st;
+}
+
+/* Stage loader's load status ([scene+0x8d0]+0x40): 6 means the current load
+   is complete and the fade may proceed. */
+__attribute__((used)) uint32_t nx_nvn_load_state(void) {
+  uint32_t v = 0xffffffffu;
+  if (0x3c9f320ull + 8 <= nx_mem_size) {
+    uint64_t sc = 0;
+    memcpy(&sc, nx_mem + 0x3c9f320ull, 8);
+    if (sc && sc + 0x8d8 <= nx_mem_size) {
+      uint64_t o = 0;
+      memcpy(&o, nx_mem + sc + 0x8d0, 8);
+      if (o && o + 0x44 <= nx_mem_size) memcpy(&v, nx_mem + o + 0x40, 4);
+    }
+  }
+  return v;
+}
 
 /* Texture descriptor for a bound handle: fills g_tex_desc (24 u32, layout
    documented in runtime/web/nvn-replay.js) and returns 1, or returns 0 when
@@ -1874,7 +1925,11 @@ __attribute__((used)) uint32_t nx_nvn_init_log_cap(void) { return NVN_INIT_LOG; 
 /* nvnBootstrapLoader(const char* name): the entry for that proc. */void nx_nvn_bootstrap(Ctx *c) {
   char name[72];
   guest_str_at(c, c->x[0], name, sizeof name);
+  unsigned before = g_proc_count;
   NvnProc *p = proc_find(name);
+  /* Announce each newly resolved proc once (the device bootstrap resolves the
+     core procs before the guest's own GetProcAddress loop runs). */
+  if (p && g_proc_count != before) fprintf(stderr, "[nvn] proc %s\n", name);
   c->x[0] = p ? proc_addr(p) : 0;
   if (!p) fprintf(stderr, "[nvn] bootstrap: no proc for \"%s\"\n", name);
   (void)g_sampling;

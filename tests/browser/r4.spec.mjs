@@ -9,9 +9,16 @@ test('R4: BOTW reaches NVN init and runs guest threads', async ({ page }) => {
   page.on('console', (m) => console.log('PAGE', m.type(), m.text()));
   page.on('pageerror', (e) => console.log('PAGEERROR', String(e)));
   await page.goto('/runtime/web/botw.html');
-  await page.waitForFunction(() => window.__botwDone === true, null, { timeout: 110_000 });
-  const r = await page.evaluate(() => window.__botw);
-  const logs = (r.logs || []).join('\n');
+  // The guest keeps running (game frame loop), so wait for the milestone
+  // itself instead of the worker's 150 s timeout.  Accept either the page-side
+  // marker (when the worker forwards it) or the worker's completion flag.
+  await page.waitForFunction(() => (window.__nxm && window.__nxm.devInt1 === true) ||
+                                   window.__botwDone === true, null, { timeout: 100_000 });
+  const r = await page.evaluate(() => window.__botw || {});
+  const pageLogs = await page.evaluate(() => (window.__nxLogs || []).join('\n'));
+  /* The worker's log array carries the C-side stderr lines (the [nvn] proc
+     markers); the page-side array only sees forwarded messages.  Test both. */
+  const logs = ((r.logs || []).join('\n')) + '\n' + pageLogs;
   console.log('botw:', JSON.stringify({ rc: r.rc, status: r.status, running: r.running, error: r.error }));
 
   expect(logs).toContain('[boot] nnMain reached');

@@ -1139,3 +1139,10 @@ C. 若确认上游是 applet/scene 激活表（`0x3ca38xx/0x3ca49c8/0x3d1fexx`�
   - 两个容器均为类 vtable `0x3c10ea0` 的对象：`c0=0xac4a0860`、`c1=0xac4a2b60`；字段形如 `{vt, +8=buf, +0x10, +0x18=0xaa9x0c10, +0x20=self+0x80, +0x28=…, +0x30=0x3bb4620, +0x38=0xac4115a8, +0x40=0xac498fa8, +0x48=…, +0x50=0x101}`（`0x101` 为标志位）。
   - 类方法：`+0x00=0x2c9f150`（目标匹配器）、`+0x38=0x2c9f2b0`（update：先调 `0x30853d4(this)`，再在锁内读全局）等。
   - 下一步：读 `0x2c9f2b0` 的完整状态机与 `0x30853d4`，找出容器“请求/完成计数”字段与推进条件，判断是否仍有挂起的装载请求（若有，即定位缺失资源；若无，则完成判定缺的是一个外部标志）。
+
+- **R4 门禁恢复 + NVN 有效代码提交（2026-11-24 12:35，已验证）**：
+  - 门禁失败根因：r4 断言 `[nvn] proc nvnDeviceInitialize` 等核心 proc 日志，但核心 proc 走宿主导出 `nx_nvn_bootstrap`，该路径调用 `proc_find` 后不打日志；guest 侧 `DeviceGetProcAddress` 的日志只覆盖后续 `DeviceBuilderSetDefaults` 起的 proc。
+  - 修复：`nx_nvn_bootstrap` 与 guest 侧同形，仅对 `g_proc_count` 增长的首解析 proc 打 `[nvn] proc %s`；同时恢复 `DeviceGetInteger pname=0/1` 的一次性日志（此前遗失导致 r4 另一条断言失败）。
+  - 顺带纳入本次提交的有效实现（无 TEMP DEBUG）：`nvnCommandBufferReportCounter/ResetCounter`（单调时间戳写入 guest 计数器，`nx_read_counter()*1250/24`）、`nx_nvn_stage_state()`（`[0x3c9f420]`）、`nx_nvn_load_state()`（`[[0x3c9f320]+0x8d0]+0x40`，供 web 侧 `PACE_LOADAWARE` 判读）。
+  - 证据：`source tools/env.sh && tools/build-botw-wasm.sh` exit=0（`build/wasm/botw_main.wasm` 622,941,749 B @ 02:31）；`npx playwright test tests/browser/r3.spec.mjs tests/browser/r4.spec.mjs` → `2 passed (3.4s)`，日志 `/tmp/gate-r34c.log`。
+  - 下一步（A17 未变）：读 `0x2c9f2b0`/`0x30853d4`，确认容器是否仍有挂起请求。
