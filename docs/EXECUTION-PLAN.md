@@ -834,3 +834,13 @@
   - `[rc]` 实测两个调用点：`lr=0x224ebf0` → `(cb, kind=0x10, addr=0x11200000)`；`lr=0x224ed0c` → `(cb, kind=0, addr=0x11200010)`。即 pair（起点/终点）向 **guest 映射缓冲** 报告 GPU 计数/时间戳。
   - 此前 HLE 直接返回 0（无写入），缓冲恒为 0 —— 任何轮询该缓冲的装载/同步逻辑都会永远看到 0。
   - 已实现（N2 项）：`nvnCommandBufferReportCounter` 以单调递增的 64 位时间戳写入该地址（严格递增，保证 delta>0）；`nvnCommandBufferResetCounter` 作为无副作用标记。正在验证它是否解除 state-4 停滞。
+
+- **NVN 计数器实现后 stage 4 不变（2026-11-23 23:45，已验证负结果）**：
+  - `[rc] write 0x11200000/0x11200010` 单调时间戳写入正常（严格递增），但 `?limit=120000&pace=0` 整轮仍为 `st=4 d40=3 f200=9 gate=0`、`sm60=0`。
+  - 结论：**GPU 计数器不是 state-4 的生产者**；该修复保留（属于 N2 正确语义），但死锁另有来源。
+
+- **flow 的资源请求与丢失点（2026-11-23 23:50）**：
+  - flow 状态机在 `0x1e3a9d0` 处构造请求描述符：`{vtable=0x3bb22f8, name="AIDef_Game.product.byml"(@0x361e981), flow+0x348}`，随后调用编排器 `0x28344c0`（大帧函数，含 worker 线程 + Job 构造）。
+  - 全轮 `[fs] open` 中**没有 AIDef_Game.product.byml**：请求在“flow → 编排器 → worker/fs”之间丢失；worker 线程（tid=18，entry `0x432e240`，arg `0xaaba4000`）启动后一直阻塞在 sdk 消息队列，未收到任何装载命令。
+  - 编排器在 `0x2837eac..0x2838190` 创建 Job（vt `0x3bceae8`、state 3、`memset(payload,0,0x480)`）并链入 `[owner+0x148]`，此后再无启动/填参。
+  - 结论（已验证）：**flow 的装载请求没有被 worker 消费**；下一步用 `[ct] arg…` 转储 worker 参数块（含真实线程函数指针与 Job 字段），并对“谁应向该 worker 队列投递”加只读探针；并行用 `exp=1` 阶梯 + 新计数器语义观察 state 11 的标题装载是否改变。
