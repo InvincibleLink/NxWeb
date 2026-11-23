@@ -1146,3 +1146,18 @@ C. 若确认上游是 applet/scene 激活表（`0x3ca38xx/0x3ca49c8/0x3d1fexx`�
   - 顺带纳入本次提交的有效实现（无 TEMP DEBUG）：`nvnCommandBufferReportCounter/ResetCounter`（单调时间戳写入 guest 计数器，`nx_read_counter()*1250/24`）、`nx_nvn_stage_state()`（`[0x3c9f420]`）、`nx_nvn_load_state()`（`[[0x3c9f320]+0x8d0]+0x40`，供 web 侧 `PACE_LOADAWARE` 判读）。
   - 证据：`source tools/env.sh && tools/build-botw-wasm.sh` exit=0（`build/wasm/botw_main.wasm` 622,941,749 B @ 02:31）；`npx playwright test tests/browser/r3.spec.mjs tests/browser/r4.spec.mjs` → `2 passed (3.4s)`，日志 `/tmp/gate-r34c.log`。
   - 下一步（A17 未变）：读 `0x2c9f2b0`/`0x30853d4`，确认容器是否仍有挂起请求。
+
+- **容器类判读修正 + flow 就绪轮询已满足（2026-11-24 13:05，已验证）**：
+  - `0x30853d4` 是基类析构（重设 4 个 vptr，随后对 `+0x30..+0x60` 六个槽做引用计数递减并在归零时调 `vt[+0x20]` 释放）；`0x2c9f2b0`（容器 vt `+0x38`）不是 update，而是“从注册中心反注册”：先跑基类析构，再经 TLS 对象 `vt[+0x18]` 注销。此前“+0x38=update”的表述作废。
+  - 容器 vt `0x3c10ea0` 的 `+0x58=0x2c9f310` 才是投递入口：把 `[x1+0x18]` 指向的对象按其状态 `[obj+0xb4]∈{3,4,6}`（掩码 0x58）推入 `[0x3d20f28]+0x160` 的按索引环（entry=q+0x68+idx*0x18，cap/buf/head/tail）。**stage 11 实测该两环 h=t=0，整轮无推入**。
+  - 管理器对象字段重读（修正此前错位一格的读数）：`+0x98={count=0x1c, cap=0x1c}`、`+0xa0=0x1476a378`（线程表数组）、`+0xa8=0x3bb4620`；`0x2c95150` 的“线程表查找→vt[+0x28] 派发”与这些偏移一致。此前“+0x98 垃圾值”作废。
+  - flow state-9 轮询（`0x1e3a428` 起）：注册表 `[0x3cbf658]=0x1131ba40`，`c188=2`，两项 `vt=0x3bcea90`，`f17c=0x17`（bit0=1 → `vt[+0x28]=0x25d3510` 返回就绪）。`[fl9]` 实测 stage 11 主线程每帧对 job `0xaaba41c0` 就绪返回 1，**flow 的等待条件已满足**，不是停点。
+  - 该 job 的请求链表非空：`head=[job+0x150]=0xaaba4350`，`stride=[job+0x15c]=8`，节点为 `0xaaba4348`/`0xaaba4800`（vt `0x3bceae8`，基类 Job）与 `0xaaba4d10`（vt `0x3bceb20`）；flow 的就绪分支把节点字段拷入 loader 对象 `0xb3ea2e40`（`+0x20..+0x70`）。
+
+- **场景装载任务被“配置”但从未被步进（2026-11-24 13:20，已验证，当前最具体缺口）**：
+  - 任务启动入口 `0x2c4c930(task= x0, desc= x1)` 的调用者全部在场景引擎区（`0x1e03614/0x1e0af34/0x1e0bf54/0x1e0cee0/0x1e1be80`）。`[lst]` 实测 d800 装载任务 `0xb3ee53f0` 在 **st=6 与 st=11 各被配置一次**（`desc` 为栈上临时对象，`f10=0xb3ea4b90`=任务 Job、`f20=0xb3ee53b0`=完成委托对象），随后 `[scene+0x8d0]=task`。
+  - 该函数末尾按 `desc[+9]` 分叉：非 0 → 立即在调用线程上调用步进 `0x2c4cda0(task, thread)`；为 0 → 走 `0x2c4cbb4` 把任务按优先级插入 `[task+0x20]` 线程对象的环形队列。场景引擎传入的 `desc[+9]=0`（`strh wzr,[sp+0x98]`），即“入队、稍后由属主线程步进”。
+  - `[ldx]` 全程只观察到步进 `0x2c4cda0` 被调用一次：`x0=0x75d81ae0`、`st=0`、`tid=11`、`lr=0x2c4cbac`；**d800 的步进从未发生**（`hit=0`）。而 `0x2c4cda0` 正是 `d40: 2→5→4→6` 状态机所在（`0x2c4cef4 mov w8,#6; str w8,[x19,#0x40]`），所以 `d40=3` 永久停驻。
+  - 结论（已验证）：资源/请求侧已就绪，最后缺口是 **d800 任务被插入属主线程队列后无人取出执行**；属主对象为 `[task+0x20]=0xb3ee5200`。
+  - 下一步：定位 `[task+0x20]`（`0xb3ee5200`）线程对象的取任务循环与其等待条件（`+0x28` 容量、`+0x78/+0x80` 线程表），确认是“该线程未创建/未等待此队列”还是“入队失败”；若是前者，对照 `0x2c4cbb4` 的入队成功条件（`[x21+0x24]+task` 槽位为空）确认第二次配置是否覆盖了首次入队。
+  - 证据日志：`/tmp/list-run.log`（`[regd] list`、`[ldx]`）、`/tmp/lst-run.log`（`[lst]`/`[ldx]`）；构建 `build96`（exit=0）。诊断 URL：`?limit=300000&exp=17&pace=1`。
