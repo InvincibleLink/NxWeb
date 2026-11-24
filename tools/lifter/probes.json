@@ -1,0 +1,75 @@
+{
+  "_doc": [
+    "Diagnostic probes injected by the lifter before a guest instruction.",
+    "Keyed by module (main/sdk/subsdk0). Each entry:",
+    "  va    runtime VA (module base + image offset), as seen in a fault or trace",
+    "  fmt   fprintf format string (\\n allowed)",
+    "  args  C expressions, evaluated in the lifted function where `Ctx *c` is in scope",
+    "  limit max hits (default 200); the counter is per probe per instruction",
+    "  if    optional C condition guarding the probe",
+    "Generated trees under build/lift are disposable: probes live here so a relift",
+    "keeps them. Keep output bounded - every line reaches the browser console."
+  ],
+  "main": [
+    {
+      "va": "0x02bfa150",
+      "fmt": "[k0] loader kick x0=%#llx x1=%#llx lr=%#llx tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[0]",
+        "(unsigned long long)c->x[1]",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 600
+    },
+    {
+      "va": "0x02bf8560",
+      "fmt": "[ld] completion x0=%#llx x1=%#llx x2=%#llx lr=%#llx tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[0]",
+        "(unsigned long long)c->x[1]",
+        "(unsigned long long)c->x[2]",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 600
+    },
+    {
+      "va": "0x01e13d70",
+      "fmt": "[tx] poll-pass x0=%#llx x19=%#llx s420=%#x s430=%#x tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[0]",
+        "(unsigned long long)c->x[19]",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned)nx_ld32(c, 0x3c9f430ull)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 400
+    },
+    {
+      "va": "0x01e13e4c",
+      "fmt": "[tx2] publish m=%#llx b8=%#x c0=%#llx c8=%#llx tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[21]",
+        "(unsigned)(c->x[21] && c->x[21] + 0xbc < nx_mem_size ? nx_ld32(c, c->x[21] + 0xb8) : 0xffffffffu)",
+        "(unsigned long long)(c->x[21] && c->x[21] + 0xc8 < nx_mem_size ? nx_ld64(c, c->x[21] + 0xc0) : 0ull)",
+        "(unsigned long long)(c->x[21] && c->x[21] + 0xd0 < nx_mem_size ? nx_ld64(c, c->x[21] + 0xc8) : 0ull)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 400
+    },
+    {
+      "va": "0x01e0bf5c",
+      "fmt": "[tj] scene-job job=%#llx j20=%#llx j28=%#llx j40=%#x j58=%#x tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[8]",
+        "(unsigned long long)(c->x[8] && c->x[8] + 0x28 < nx_mem_size ? nx_ld64(c, c->x[8] + 0x20) : 0ull)",
+        "(unsigned long long)(c->x[8] && c->x[8] + 0x30 < nx_mem_size ? nx_ld64(c, c->x[8] + 0x28) : 0ull)",
+        "(unsigned)(c->x[8] && c->x[8] + 0x44 < nx_mem_size ? nx_ld32(c, c->x[8] + 0x40) : 0xffffffffu)",
+        "(unsigned)(c->x[8] && c->x[8] + 0x5c < nx_mem_size ? nx_ld32(c, c->x[8] + 0x58) : 0xffffffffu)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 20
+    }
+  ]
+}
