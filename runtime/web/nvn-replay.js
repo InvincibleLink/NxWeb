@@ -938,7 +938,10 @@ export class NvnReplayer {
       }
 
       if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
-      if (lastTarget && this.frames % 120 === 109) await this.probeTarget(device, lastTarget);
+      if (lastTarget && this.frames - (this.lastProbe || 0) >= 120) {
+        this.lastProbe = this.frames;
+        await this.probeTarget(device, lastTarget);
+      }
       device.queue.submit([enc.finish()]);
       if (this.frames === 1)
         this.push('nvn-replay: first frame ' + todo.length + ' draws, ' +

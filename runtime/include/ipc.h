@@ -44,11 +44,17 @@ void *nx_ipc_handle_get(uint32_t h, int session);
 #define NX_EVENT_BASE 0x200u
 uint32_t nx_event_create(int auto_clear);
 void nx_event_signal(uint32_t h);
+void nx_event_reset(uint32_t h);
 void nx_event_close(uint32_t h);
 int nx_event_known(uint32_t h);
 int nx_event_signaled(uint32_t h);
 /* 0 when the event was signalled, 0xEA01 on timeout. */
 uint32_t nx_event_wait(uint32_t h, uint64_t timeout_ns);
+
+/* Bring-up counters reported by the worker's periodic status line: one audio
+   update per guest frame, one successful wait per frame swap. */
+uint64_t nx_audren_update_count(void);
+uint64_t nx_event_wait_success_count(void);
 
 void ipc_out(IpcResponse *rs, const void *p, uint32_t n);
 const void *ipc_arg(const IpcRequest *rq, uint32_t off, uint32_t n);

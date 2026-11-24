@@ -73,8 +73,25 @@ static int mount_of(const char *path, const char **rest) {
   return -1;
 }
 
-static FsFile *file_for(Ctx *c, uint64_t h) {
-  (void)c;
+/* TEMP DEBUG: guest frame-pointer backtrace. */
+static void guest_bt(Ctx *c, const char *tag) {
+  uint64_t fp = c->x[29];
+  static unsigned bn;
+  if (bn++ > 3) return;
+  fprintf(stderr, "[bt] %s pc=%#llx tid=%u%s\n", tag, (unsigned long long)c->pc,
+          nx_host_tid(), nx_is_boot_thread() ? "M" : "");
+  for (int i = 0; i < 14; i++) {
+    if (fp < 0x1000 || fp > nx_mem_size - 16) break;
+    uint64_t nfp = nx_ld64(c, fp);
+    uint64_t lr = nx_ld64(c, fp + 8);
+    fprintf(stderr, "[bt]   #%d lr=%#llx fp=%#llx\n", i,
+            (unsigned long long)lr, (unsigned long long)fp);
+    if (nfp <= fp) break;
+    fp = nfp;
+  }
+}
+
+static FsFile *file_for(Ctx *c, uint64_t h) {  (void)c;
   if (h == 0 || h > FS_MAX_FILES) return NULL;
   FsFile *f = &g_files[h - 1];
   return f->used ? f : NULL;
@@ -143,7 +160,11 @@ void nx_fs_is_mounted(Ctx *c) {
 }
 
 /* ---------- open / close ---------- */
+/* TEMP DEBUG: cumulative file I/O counters for the loader investigation. */
+uint64_t nx_fs_opens, nx_fs_reads, nx_fs_bytes;
+
 void nx_fs_open(Ctx *c) {
+  nx_fs_opens++;
   uint64_t out = c->x[0];
   char path[FS_MAX_PATH];
   const char *p = guest_str(c, c->x[1], path, sizeof path);
@@ -155,40 +176,74 @@ void nx_fs_open(Ctx *c) {
     uint64_t off = 0, size = 0;
     int found = nx_romfs_lookup(rest, &off, &size);
     if (found != 0) found = nx_romfs_lookup_alias(rest, &off, &size);
-    if (found != 0) { c->x[0] = R_PATH_NOT_FOUND; return; }
+    if (found != 0) { c->x[0] = R_PATH_NOT_FOUND;
+      { static unsigned fn; if (fn++ < 120) fprintf(stderr, "[fs] MISS %s\n", p); }
+      return; }
     f = alloc_file();
     if (!f) { c->x[0] = R_PATH_NOT_FOUND; return; }
     f->kind = M_ROM; f->off = off; f->size = size;
   } else if (kind >= 0) {
     f = find_vfile(p);
-    if (!f) { c->x[0] = R_PATH_NOT_FOUND; return; }
+    if (!f) { c->x[0] = R_PATH_NOT_FOUND;
+      { static unsigned fn; if (fn++ < 120) fprintf(stderr, "[fs] MISS %s\n", p); }
+      return; }
   } else {
-    c->x[0] = R_PATH_NOT_FOUND; return;
+    c->x[0] = R_PATH_NOT_FOUND;
+    { static unsigned fn; if (fn++ < 120) fprintf(stderr, "[fs] MISS %s\n", p); }
+    return;
   }
   if (out) nx_st32(c, out, (uint32_t)handle_of(f));
+  { static unsigned on; if (on++ < 200)
+      fprintf(stderr, "[fs] open %s off=%#llx size=%#llx tid=%u%s lr=%#llx\n", p,
+              (unsigned long long)f->off, (unsigned long long)f->size,
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)c->x[30]); }
+  if (f->size == 0x600b4aull) guest_bt(c, "open-common-sblarc");
   c->x[0] = 0;
 }
 
 void nx_fs_get_size(Ctx *c) {
   FsFile *f = file_for(c, c->x[1]);
   if (!f) { c->x[0] = R_PATH_NOT_FOUND; return; }
+  { static unsigned gn; if (gn++ < 300 && f->size >= 0x1000)
+      fprintf(stderr, "[fs] getsize tid=%u%s h=%#llx size=%#llx lr=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)c->x[1], (unsigned long long)f->size,
+              (unsigned long long)c->x[30]); }
   if (c->x[0]) nx_st64(c, c->x[0], f->size);
   c->x[0] = 0;
 }
 
 static uint32_t fs_read(Ctx *c, uint64_t h, uint64_t off, uint64_t buf, uint64_t n) {
+  nx_fs_reads++; nx_fs_bytes += n;
   FsFile *f = file_for(c, h);
   if (!f || off > f->size) return R_PATH_NOT_FOUND;
   if (off + n > f->size) n = f->size - off;
+  { static unsigned rn; if (rn++ < 400)
+      fprintf(stderr, "[fs] read h=%#llx off=%#llx n=%#llx file_off=%#llx\n",
+              (unsigned long long)h, (unsigned long long)off, (unsigned long long)n,
+              (unsigned long long)f->off); }
   if (n) {
     uint64_t dst = nx_g2p(buf, (size_t)n, c->pc);
     if (f->kind == M_ROM) {
       int got = nx_romfs_read(f->off + off, nx_mem + dst, (size_t)n);
+      if (n <= 16) fprintf(stderr, "[fs] xhr file=%#llx got=%d\n",
+                           (unsigned long long)f->size, got);
       if (got < 0) return R_PATH_NOT_FOUND;
       n = (uint64_t)got;
     } else {
       memcpy(nx_mem + dst, f->data + off, (size_t)n);
     }
+    if (f->size == 0x1d8102ull) { }
+    if (f->size == 0x600b4aull) guest_bt(c, "read-common-sblarc");
+    { static unsigned an; if (an++ < 300 && f->size >= 0x1000) {        uint64_t dp = nx_g2p(buf, 8, c->pc);
+        fprintf(stderr, "[fs] bigread tid=%u%s file=%#llx off=%#llx n=%#llx lr=%#llx dst=%#llx b=%02x%02x%02x%02x\n",
+                nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+                (unsigned long long)f->size, (unsigned long long)off,
+                (unsigned long long)n, (unsigned long long)c->x[30],
+                (unsigned long long)buf, (unsigned)nx_mem[dp],
+                (unsigned)nx_mem[dp + 1], (unsigned)nx_mem[dp + 2], (unsigned)nx_mem[dp + 3]);
+    } }
   }
   return 0;
 }
@@ -231,6 +286,11 @@ void nx_fs_flush(Ctx *c) { c->x[0] = 0; }
 void nx_fs_close(Ctx *c) {
   FsFile *f = file_for(c, c->x[0]);
   if (f) {
+    { static unsigned cn; if (cn++ < 300 && f->size >= 0x1000)
+        fprintf(stderr, "[fs] close tid=%u%s h=%#llx size=%#llx lr=%#llx\n",
+                nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+                (unsigned long long)c->x[0], (unsigned long long)f->size,
+                (unsigned long long)c->x[30]); }
     if (f->kind != M_ROM) free(f->data);
     memset(f, 0, sizeof *f);
   }
@@ -300,6 +360,10 @@ void nx_fs_delete_dir(Ctx *c) { c->x[0] = 0; }
 
 void nx_fs_open_dir(Ctx *c) {
   uint64_t out = c->x[0];
+  { char path[FS_MAX_PATH];
+    const char *p = guest_str(c, c->x[1], path, sizeof path);
+    fprintf(stderr, "[fs] opendir %s tid=%u lr=%#llx\n", p ? p : "(null)",
+            nx_host_tid(), (unsigned long long)c->x[30]); }
   for (int i = 0; i < (int)sizeof g_dirs; i++)
     if (!g_dirs[i]) {
       g_dirs[i] = 1;

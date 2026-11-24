@@ -25,11 +25,21 @@ function push(s) { const t = String(s); logs.push(t); if (logs.length > 400000) 
 let screenCanvas = null;
 let nxModule = null;
 let gpu = null;               /* { device, ctx, pipeline, ubo, format } */
+const _paceParam = new URLSearchParams(location.search).get('pace');
+const PACE = _paceParam === '1' || _paceParam === '2';
+/* pace=1 also pauses at stage 11 until the load reports finished; pace=2 keeps
+   replaying at stage 11 (diagnostic: does the load need frame progress?). */
+const PACE_LOADAWARE = _paceParam === '1';
 let gpuFailed = false;
 let nvnReplay = null;         /* NvnReplayer: captured NVN draws -> WebGPU */
 
+let gpuStarting = false;
 async function setupGpu() {
-  if (gpu || gpuFailed || !screenCanvas) return;
+  /* The canvas handoff and module init can both call this; the async adapter
+     request must not run twice or two devices (and two replays) would race for
+     the canvas. */
+  if (gpu || gpuFailed || gpuStarting || !screenCanvas) return;
+  gpuStarting = true;
   try {
     if (!navigator.gpu) { throw new Error('navigator.gpu unavailable'); }
     const adapter = await navigator.gpu.requestAdapter();
@@ -84,6 +94,10 @@ async function setupGpu() {
     gpu = { device, ctx, pipeline, ubo, bind, format,
             canvasW: screenCanvas.width, canvasH: screenCanvas.height };
     push('webgpu: adapter ready (' + format + ')');
+    /* ?replay=off: diagnostic runs keep the guest and the C-side probes but
+       skip draw replay, which otherwise dominates wall-clock time. */
+    const replayOff = new URLSearchParams(location.search).get('replay') === 'off';
+    if (replayOff) { push('replay: disabled for diagnostics'); return; }
     nvnReplay = new NvnReplayer({
       getModule: () => nxModule,
       getGpu: () => gpu,
@@ -97,6 +111,8 @@ async function setupGpu() {
   } catch (e) {
     gpuFailed = true;
     push('webgpu setup failed: ' + (e && e.message || e));
+  } finally {
+    gpuStarting = false;
   }
 }
 
@@ -109,7 +125,26 @@ function lastClear() {
            ((v >>> 16) & 0xff) / 255, ((v >>> 24) & 0xff) / 255 ];
 }
 
+function stageState() {
+  if (!nxModule || typeof nxModule._nx_nvn_stage_state !== 'function') return -1;
+  return Number(nxModule._nx_nvn_stage_state());
+}
+
+function loadState() {
+  if (!nxModule || typeof nxModule._nx_nvn_load_state !== 'function') return -1;
+  return Number(nxModule._nx_nvn_load_state());
+}
+
 function renderFrame() {
+  /* ?pace=1: while the guest's stage loader is still below the title scene,
+     keep the CPU for its loader threads instead of replaying every draw. */
+  if (PACE) {
+    const st = stageState();
+    /* Pause while the stage loader is below the title scene, and also while
+       its current load (including the title scene at state 11) is unfinished;
+       replaying during either phase starves the guest loader threads. */
+    if (st >= 0 && (st < 11 || (PACE_LOADAWARE && st === 11 && loadState() !== 6))) return;
+  }
   if (!gpu) return;
   const clear = lastClear() || [0.01, 0.02, 0.04, 1];
   /* Once the guest submits real draws, the placeholder sweep steps aside: each
@@ -716,9 +751,11 @@ try {
   });
   push('phase: instantiated');
   nxModule = m;
-  if (new URLSearchParams(location.search).get('exp') === '1' &&
-      typeof m._nx_set_experiments === 'function')
-    m._nx_set_experiments(1);
+  {
+    const exp = Number(new URLSearchParams(location.search).get('exp') || 0);
+    if (exp && typeof m._nx_set_experiments === 'function')
+      m._nx_set_experiments(exp);
+  }
   setupGpu();
   loadShaderManifest();
   setInterval(scanShaderRing, 100);

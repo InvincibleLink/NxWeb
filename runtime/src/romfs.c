@@ -17,7 +17,8 @@ static size_t g_overlay_size;
 // thread exactly like a file read. 64-bit offset split into two 32-bit halves.
 EM_JS(int, nx_range_fetch, (const char *url, uint32_t lo, uint32_t hi, uint32_t size, uint32_t dst), {
   try {
-    const off = hi * 4294967296 + lo;
+    // wasm i32 parameters arrive in JS signed; coerce before recombination.
+    const off = (hi >>> 0) * 4294967296 + (lo >>> 0);
     const xhr = new XMLHttpRequest();
     xhr.open('GET', UTF8ToString(url), false);
     xhr.setRequestHeader('Range', 'bytes=' + off + '-' + (off + size - 1));

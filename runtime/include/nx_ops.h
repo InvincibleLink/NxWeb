@@ -184,7 +184,13 @@ static inline uint64_t nx_excl_load(Ctx *c, uint64_t a, int size) {
 }
 
 static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
-  if (c->excl_addr != a || c->excl_size != size) return 1;
+  /* The guest CPU's exclusive monitor is address-granular: the SDK/compilers
+     routinely emit an 8-byte LDXR paired with a 4-byte STXR for a 32-bit
+     fetch_add (`ldxr x9,[x8]; add w10,w9,#1; stxr w11,w10,[x8]; cbnz w11,-8`).
+     Requiring the store width to equal the load width makes every such loop
+     spin forever, so match on the address alone and compare only the bytes the
+     store actually covers. */
+  if (c->excl_addr != a) return 1;
   uint64_t p = nx_g2p(a, (size_t)size, c->pc);
   int ok = 0;
   if (size == 4 && !(p & 3)) {

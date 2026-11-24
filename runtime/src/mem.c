@@ -5,6 +5,9 @@
 uint8_t *nx_mem = NULL;
 uint64_t nx_mem_size = 0;
 uint32_t *nx_alias_map = NULL;
+/* TEMP DEBUG: LightEvent addresses the main thread's job-wait helper parks on. */
+uint64_t g_jw_ev[16];
+int g_jw_n;
 
 int nx_mem_init(size_t bytes) {
   nx_mem = (uint8_t *)calloc(1, bytes);
@@ -23,16 +26,24 @@ void nx_mem_free(void) {
 
 // The wasm boot defines this; native test runners link without it.
 __attribute__((weak)) Ctx *nx_cur_ctx;
+/* Fault dumps must describe the thread that faulted: guest threads are host
+   pthreads, so keep the last Ctx seen by nx_tick per thread. */
+static __thread Ctx *nx_tls_ctx;
 __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) {
   fprintf(stderr, "[nx] guest memory fault: %s addr=%#llx size=%zu pc=%#llx\n",
           what ? what : "?", (unsigned long long)addr, size, (unsigned long long)pc);
-  if (nx_cur_ctx) {
-    Ctx *c = nx_cur_ctx;
+  if (nx_tls_ctx || nx_cur_ctx) {
+    Ctx *c = nx_tls_ctx ? nx_tls_ctx : nx_cur_ctx;
     fprintf(stderr, "[nx] regs x0=%#llx x1=%#llx x19=%#llx x20=%#llx x21=%#llx x22=%#llx lr=%#llx\n",
             (unsigned long long)c->x[0], (unsigned long long)c->x[1],
             (unsigned long long)c->x[19], (unsigned long long)c->x[20],
             (unsigned long long)c->x[21], (unsigned long long)c->x[22],
             (unsigned long long)c->x[30]);
+    fprintf(stderr, "[nx] more x8=%#llx x9=%#llx x10=%#llx x11=%#llx x23=%#llx x24=%#llx sp=%#llx\n",
+            (unsigned long long)c->x[8], (unsigned long long)c->x[9],
+            (unsigned long long)c->x[10], (unsigned long long)c->x[11],
+            (unsigned long long)c->x[23], (unsigned long long)c->x[24],
+            (unsigned long long)c->sp);
     uint64_t obj = c->x[21];
     if (obj && obj + 8 <= nx_mem_size) {
       uint64_t vt = 0; memcpy(&vt, nx_mem + obj, 8);
@@ -40,6 +51,17 @@ __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, con
       if (vt && vt + 0x68 <= nx_mem_size) memcpy(&m60, nx_mem + vt + 0x60, 8);
       fprintf(stderr, "[nx] x21 obj=%#llx vtable=%#llx vt+0x60=%#llx\n",
               (unsigned long long)obj, (unsigned long long)vt, (unsigned long long)m60);
+      if (obj + 0x48 <= nx_mem_size) {
+        fprintf(stderr, "[nx] x21[0..] = %#llx %#llx %#llx %#llx %#llx %#llx %#llx %#llx\n",
+                (unsigned long long)*(uint64_t *)(nx_mem + obj),
+                (unsigned long long)*(uint64_t *)(nx_mem + obj + 8),
+                (unsigned long long)*(uint64_t *)(nx_mem + obj + 0x10),
+                (unsigned long long)*(uint64_t *)(nx_mem + obj + 0x18),
+                (unsigned long long)*(uint64_t *)(nx_mem + obj + 0x20),
+                (unsigned long long)*(uint64_t *)(nx_mem + obj + 0x28),
+                (unsigned long long)*(uint64_t *)(nx_mem + obj + 0x30),
+                (unsigned long long)*(uint64_t *)(nx_mem + obj + 0x38));
+      }
     }
     uint64_t fp = c->x[29];
     for (int i = 0; i < 12 && fp && fp + 16 <= nx_mem_size; i++) {
@@ -47,6 +69,13 @@ __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, con
       memcpy(&prev, nx_mem + fp, 8); memcpy(&ret, nx_mem + fp + 8, 8);
       fprintf(stderr, "[nx]   frame[%d] fp=%#llx ret=%#llx\n", i,
               (unsigned long long)fp, (unsigned long long)ret);
+      { /* TEMP DEBUG: saved-register window for the frame */
+        uint64_t lo = fp > 0x40 ? fp - 0x40 : 0;
+        for (uint64_t a = lo; a < fp + 0x10 && a + 8 <= nx_mem_size; a += 8) {
+          uint64_t w; memcpy(&w, nx_mem + a, 8);
+          fprintf(stderr, "[nx]     [%#llx]=%#llx\n", (unsigned long long)a, (unsigned long long)w);
+        }
+      }
       if (prev <= fp) break;
       fp = prev;
     }
@@ -76,10 +105,320 @@ uint64_t nx_read_counter(void) {
 }
 
 uint64_t nx_steps = 0;
-uint64_t nx_step_limit = 1000000000ull;
+uint64_t nx_step_limit = 200000000000ull;
 __attribute__((weak)) void nx_dump_threads(void) {}
 
+/* TEMP DEBUG: last failing readiness check in the startup flow machine's
+   state-8 chain (read by the [fl] entry probe in overrides.c). */
+uint64_t nx_flow_fail_pc, nx_flow_fail_w0, nx_flow_fail_x8, nx_flow_fail_x19;
+unsigned nx_flow_fail_n;
+
 void nx_tick(Ctx *c, uint64_t pc) {
+  nx_tls_ctx = c;
+  { /* TEMP DEBUG: the state-8 chain does `bl check; tbz w0,#0,0x1e3ab30`.
+       The tbz is a backward branch, so nx_tick fires at it with the check
+       result still in w0. Record the last failed check (call target decoded
+       from the preceding BL so unrelated ticks do not pollute the record). */
+    if (pc >= 0x1e3bb00ull && pc < 0x1e3c500ull && (c->x[0] & 1) == 0) {
+      uint32_t w = 0;
+      int is_bl = 0;
+      if (pc >= 4 && pc <= nx_mem_size) {
+        memcpy(&w, nx_mem + pc - 4, 4);
+        if ((w >> 26) == 0x25u) {              /* BL */
+          int64_t off = (int64_t)(w & 0x03ffffffu);
+          if (off & 0x02000000) off |= ~0x03ffffffLL;
+          uint64_t t = (uint64_t)((int64_t)(pc - 4) + off * 4);
+          is_bl = t == 0x2c72c50ull || t == 0x2c72da0ull ||
+                  t == 0x1b605e0ull || t == 0x2c718f0ull;
+        }
+      }
+      if (is_bl) {
+        nx_flow_fail_pc = pc;
+        nx_flow_fail_w0 = c->x[0];
+        nx_flow_fail_x8 = c->x[8];
+        nx_flow_fail_x19 = c->x[19];
+        nx_flow_fail_n++;
+      }
+    }
+  }
+  { /* TEMP DEBUG: XLNK relocation loop bound */
+    static unsigned ln;
+    if (pc == 0x233f4a0ull && ln < 12) {
+      ln++;
+      uint32_t hdr = 0;
+      if (c->x[20] && c->x[20] + 0x40 <= nx_mem_size) memcpy(&hdr, nx_mem + c->x[20] + 0x3c, 4);
+      fprintf(stderr, "[xloop] i=%#llx bound=%#llx x22=%#llx [x22]=%#x x20=%#llx x24=%#llx hdr3c=%#x\n",
+              (unsigned long long)c->x[11], (unsigned long long)c->x[12],
+              (unsigned long long)c->x[22],
+              (unsigned)(c->x[22] + 4 <= nx_mem_size ? *(uint32_t *)(nx_mem + c->x[22]) : 0),
+              (unsigned long long)c->x[20], (unsigned long long)c->x[24], hdr);
+    }
+  }
+  { /* TEMP DEBUG: InternalCriticalSectionImplByHorizon::Enter slow path. */
+    static unsigned cs;
+    if ((pc == 0x432f7dcull || pc == 0x432f7f8ull) && cs++ < 60)
+      fprintf(stderr, "[cs] pc=%#llx x8=%#llx x9=%#llx x19=%#llx x20=%#llx "
+                      "word=%#x tls=%#llx tro=%#llx\n",
+              (unsigned long long)pc, (unsigned long long)c->x[8],
+              (unsigned long long)c->x[9], (unsigned long long)c->x[19],
+              (unsigned long long)c->x[20],
+              (unsigned)(c->x[19] + 4 <= nx_mem_size ? nx_ld32(c, c->x[19]) : 0u),
+              (unsigned long long)c->tpidr_el0, (unsigned long long)c->tpidrro_el0);
+  }
+  { /* TEMP DEBUG: sdk condvar Wait helper ownership checks (VA 0x432f1a0). */
+    static unsigned on, oo;
+    if (pc == 0x432f1ccull && on < 400) {
+      on++;
+      uint32_t owner = (uint32_t)c->x[21], cur = (uint32_t)c->x[8];
+      if (owner != cur || on <= 40)
+        fprintf(stderr, "[ownx] %s tid=%u%s owner=%#x cur=%#x mu=%#llx cv=%#llx tro=%#llx sp=%#llx\n",
+                owner != cur ? "MISMATCH" : "ok",
+                nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+                owner, cur, (unsigned long long)c->x[20],
+                (unsigned long long)c->x[19],
+                (unsigned long long)c->tpidrro_el0, (unsigned long long)c->sp);
+    }
+    if (pc == 0x432f1ecull && oo < 400) {
+      oo++;
+      fprintf(stderr, "[owns] tid=%u%s ret=%#llx mu=%#llx cv=%#llx tro=%#llx sp=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)(uint32_t)c->x[0],
+              (unsigned long long)c->x[20], (unsigned long long)c->x[19],
+              (unsigned long long)c->tpidrro_el0, (unsigned long long)c->sp);
+    }
+  }
+  { /* TEMP DEBUG: Yaz0 streaming decoder tail (every return). */
+    static unsigned yt;
+    if (pc == 0x291fb14ull && nx_ld32(c, c->x[19] + 0x188) == 0x1d8102u && yt++ < 40) {
+      uint64_t st = c->x[19];
+      int ok = st && st + 0x1a0 <= nx_mem_size;
+      fprintf(stderr, "[yzend] tid=%u%s st=%#llx w1=%#llx x8=%#llx x9=%#llx cnt=%#x out=%#x hpos=%#x dst=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)st, (unsigned long long)c->x[1],
+              (unsigned long long)c->x[8], (unsigned long long)c->x[9],
+              (unsigned)(ok ? nx_ld32(c, st + 0x108) : 0u),
+              (unsigned)(ok ? nx_ld32(c, st + 0x10c) : 0u),
+              (unsigned)(ok ? nx_ld8(c, st + 0x11a) : 0u),
+              (unsigned long long)(ok ? nx_ld64(c, st + 0x100) : 0ull));
+    }
+  }
+  { /* TEMP DEBUG: Yaz0 streaming decoder error path (st+0x190 = -1/-2). */
+    static unsigned ye;
+    if (pc == 0x291fb84ull && ye++ < 40) {
+      uint64_t st = c->x[19];
+      int ok = st && st + 0x1a0 <= nx_mem_size;
+      fprintf(stderr, "[yzerr] tid=%u%s code=%#llx st=%#llx w1=%#llx x8=%#llx cnt=%#x out=%#x size=%#x hpos=%#x lr=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)c->x[9], (unsigned long long)st,
+              (unsigned long long)c->x[1], (unsigned long long)c->x[8],
+              (unsigned)(ok ? nx_ld32(c, st + 0x108) : 0u),
+              (unsigned)(ok ? nx_ld32(c, st + 0x10c) : 0u),
+              (unsigned)(ok ? nx_ld32(c, st + 0x188) : 0u),
+              (unsigned)(ok ? nx_ld8(c, st + 0x11a) : 0u),
+              (unsigned long long)c->x[30]);
+    }
+  }
+  { /* TEMP DEBUG: Yaz0 symbol stream for the SLink2DB buffer */
+    static unsigned sn;
+    if (pc == 0x291faf4ull && c->x[11] >= 0xa93b17a0ull && c->x[11] < 0xa93b17a0ull + 0x1000ull && sn < 160) {
+      sn++;
+      fprintf(stderr, "[sy] off=%#llx type=%#llx len=%#llx dist=%#llx flag=%#llx byte=%#llx b15=%#llx tls=%#llx obj=%#llx\n",
+              (unsigned long long)(c->x[11] - 0xa93b17a0ull),
+              (unsigned long long)c->x[16], (unsigned long long)c->x[17],
+              (unsigned long long)c->x[14], (unsigned long long)c->x[13],
+              (unsigned long long)c->x[12], (unsigned long long)c->x[15],
+              (unsigned long long)c->tpidrro_el0, (unsigned long long)c->x[19]);
+    }
+  }
+  { /* TEMP DEBUG: task run loop entry. */
+    static unsigned re;
+    if (pc == 0x225f00cull && re < 24) {
+      re++;
+      uint64_t q = c->x[0];
+      fprintf(stderr, "[rt] tid=%u run q=%#llx hd=%#llx tl=%#llx x1=%#llx x2=%#llx lr=%#llx sp=%#llx\n",
+              nx_host_tid(), (unsigned long long)q,
+              (unsigned long long)(q ? nx_ld64(c, q + 0x78) : 0),
+              (unsigned long long)(q ? nx_ld64(c, q + 0x80) : 0),
+              (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+              (unsigned long long)c->x[30], (unsigned long long)c->sp);
+    }
+  }
+  { /* TEMP DEBUG: main-thread task run loop (entry and link walk). */
+    static unsigned rn;
+    if ((pc == 0x225f024ull || pc == 0x225f0bcull || pc == 0x225f0a0ull) && rn < 40) {
+      rn++;
+      uint64_t q = c->x[19], n = c->x[0];
+      uint64_t root = 0, tail = 0, n0 = 0, n8v = 0, n18 = 0;
+      if (q && q + 0x90 <= nx_mem_size) {
+        root = nx_ld64(c, q + 0x78);
+        tail = nx_ld64(c, q + 0x80);
+      }
+      if (n && n < 0x1000) n = 0; /* mapped-null reads as zero */
+      if (n && n + 0x20 <= nx_mem_size) {
+        n0 = nx_ld64(c, n);
+        n8v = nx_ld64(c, n + 8);
+        n18 = nx_ld64(c, n + 0x18);
+      }
+      fprintf(stderr, "[rt] pc=%#llx x0=%#llx [x0]=%#llx [x0+8]=%#llx [x0+0x18]=%#llx root=%#llx tail=%#llx x21=%#llx x22=%#llx\n",
+              (unsigned long long)pc, (unsigned long long)n,
+              (unsigned long long)n0, (unsigned long long)n8v, (unsigned long long)n18,
+              (unsigned long long)root, (unsigned long long)tail,
+              (unsigned long long)c->x[21], (unsigned long long)c->x[22]);
+    }
+  }
+  { /* TEMP DEBUG: main-thread queue run loop walking a broken list. */
+    static unsigned qn;
+    if (pc == 0x225f0ecull && qn < 12) {
+      qn++;
+      uint64_t q = c->x[19], node = c->x[0];
+      uint64_t hd = 0, tl = 0, off = 0, n8 = 0;
+      if (q && q + 0x98 <= nx_mem_size) {
+        memcpy(&hd, nx_mem + q + 0x78, 8);
+        memcpy(&tl, nx_mem + q + 0x80, 8);
+        memcpy(&off, nx_mem + q + 0x8c, 4);
+      }
+      if (node && node + 0x10 <= nx_mem_size) memcpy(&n8, nx_mem + node + 8, 8);
+      fprintf(stderr, "[qrun] tid=%u%s q=%#llx vt=%#llx hd=%#llx tl=%#llx off=%#llx node=%#llx n8=%#llx x20=%#llx x21=%#llx x22=%#llx x23=%#llx sp=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)q,
+              (unsigned long long)(q ? nx_ld64(c, q) : 0),
+              (unsigned long long)hd, (unsigned long long)tl, (unsigned long long)off,
+              (unsigned long long)node, (unsigned long long)n8,
+              (unsigned long long)c->x[20],
+              (unsigned long long)c->x[21], (unsigned long long)c->x[22],
+              (unsigned long long)c->x[23], (unsigned long long)c->sp);
+      if (qn == 1 && q) {
+        for (unsigned i = 0; i < 0x110; i += 8)
+          fprintf(stderr, "[qobj] +%#04x = %#llx\n", i * 1u,
+                  (unsigned long long)nx_ld64(c, q + i));
+      }
+    }
+  }
+  { /* TEMP DEBUG: job-wait helper object (waits on LightEvents at obj+0x170). */
+    static unsigned jw;
+    if (pc == 0x2506d88ull && jw++ < 2) {
+      uint64_t o = c->x[0];
+      fprintf(stderr, "[jw] obj=%#llx vt=%#llx count=%lld arr=%#llx flag9c=%#x b0=%#llx\n",
+              (unsigned long long)o,
+              (unsigned long long)nx_ld64(c, o),
+              (long long)(int32_t)nx_ld32(c, o + 0x78),
+              (unsigned long long)nx_ld64(c, o + 0x80),
+              (unsigned)nx_ld8(c, o + 0x9c),
+              (unsigned long long)nx_ld64(c, o + 0xb0));
+      for (unsigned i = 0; i < 0x110; i += 8)
+        fprintf(stderr, "[jwo] +%#04x = %#llx\n", i, (unsigned long long)nx_ld64(c, o + i));
+      int32_t n = (int32_t)nx_ld32(c, o + 0x78);
+      uint64_t arr = nx_ld64(c, o + 0x80);
+      for (int i = 0; i < n && i < 4; i++) {
+        uint64_t e = arr ? nx_ld64(c, arr + 8ull * i) : 0;
+        fprintf(stderr, "[jw] arr[%d]=%#llx vt=%#llx ev170=%#x state@-170..=%#llx\n", i,
+                (unsigned long long)e, (unsigned long long)(e ? nx_ld64(c, e) : 0),
+                (unsigned)(e && e + 0x174 <= nx_mem_size ? nx_ld32(c, e + 0x170) : 0),
+                (unsigned long long)(e ? nx_ld64(c, e + 0x170 - 8) : 0));
+      }
+      g_jw_n = 0;
+      for (int i = 0; i < n && i < 16; i++) {
+        uint64_t e = arr ? nx_ld64(c, arr + 8ull * i) : 0;
+        if (e) g_jw_ev[g_jw_n++] = e + 0x170;
+      }
+      fprintf(stderr, "[jw] recorded %d events\n", g_jw_n);
+    }
+  }
+  { /* TEMP DEBUG: startup flow state snapshot, 1/s at the step machine entry. */
+    static uint64_t last;
+    if (pc == 0x1df2f80ull && nx_read_counter() - last > 19200000ull) {
+      last = nx_read_counter();
+      uint64_t sc = c->x[0];
+      char nm[20] = {0}, sb[40] = {0};
+      uint64_t step = 0;
+      if (sc && sc + 0x730 <= nx_mem_size) step = nx_ld64(c, sc + 0x728);
+      if (step && step + 20 <= nx_mem_size) {
+        for (int i = 0; i < 19; i++) {
+          uint8_t b = nx_ld8(c, step + i);
+          if (!b) break;
+          nm[i] = (b >= 0x20 && b < 0x7f) ? (char)b : '.';
+        }
+        for (int i = 0; i < 16; i++) snprintf(sb + 2 * i, 3, "%02x", nx_ld8(c, step + i));
+      }
+      fprintf(stderr, "[st] tid=%u%s state=%#x state2=%#x b330=%u b348=%u b370=%u step=\"%s\" "
+                      "sb=%s o1=%#llx o1_280=%#x o2=%#llx a8=%#llx e0=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned)nx_ld32(c, 0x3c9f328ull),
+              (unsigned)nx_ld32(c, 0x3c9f32cull),
+              (unsigned)nx_ld8(c, 0x3c9f330ull),
+              (unsigned)nx_ld8(c, 0x3c9f348ull),
+              (unsigned)nx_ld8(c, 0x3c9f370ull), nm, sb,
+              (unsigned long long)nx_ld64(c, 0x3ccfb50ull),
+              (unsigned)nx_ld8(c, nx_ld64(c, 0x3ccfb50ull) + 0x280),
+              (unsigned long long)nx_ld64(c, 0x3ca3e48ull),
+              (unsigned long long)(sc ? nx_ld64(c, sc + 0x2a8) : 0),
+              (unsigned long long)(sc ? nx_ld64(c, sc + 0x1e0) : 0));
+    }
+  }
+  { /* TEMP DEBUG: job manager + per-job state, 1/s at the wait-all loop. */
+    static uint64_t last;
+    if (pc == 0x23a043cull && nx_read_counter() - last > 19200000ull) {
+      last = nx_read_counter();
+      uint64_t m = c->x[19];
+      int n = 0;
+      uint64_t arr = 0;
+      if (m && m + 0xb8 <= nx_mem_size) {
+        n = (int)(int32_t)nx_ld32(c, m + 0x78);
+        arr = nx_ld64(c, m + 0x80);
+      }
+      fprintf(stderr, "[jm] tid=%u%s mgr=%#llx vt=%#llx n=%d arr=%#llx flag9c=%u flag98=%u "
+                      "b0=%#llx n2=%d arr2=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)m, (unsigned long long)(m ? nx_ld64(c, m) : 0), n,
+              (unsigned long long)arr, (unsigned)(m ? nx_ld8(c, m + 0x9c) : 0),
+              (unsigned)(m ? nx_ld32(c, m + 0x98) : 0),
+              (unsigned long long)(m ? nx_ld64(c, m + 0xb0) : 0),
+              (int)(m ? (int32_t)nx_ld32(c, m + 0x88) : 0),
+              (unsigned long long)(m ? nx_ld64(c, m + 0x90) : 0));
+      if (arr && n > 0 && n < 64)
+        for (int i = 0; i < n && i < 6; i++) {
+          uint64_t e = nx_ld64(c, arr + 8ull * (unsigned)i);
+          if (!e || e + 0x178 > nx_mem_size) continue;
+          fprintf(stderr, "[jm]  j%d=%#llx vt=%#llx id=%#x st4=%#x st100=%#x r0=%#x "
+                          "rf8=%#x ev170=%#x ev38=%#x hnd=%#llx\n",
+                  i, (unsigned long long)e, (unsigned long long)nx_ld64(c, e),
+                  (unsigned)nx_ld32(c, e + 0xfc), (unsigned)nx_ld32(c, e + 0xd4),
+                  (unsigned)nx_ld32(c, e + 0x100), (unsigned)nx_ld32(c, e + 0xd0),
+                  (unsigned)nx_ld32(c, e + 0xf8), (unsigned)nx_ld32(c, e + 0x170),
+                  (unsigned)nx_ld32(c, e + 0x38), (unsigned long long)nx_ld64(c, e + 0xe0));
+        }
+    }
+  }
+  { /* TEMP DEBUG: LightEvent signal/wait entry points: which events exist? */
+    static uint64_t seen_w[24], seen_s[24];
+    static unsigned nw, ns;
+    if (pc == 0x4324ad0ull) {           /* SignalLightEventImpl(event) */
+      uint64_t ev = c->x[0];
+      int known = 0;
+      for (unsigned i = 0; i < ns; i++) if (seen_s[i] == ev) { known = 1; break; }
+      if (!known && ns < 24) {
+        seen_s[ns++] = ev;
+        fprintf(stderr, "[lev] signal0 ev=%#llx word=%#x mode=%u tid=%u lr=%#llx\n",
+                (unsigned long long)ev,
+                (unsigned)(ev + 4 <= nx_mem_size ? nx_ld32(c, ev) : 0),
+                (unsigned)(ev + 5 <= nx_mem_size ? nx_ld8(c, ev + 4) : 0),
+                nx_host_tid(), (unsigned long long)c->x[30]);
+      }
+    }
+    if (pc == 0x4324c60ull || pc == 0x4324e30ull) {
+      uint64_t ev = c->x[0];
+      int known = 0;
+      for (unsigned i = 0; i < nw; i++) if (seen_w[i] == ev) { known = 1; break; }
+      if (!known && nw < 24) {
+        seen_w[nw++] = ev;
+        fprintf(stderr, "[lev] wait pc=%#llx ev=%#llx word=%#x mode=%u tid=%u lr=%#llx\n",
+                (unsigned long long)pc, (unsigned long long)ev,
+                (unsigned)(ev + 4 <= nx_mem_size ? nx_ld32(c, ev) : 0),
+                (unsigned)(ev + 5 <= nx_mem_size ? nx_ld8(c, ev + 4) : 0),
+                nx_host_tid(), (unsigned long long)c->x[30]);
+      }
+    }
+  }
   uint64_t s = __atomic_add_fetch(&nx_steps, 1, __ATOMIC_RELAXED);
   if ((s & 0xFFFFFF) == 0)
     fprintf(stderr, "[tick] %llu steps pc=%#llx sp=%#llx\n",

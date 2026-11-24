@@ -1,0 +1,181 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WGSL cache check</title>
+<pre id="out">running…</pre>
+<script type="module">
+// TEMP DEBUG harness: compile a sample of the offline WGSL cache with Chrome's
+// own WGSL front-end (Tint). This is the acceptance test for the offline
+// naga translation: naga validated the SPIR-V, but the browser is the real gate.
+const out = { done: false, total: 0, ok: 0, failed: [], warnings: 0, mode: '' };
+window.__wgslCheck = out;
+const el = document.getElementById('out');
+function flush() {
+  el.textContent = `done=${out.done} ${out.mode} total=${out.total} ok=${out.ok} ` +
+    `failed=${out.failed.length} warnings=${out.warnings}\n` +
+    out.failed.slice(0, 40).map(f => f.key.slice(0, 16) + ' ' + f.stage + ': ' + f.why).join('\n');
+}
+await (async () => {
+try {
+  const p = new URLSearchParams(location.search);
+  const limit = Math.max(1, Number(p.get('n') || 200));
+  const gpu = navigator.gpu;
+  if (!gpu) throw new Error('navigator.gpu unavailable');
+  const adapter = await gpu.requestAdapter();
+  if (!adapter) throw new Error('no adapter');
+  const device = await adapter.requestDevice();
+  out.mode = (p.get('mode') || 'spread');
+  out.limit = limit;
+  if (out.mode === 'pipe') {
+    const gs = await import('/runtime/web/gpu-shader.js');
+    const manifest = await (await fetch('/build/shader-cache/manifest.json')).json();
+    const entries = Object.entries(manifest.shaders);
+    const vsList = entries.filter(([, e]) => e.stage === 'vs');
+    const psList = entries.filter(([, e]) => e.stage === 'ps');
+    const codes = new Map();
+    async function getCode(e) {
+      if (!codes.has(e.wgsl)) {
+        const r = await fetch('/build/shader-cache/' + e.wgsl);
+        codes.set(e.wgsl, r.ok ? await r.text() : null);
+      }
+      return codes.get(e.wgsl);
+    }
+    const locType = (s) => {
+      const out = new Map();
+      const re = /@location\((\d+)\)\s*\w+\s*:\s*([A-Za-z0-9_<>]+)/g;
+      let m;
+      while ((m = re.exec(s)) !== null) out.set(Number(m[1]), m[2]);
+      return out;
+    };
+    function vsOutputs(code) {
+      const i = code.indexOf('struct VertexOutput');
+      if (i < 0) return new Map();
+      const j = code.indexOf('}', i);
+      return locType(code.slice(i, j));
+    }
+    function psInputs(code) {
+      const i = code.indexOf('@fragment');
+      if (i < 0) return new Map();
+      const a = code.indexOf('fn ', i), o = code.indexOf('(', a), c = code.indexOf(')', o);
+      return locType(code.slice(o, c));
+    }
+    for (let attempt = 0; attempt < limit * 8 && out.total < limit; attempt++) {
+      const [vk, ve] = vsList[(attempt * 7919) % vsList.length];
+      const [pk, pe] = psList[(attempt * 104729) % psList.length];
+      const vcode = await getCode(ve), pcode = await getCode(pe);
+      if (!vcode || !pcode) continue;
+      const outs = vsOutputs(vcode), ins = psInputs(pcode);
+      let ok = true;
+      for (const [loc, t] of ins) if (outs.get(loc) !== t) { ok = false; break; }
+      if (!ok) continue;
+      out.total++;
+      try {
+        await gs.createPipeline(device, { code: vcode, label: vk.slice(0, 16) },
+                                { code: pcode, label: pk.slice(0, 16) }, {});
+        out.ok++;
+      } catch (err) {
+        out.failed.push({ key: vk.slice(0, 12) + '/' + pk.slice(0, 12), stage: 'pipe',
+                          why: String(err && err.message || err).slice(0, 200) });
+      }
+    }
+    flush();
+    out.done = true;
+    return;
+  }
+  if (out.mode === 'cmp') {
+    const head = `@group(0) @binding(0) var t: texture_depth_2d_array;
+@group(0) @binding(1) var s: sampler_comparison;
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {`;
+    const variants = [
+      'textureSampleCompareLevel(t, s, p.xy, i32(0), 0.5f, 0.0f)',
+      'textureSampleCompareLevel(t, s, p.xy, i32(0), 0.0f, 0.5f)',
+      'textureSampleCompare(t, s, p.xy, i32(0), 0.5f)',
+      'textureSampleCompareLevel(t, s, p.xy, 0.5f, 0.0f)',
+      'textureSampleLevel(t, s, p.xy, i32(0), 0.0f)',
+    ];
+    for (const v of variants) {
+      out.total++;
+      const code = head + `\n  return vec4f(${v});\n}`;
+      try {
+        const mod = device.createShaderModule({ code, label: v });
+        const info = await mod.getCompilationInfo();
+        const errs = info.messages.filter(m => m.type === 'error');
+        if (errs.length) out.failed.push({ key: v, stage: 'cmp', why: errs[0].message });
+        else out.ok++;
+      } catch (err) { out.failed.push({ key: v, stage: 'cmp', why: String(err.message) }); }
+    }
+    flush();
+    out.done = true;
+    return;
+  }
+  if (out.mode === 'lit') {
+    const lits = ['3.4028235e38', '3.4028234e38', '3.4028233e38', '3.4e38', '3.0e38',
+                  '1e38', '65504.0', '65504', '65503.0'];
+    for (const lit of lits) {
+      out.total++;
+      const code = `@fragment fn fs() -> @location(0) vec4f { return vec4f(${lit}f, 0f, 0f, 1f); }`;
+      try {
+        const mod = device.createShaderModule({ code, label: lit });
+        const info = await mod.getCompilationInfo();
+        const errs = info.messages.filter(m => m.type === 'error');
+        if (errs.length) out.failed.push({ key: lit, stage: 'lit', why: errs[0].message });
+        else out.ok++;
+      } catch (err) { out.failed.push({ key: lit, stage: 'lit', why: String(err.message) }); }
+    }
+    flush();
+    out.done = true;
+    return;
+  }
+  const manifest = await (await fetch('/build/shader-cache/manifest.json')).json();
+  const entries = Object.entries(manifest.shaders);
+  let picked;
+  if (out.mode === 'complex') {
+    picked = entries.slice().sort((a, b) => b[1].resources.length - a[1].resources.length);
+  } else if (out.mode === 'stage') {
+    // one of each stage, evenly spread through the key order
+    picked = [];
+    for (const want of ['vs', 'ps', 'gs', 'tesc', 'tese', 'cs']) {
+      const of = entries.filter(([, e]) => e.stage === want);
+      for (let i = 0; i < of.length; i += Math.max(1, Math.floor(of.length / (limit / 6))))
+        picked.push(of[i]);
+    }
+  } else {
+    const step = Math.max(1, Math.floor(entries.length / limit));
+    picked = entries.filter((_, i) => i % step === 0);
+  }
+  picked = picked.slice(0, limit);
+  out.picked = picked.length;
+  for (const [key, e] of picked) {
+    out.total++;
+    let code;
+    try {
+      const r = await fetch('/build/shader-cache/' + e.wgsl);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      code = await r.text();
+    } catch (err) {
+      out.failed.push({ key, stage: e.stage, why: 'fetch: ' + err.message });
+      continue;
+    }
+    try {
+      const mod = device.createShaderModule({ code, label: key.slice(0, 16) });
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages.filter(m => m.type === 'error');
+      out.warnings += info.messages.length - errs.length;
+      if (errs.length) {
+        out.failed.push({ key, stage: e.stage,
+          why: errs.slice(0, 4).map(m => m.lineNum + ':' + m.linePos + ' ' + m.message).join(' | ') });
+      } else {
+        out.ok++;
+      }
+    } catch (err) {
+      out.failed.push({ key, stage: e.stage, why: 'create: ' + err.message });
+    }
+    if (out.total % 25 === 0) flush();
+  }
+} catch (err) {
+  out.failed.push({ key: '-', stage: '-', why: String(err && err.stack || err) });
+} finally {
+  out.done = true;
+  flush();
+}
+})();
+</script>

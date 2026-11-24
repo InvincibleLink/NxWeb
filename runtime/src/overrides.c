@@ -2,6 +2,10 @@
 // functions; the AOT build intercepts the same SDK entry points in the dispatcher.
 #include "cpu.h"
 
+/* alias-stack allocator window (see main_wasm.c) */
+#define GUEST_STACK_REGION 0x06000000ull
+#define GUEST_STACK_REGION_SIZE 0x03F00000ull
+
 typedef void (*OvFn)(Ctx *);
 typedef struct { uint64_t a; OvFn f; } Ov;
 extern int nx_override(Ctx *c, uint64_t a);
@@ -14,32 +18,96 @@ static void nx_hle_nop(Ctx *c) { c->x[0] = 0; }
 extern int nx_stack_guard_ok(uint64_t dst, uint64_t size, uint64_t reserve);
 static void nx_aoc_list(Ctx *c) { c->x[0] = 0; } /* ListAddOnContent: no DLC content */
 static void nx_check_guard(Ctx *c) {
-  int ok = nx_stack_guard_ok(c->x[1], c->x[2], c->x[3]);
+  uint64_t th = c->x[0], dst = c->x[1], size = c->x[2], resv = c->x[3];
+  uint64_t base = nx_ld64(c, th + 8) << 12;
+  uint64_t endp = nx_ld64(c, th + 0x10) << 12;
+  int ok;
+  if (base >= GUEST_STACK_REGION && base < GUEST_STACK_REGION + GUEST_STACK_REGION_SIZE) {
+    /* alias-stack allocator: keep guard-page bookkeeping against the stack maps */
+    ok = nx_stack_guard_ok(dst, size, resv);
+  } else {
+    /* generic AddressSpaceAllocator (shared memory, code aliases, ...): the
+       allocator's own fields describe the usable window [base+reserve,
+       end-reserve]; AllocateSpace hands out from that window. */
+    uint64_t lo = base + resv;
+    uint64_t hi = endp >= resv ? endp - resv : 0;
+    ok = size != 0 && dst >= lo && dst <= hi && dst + size <= hi;
+  }
   static unsigned gl;
   if (!ok && gl++ < 12)
-    fprintf(stderr, "[as] CheckGuardSpace FAIL dst=%#llx size=%#llx\n",
-            (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
+    fprintf(stderr, "[as] CheckGuardSpace FAIL dst=%#llx size=%#llx resv=%#llx this=%#llx base=%#llx end=%#llx lr=%#llx\n",
+            (unsigned long long)dst, (unsigned long long)size, (unsigned long long)resv,
+            (unsigned long long)th, (unsigned long long)base, (unsigned long long)endp,
+            (unsigned long long)c->x[30]);
   c->x[0] = ok ? 1 : 0;
 }
 
-/* AddressSpaceAllocator::AllocateSpace(this, size, align): a host bump allocator
+/* AddressSpaceAllocator::AllocateSpace(this, size, align): a host allocator
    over the region described by the allocator's own fields (base page at +8, end
    plus reserve pages at +0x10, reserve pages at +0x18). Returns the stack base
-   (after the leading guard), as the SDK expects. */
-typedef struct { uint64_t key, base, end, next; } AsAlloc;
-static AsAlloc g_as[8];
+   (after the leading guard), as the SDK expects.
+
+   The SDK uses this for thread stacks: it allocates a range, maps an alias
+   stack there, and frees it again with UnmapMemory when the Thread object is
+   destroyed.  A pure bump allocator therefore leaks the whole 63 MiB stack
+   window over a long run (BOTW creates and joins threads continuously), so
+   UnmapMemory returns the range to a per-allocator free list, exactly as the
+   kernel's memory map would. */
+#define AS_MAX 8
+#define AS_FREE_MAX 64
+typedef struct {
+  uint64_t key, base, end, resv, next;
+  unsigned nfree;
+  uint64_t fl[AS_FREE_MAX][2];
+} AsAlloc;
+static AsAlloc g_as[AS_MAX];
+
+static void as_free_block(AsAlloc *a, uint64_t s, uint64_t e) {
+  if (a->nfree >= AS_FREE_MAX) return; /* leak rather than corrupt */
+  unsigned i = a->nfree++;
+  a->fl[i][0] = s; a->fl[i][1] = e;
+  while (i > 0 && a->fl[i - 1][0] > a->fl[i][0]) { /* insertion sort */
+    uint64_t t0 = a->fl[i - 1][0], t1 = a->fl[i - 1][1];
+    a->fl[i - 1][0] = a->fl[i][0]; a->fl[i - 1][1] = a->fl[i][1];
+    a->fl[i][0] = t0; a->fl[i][1] = t1;
+    i--;
+  }
+  unsigned j = 0;
+  for (unsigned k = 1; k < a->nfree; k++) {
+    if (a->fl[k][0] <= a->fl[j][1]) {
+      if (a->fl[k][1] > a->fl[j][1]) a->fl[j][1] = a->fl[k][1];
+    } else {
+      a->fl[++j][0] = a->fl[k][0]; a->fl[j][1] = a->fl[k][1];
+    }
+  }
+  a->nfree = j + 1;
+}
+
+/* Return [dst, dst+msize) to the allocator that owns it (called when the guest
+   unmaps an alias stack). */
+void nx_free_space(uint64_t dst, uint64_t msize) {
+  for (int i = 0; i < AS_MAX; i++) {
+    AsAlloc *a = &g_as[i];
+    if (!a->key || dst < a->base + a->resv) continue;
+    uint64_t cand = dst - a->resv;
+    uint64_t need = msize + 2 * a->resv;
+    if (cand + need <= a->end) { as_free_block(a, cand, cand + need); return; }
+  }
+}
+
 static void nx_alloc_space(Ctx *c) {
   uint64_t th = c->x[0], size = c->x[1], align = c->x[2] ? c->x[2] : 0x1000;
   AsAlloc *a = NULL;
-  for (int i = 0; i < 8; i++) if (g_as[i].key == th) { a = &g_as[i]; break; }
+  for (int i = 0; i < AS_MAX; i++) if (g_as[i].key == th) { a = &g_as[i]; break; }
   if (!a) {
-    for (int i = 0; i < 8; i++) if (!g_as[i].key) {
+    for (int i = 0; i < AS_MAX; i++) if (!g_as[i].key) {
       uint64_t base = nx_ld64(c, th + 8) << 12;
       uint64_t endp = nx_ld64(c, th + 0x10) << 12;
       uint64_t resv = nx_ld64(c, th + 0x18) << 12;
       g_as[i].key = th;
       g_as[i].base = base;
       g_as[i].end = endp >= resv ? endp - resv : base;
+      g_as[i].resv = resv;
       g_as[i].next = base + resv;
       a = &g_as[i];
       break;
@@ -47,19 +115,41 @@ static void nx_alloc_space(Ctx *c) {
   }
   if (!a) { c->x[0] = 0; return; }
   if (align < 0x1000) align = 0x1000;
-  uint64_t resv = nx_ld64(c, th + 0x18) << 12;
-  uint64_t need = size + 2 * resv;
-  uint64_t cand = (a->next + align - 1) & ~(align - 1);
-  if (cand + need > a->end) {
-    static unsigned af; if (af++ < 8) fprintf(stderr, "[as] AllocateSpace exhausted base=%#llx end=%#llx next=%#llx size=%#llx\n",
-                                               (unsigned long long)a->base, (unsigned long long)a->end,
-                                               (unsigned long long)a->next, (unsigned long long)size);
-    c->x[0] = 0; return;
+  uint64_t need = size + 2 * a->resv;
+  uint64_t cand = 0;
+  int used_free = 0;
+  for (unsigned i = 0; i < a->nfree; i++) {
+    uint64_t s = a->fl[i][0], e = a->fl[i][1];
+    uint64_t fc = (s + align - 1) & ~(align - 1);
+    if (fc + need > e) continue;
+    cand = fc;
+    used_free = 1;
+    if (cand + need < e) {
+      a->fl[i][0] = cand + need;
+    } else {
+      a->fl[i][0] = a->fl[a->nfree - 1][0];
+      a->fl[i][1] = a->fl[a->nfree - 1][1];
+      a->nfree--;
+    }
+    break;
   }
-  a->next = cand + need;
-  c->x[0] = cand + resv;
-  { static unsigned al; if (al++ < 16) fprintf(stderr, "[as] AllocateSpace size=%#llx -> %#llx\n",
-                                               (unsigned long long)size, (unsigned long long)c->x[0]); }
+  if (!used_free) {
+    cand = (a->next + align - 1) & ~(align - 1);
+    if (cand + need > a->end) {
+      static unsigned af; if (af++ < 8) fprintf(stderr, "[as] AllocateSpace exhausted base=%#llx end=%#llx next=%#llx size=%#llx free=%u\n",
+                                                 (unsigned long long)a->base, (unsigned long long)a->end,
+                                                 (unsigned long long)a->next, (unsigned long long)size, a->nfree);
+      c->x[0] = 0; return;
+    }
+    a->next = cand + need;
+  }
+  c->x[0] = cand + a->resv;
+  { static unsigned al; if (al++ < 40) fprintf(stderr, "[as] AllocateSpace this=%#llx size=%#llx align=%#llx base=%#llx end=%#llx%s -> %#llx\n",
+                                               (unsigned long long)th, (unsigned long long)size,
+                                               (unsigned long long)align, (unsigned long long)a->base,
+                                               (unsigned long long)a->end,
+                                               used_free ? " (reuse)" : "",
+                                               (unsigned long long)c->x[0]); }
 }
 static uint64_t g_rng;
 static void nx_rng_u64(Ctx *c) {
@@ -78,32 +168,57 @@ static void ret1(Ctx *c) { c->x[0] = 1; }
    every slot reads as zero (the heap's current memory resource disappears,
    leaving containers with capacity 0).  Keep the slot array host-side, keyed by
    the thread's TLS base.  TlsSlot is a byte; the SDK allocates 0..15. */
-#define NX_TLS_THREADS 24
+/* The guest creates well over a thousand threads per session and never
+   recycles a TLS page, so a fixed 24-entry table exhausts after the first 24
+   distinct tpidrro_el0 bases and every later thread's GetTlsValue returns 0.
+   Use an open-addressed table keyed by the TLS base instead. */
+#define NX_TLS_THREADS 16384
 #define NX_TLS_SLOTS 256
 typedef struct { uint64_t base; uint64_t v[NX_TLS_SLOTS]; } NxTlsEnt;
 static NxTlsEnt g_tls[NX_TLS_THREADS];
 static volatile int g_tls_lock;
+static unsigned g_tls_trace;
 static uint64_t *nx_tls_slot(Ctx *c, uint32_t slot) {
-  uint64_t base = c->tpidrro_el0;
-  uint32_t i;
+  uint64_t base = c->tpidrro_el0 ? c->tpidrro_el0 : (0x8000000000000000ull | nx_host_tid());
+  uint32_t i = (uint32_t)((base * 0x9E3779B97F4A7C15ull) >> 32) & (NX_TLS_THREADS - 1);
+  uint32_t k = NX_TLS_THREADS;
   while (__atomic_exchange_n(&g_tls_lock, 1, __ATOMIC_ACQUIRE)) { }
-  for (i = 0; i < NX_TLS_THREADS; i++) {
-    if (g_tls[i].base == base) break;
-    if (!g_tls[i].base && base) { g_tls[i].base = base; break; }
+  for (uint32_t n = 0; n < NX_TLS_THREADS; n++) {
+    uint32_t j = (i + n) & (NX_TLS_THREADS - 1);
+    if (g_tls[j].base == base) { k = j; break; }
+    if (!g_tls[j].base && base) { g_tls[j].base = base; k = j; break; }
   }
   __atomic_store_n(&g_tls_lock, 0, __ATOMIC_RELEASE);
-  if (i == NX_TLS_THREADS) return NULL;
-  return &g_tls[i].v[slot & (NX_TLS_SLOTS - 1)];
+  if (k == NX_TLS_THREADS) {
+    unsigned n = __atomic_fetch_add(&g_tls_trace, 1, __ATOMIC_RELAXED);
+    if (n < 20) fprintf(stderr, "[tls] FULL base=%#llx slot=%u tid=%u\n",
+                        (unsigned long long)base, slot, nx_host_tid());
+    return NULL;
+  }
+  return &g_tls[k].v[slot & (NX_TLS_SLOTS - 1)];
 }
 static void nx_tls_get(Ctx *c) {
   uint32_t slot = (uint32_t)c->x[0];
   uint64_t *v = nx_tls_slot(c, slot);
   c->x[0] = v ? *v : 0;
+  { unsigned n = __atomic_fetch_add(&g_tls_trace, 1, __ATOMIC_RELAXED);
+    int hot = (c->x[30] >= 0x2bf8000ull && c->x[30] < 0x2bf9000ull) ||
+              (c->x[30] >= 0x2c4c900ull && c->x[30] < 0x2c4ca00ull);
+    if ((v == NULL || hot) && n < 400)
+      fprintf(stderr, "[tls] get slot=%u v=%#llx null=%d base=%#llx lr=%#llx tid=%u\n",
+        slot, (unsigned long long)c->x[0], v == NULL, (unsigned long long)c->tpidrro_el0,
+        (unsigned long long)c->x[30], nx_host_tid()); }
 }
 static void nx_tls_set(Ctx *c) {
   uint32_t slot = (uint32_t)c->x[0];
   uint64_t *v = nx_tls_slot(c, slot);
   if (v) *v = c->x[1];
+  { static unsigned st; unsigned n = __atomic_fetch_add(&st, 1, __ATOMIC_RELAXED);
+    int inst = c->x[30] >= 0x1e54380ull && c->x[30] < 0x1e54400ull;
+    if ((inst || !v) && n < 240)
+      fprintf(stderr, "[tls] set slot=%u val=%#llx null=%d base=%#llx lr=%#llx tid=%u\n",
+        slot, (unsigned long long)c->x[1], v == NULL, (unsigned long long)c->tpidrro_el0,
+        (unsigned long long)c->x[30], nx_host_tid()); }
   c->x[0] = 0;
 }
 static void nx_tls_alloc(Ctx *c) {
@@ -114,8 +229,26 @@ static void nx_tls_alloc(Ctx *c) {
 }
 static void nx_tls_free(Ctx *c) { c->x[0] = 0; }
 
-static void ret_mode(Ctx *c) { c->x[0] = 1; }              /* Docked */
-static void ret_perf(Ctx *c) { c->x[0] = 0; }
+/* TEMP DEBUG: trace nn::os::InitializeLightEvent so the event the boot thread
+   parks on (0xa06e35d8 at the stall) can be attributed to its creator. The
+   function is a 12-instruction leaf: word=signaled?2:0, autoClear=(mode==1),
+   pad=0, initialized=1. */
+static void nx_light_event_init(Ctx *c) {
+  uint64_t ev = c->x[0];
+  uint32_t signaled = (uint32_t)c->x[1], mode = (uint32_t)c->x[2];
+  nx_st64(c, ev, signaled & 1 ? 2u : 0u);
+  nx_st8(c, ev + 4, mode == 1 ? 1 : 0);
+  nx_st32(c, ev + 8, 0);
+  nx_st8(c, ev + 5, 1);
+  { static unsigned n;
+    if (n++ < 400)
+      fprintf(stderr, "[evi] ev=%#llx sig=%u mode=%u lr=%#llx tid=%u sp=%#llx\n",
+              (unsigned long long)ev, signaled, mode,
+              (unsigned long long)c->x[30], nx_host_tid(),
+              (unsigned long long)c->sp); }
+  c->x[0] = 0;
+}
+static void ret_mode(Ctx *c) { c->x[0] = 1; }              /* Docked */static void ret_perf(Ctx *c) { c->x[0] = 0; }
 static void ret_user(Ctx *c) { c->x[0] = 1; }
 static void ret_lang(Ctx *c) { c->x[0] = 0x53552d6e65ull; } /* "en-US" */
 static void ret_prog(Ctx *c) { c->x[0] = 0; }
@@ -124,7 +257,24 @@ static void vol_balance(Ctx *c) {
   if (c->x[1]) nx_st32(c, c->x[1], 0x3f800000u);
   c->x[0] = 0;
 }
-static void finish_logo(Ctx *c) { c->x[0] = 0; }
+static void finish_logo(Ctx *c) {
+  { static unsigned n; if (n++ < 4)
+      fprintf(stderr, "[oe] FinishStartupLogo lr=%#llx tid=%u\n",
+              (unsigned long long)c->x[30], nx_host_tid()); }
+  c->x[0] = 0;
+}
+/* nn::oe::FocusState is 1=InFocus, 2=OutOfFocus, 3=Background. The SDK's real
+   implementation asks am's ICommonStateGetter over IPC, which this runtime does
+   not mount; the resulting failed call leaves the state undefined and the game
+   treats itself as out of focus (no input, no progression). The host window is
+   always focused, so report InFocus directly. */
+static void focus_state(Ctx *c) {
+  static unsigned n;
+  if (n++ < 8)
+    fprintf(stderr, "[oe] GetCurrentFocusState -> InFocus (lr=%#llx tid=%u)\n",
+            (unsigned long long)c->x[30], nx_host_tid());
+  c->x[0] = 1;
+}
 static void stack_info(Ctx *c) {
   if (c->x[0]) nx_st64(c, c->x[0], 0);
   if (c->x[1]) nx_st64(c, c->x[1], 0);
@@ -206,6 +356,9 @@ static const Ov ovs[] = {
   { SDK(0x322920), vol_balance }, /* oe::GetExpectedVolumeBalance */
   { SDK(0x3228b0), ret0 },      /* oe::SetExpectedVolumeBalance */
   { SDK(0x321970), finish_logo }, /* oe::FinishStartupLogo */
+  { SDK(0x322c20), focus_state }, /* oe::GetCurrentFocusState -> InFocus */
+  { SDK(0x3226d0), ret0 },        /* oe::SetFocusHandlingMode */
+  { SDK(0x322b50), ret0 },        /* oe::SetFocusHandlingModeForDebug */
   { SDK(0x55520), ret_user },   /* am::GetAppletResourceUserId */
   { SDK(0x7e360), ret_prog },   /* applet::GetPreviousProgramIndex */
   { SDK(0x332e30), ret0 },      /* pctl::detail::ipc::InitializeIpcSessionIfNeeded */
@@ -217,6 +370,7 @@ static const Ov ovs[] = {
   { SDK(0x2ba410), ret1 },      /* nn::lm logging shim (bypass) */
   { SDK(0x1814c0), ret0 },      /* diag::InitializeApplicationAbortObserver (optional) */
   { SDK(0x3245f0), stack_info },/* os::GetCurrentStackInfo (debug info only) */
+  { SDK(0x324a80), nx_light_event_init }, /* os::InitializeLightEvent (trace) */
   { SDK(0x2122d0), nx_fs_query_rom_cache }, { SDK(0x2123f0), nx_fs_query_rom_cache },
   { SDK(0x212510), nx_fs_query_rom_cache },
   { SDK(0x2264e0), nx_fs_query_aoc_cache },
@@ -298,15 +452,22 @@ static const Ov ovs[] = {
   { SDK(0x3c170), nx_account_open_preselected },
   { SDK(0x3c360), nx_account_get_user_id },
   { SDK(0x3b6e0), nx_account_list_users },
-  /* nn::os system events: host-side wakeups are immediate for bring-up (vsync
-     pacing and real event objects arrive with the frame loop). */
-  { SDK(0x325b60), ret0 }, { SDK(0x325be0), ret0 },
+  /* nn::os system events run through the real lifted implementation: the
+     kernel-event model in ipc.c backs svc 0x18, and services such as audren
+     signal their event from the HLE. WaitSystemEvent is still a host-side
+     immediate return (some bring-up events are never created, so the lifted
+     dispatcher would take its abort path); TryWait reports signalled. */
+  { SDK(0x325b60), ret0 }, { SDK(0x325ba0), ret1 }, { SDK(0x325b20), ret0 },
   { SDK(0x32c250), nx_rng_u64 },  /* RngManager::GenerateRandomU64: host entropy */
   { SDK(0x32c0b0), nx_alloc_space }, /* AddressSpaceAllocator::AllocateSpace */
   { SDK(0x32c1b0), nx_check_guard }, /* AddressSpaceAllocator::CheckGuardSpace */
   { SDK(0x780d0), nx_aoc_list },     /* nn::aoc::ListAddOnContent: no add-ons */
   { NX_HLE_NOP_ADDR, nx_hle_nop },
   { SDK(0x325ba0), ret1 }, { SDK(0x325b20), ret0 },
+  /* nn::nfp (amiibo) has no reader here; its client would dereference a null
+     service object during boot. Report a successful initialize and let the
+     game continue (amiibo features stay unavailable). */
+  { SDK(0x300370), ret0 }, /* nn::nfp::detail::Initialize */
   /* nn::os thread-local storage: see nx_tls_slot above. */
   { SDK(0x327ee0), nx_tls_alloc },  /* AllocateTlsSlot(TlsSlot*, dtor) */
   { SDK(0x327f60), nx_tls_free },   /* FreeTlsSlot(TlsSlot) */
@@ -314,7 +475,6 @@ static const Ov ovs[] = {
   { SDK(0x327fa0), nx_tls_set },    /* SetTlsValue(TlsSlot, uintptr_t) */
 
   { SDK(0x322c80), ret0 },      /* oe::SetResumeNotificationEnabled */
-  { SDK(0x322c20), ret0 },      /* oe::GetCurrentFocusState */
   { SDK(0x322ce0), ret0 },      /* oe::SetOperationModeChangedNotificationEnabled */
   { SDK(0x322d40), ret0 },      /* oe::SetPerformanceModeChangedNotificationEnabled */
   { SDK(0x322e70), ret0 },      /* oe::TryPopLaunchParameter */
@@ -482,7 +642,1264 @@ static int ov_cmp(const void *x, const void *y) {
   return (a > b) - (a < b);
 }
 
+uint64_t nx_app_scene; /* TEMP DEBUG: latest object passed to the app step machine */
+unsigned long nx_gate_hits, nx_gate_2b0, nx_gate_2b1; /* TEMP DEBUG: first-run gate counts */
+unsigned long nx_gate_in, nx_latch1, nx_latch2, nx_latch_cb; /* TEMP DEBUG: latch path markers */
+uint64_t nx_gate_sm, nx_gate_scene, nx_gate_step, nx_l1a, nx_l2a; /* TEMP DEBUG: gate-time capture */
+unsigned long nx_gate_n; /* TEMP DEBUG */
+unsigned long nx_evt_calls, nx_sc_calls; uint64_t nx_evt_w0, nx_evt_w1; /* TEMP DEBUG: scene request */
+uint64_t nx_app_lr, nx_app_obj, nx_seq_lr, nx_wrap_vt, nx_wrap_sub; /* TEMP DEBUG: driver chain */
+static unsigned long nx_app_calls, nx_seq_calls;     /* TEMP DEBUG: app/sequence tick counts */
+
 int nx_override(Ctx *c, uint64_t a) {
+  extern int nx_experiments_on;
+  (void)nx_experiments_on;
+  { /* TEMP DEBUG: bounded dispatch window after the load task's vt[+0x30]. */
+    static int tr_on; static unsigned tr_n, tr_tid; static uint64_t tr_a, tr_lr;
+    if (tr_on && nx_host_tid() == tr_tid && tr_n < 4096) {
+      tr_n++;
+      if (a != tr_a || c->x[30] != tr_lr) {
+        tr_a = a; tr_lr = c->x[30];
+        fprintf(stderr, "[tr] n=%u a=%#llx lr=%#llx\n", tr_n,
+                (unsigned long long)a, (unsigned long long)c->x[30]);
+      }
+      if (tr_n >= 4096) tr_on = 0;
+    }
+    if (a == 0x2c4c8a0ull && !tr_on) {
+      uint64_t sc0 = nx_ld64(c, 0x3c9f320ull);
+      uint64_t d8o = (sc0 && sc0 + 0x8d8ull <= nx_mem_size) ? nx_ld64(c, sc0 + 0x8d0ull) : 0;
+      if (d8o && c->x[0] == d8o) {
+        tr_on = 1; tr_n = 0; tr_tid = nx_host_tid();
+        fprintf(stderr, "[tr] arm st=%u tid=%u\n",
+                (unsigned)nx_ld32(c, 0x3c9f420ull), tr_tid);
+      }
+    }
+  }
+  { /* PERF: sdk memset/memcpy/memmove run as host calls (exact ABI). The
+       lifted byte loops are orders of magnitude slower and the loader copies
+       tens of megabytes through them. */
+    if (a == 0x44f7a70ull || a == 0x44cb770ull || a == 0x44cbb90ull) {
+      uint64_t dst = c->x[0], src = c->x[1], n = c->x[2];
+      if (dst && n && n < (1ull << 30) && dst + n <= nx_mem_size &&
+          (a == 0x44f7a70ull || (src && src + n <= nx_mem_size))) {
+        uint8_t *d = nx_mem + nx_g2p(dst, (size_t)n, c->pc);
+        if (a == 0x44f7a70ull) {
+          memset(d, (int)(uint8_t)src, (size_t)n);
+        } else {
+          uint8_t *s = nx_mem + nx_g2p(src, (size_t)n, c->pc);
+          memmove(d, s, (size_t)n);
+        }
+        c->x[0] = dst;
+        { static unsigned mc;
+          if (mc++ < 8)
+            fprintf(stderr, "[mem] %s dst=%#llx src/val=%#llx n=%#llx\n",
+                    a == 0x44f7a70ull ? "memset" : (a == 0x44cb770ull ? "memcpy" : "memmove"),
+                    (unsigned long long)dst, (unsigned long long)src,
+                    (unsigned long long)n); }
+        return 1;
+      }
+    }
+  }
+  { /* TEMP DEBUG: every dispatch whose x0 is the loader worker thread object. */
+    extern uint64_t nx_w_fun; extern int nx_w_funn;
+    if (nx_w_fun && c->x[0] == nx_w_fun && nx_w_funn < 80) {
+      nx_w_funn++;
+      fprintf(stderr, "[wcall] a=%#llx lr=%#llx x1=%#llx x2=%#llx tid=%u\n",
+              (unsigned long long)a, (unsigned long long)c->x[30],
+              (unsigned long long)c->x[1], (unsigned long long)c->x[2], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: the request-list poll dispatch inside 0x29305b0. */
+    if (c->x[30] == 0x2930680ull) {
+      static unsigned pp;
+      if (pp++ < 60)
+        fprintf(stderr, "[poll] a=%#llx x0=%#llx x1=%#llx tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: dispatches whose x0 is the request Job of the loading node. */
+    extern uint64_t nx_w_req; extern int nx_w_reqn;
+    if (nx_w_req && c->x[0] == nx_w_req && nx_w_reqn < 80) {
+      nx_w_reqn++;
+      fprintf(stderr, "[rcall] a=%#llx lr=%#llx x1=%#llx x2=%#llx tid=%u\n",
+              (unsigned long long)a, (unsigned long long)c->x[30],
+              (unsigned long long)c->x[1], (unsigned long long)c->x[2], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: any dispatch mentioning the scene load task Job in x0/x1. */
+    static uint64_t dja;
+    if (!dja && 0x3c9f328ull <= nx_mem_size) {
+      uint64_t sc = nx_ld64(c, 0x3c9f320ull);
+      uint64_t d8 = (sc && sc + 0x8d8ull <= nx_mem_size) ? nx_ld64(c, sc + 0x8d0ull) : 0;
+      if (d8 && d8 + 0x30 <= nx_mem_size) dja = nx_ld64(c, d8 + 0x28ull);
+    }
+    if (dja && (c->x[0] == dja || c->x[1] == dja)) {
+      static unsigned djn;
+      if (djn++ < 60)
+        fprintf(stderr, "[d8a] a=%#llx x0=%#llx x1=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: candidate writers of [0x3cc4a40]+0xd0 (tile progress). */
+    static const uint64_t tw[6] = {0x1df6338ull,0x1df7004ull,0x1df9734ull,0x1df9cf4ull,0x1e0d2f8ull,0x1e0efb4ull};
+    for (int ti = 0; ti < 6; ti++) if (a == tw[ti]) {
+      static unsigned twn;
+      if (twn++ < 30)
+        fprintf(stderr, "[tw] a=%#llx x22=%#llx x26=%#llx x23=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[22], (unsigned long long)c->x[26],
+                (unsigned long long)c->x[23], (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: scene handler 0x1e12210 entry state. */
+    if (a == 0x1e12210ull) {
+      static unsigned sc;
+      if (sc++ < 24)
+        fprintf(stderr, "[sc2] x0=%#llx x1=%#llx x2=%#llx f8=%#llx f10=%#llx f40=%#x lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                (unsigned long long)c->x[2],
+                (unsigned long long)(c->x[0] && c->x[0] + 0x18 <= nx_mem_size ? nx_ld64(c, c->x[0] + 8) : 0ull),
+                (unsigned long long)(c->x[0] && c->x[0] + 0x18 <= nx_mem_size ? nx_ld64(c, c->x[0] + 0x10) : 0ull),
+                (unsigned)(c->x[0] && c->x[0] + 0x44 <= nx_mem_size ? nx_ld32(c, c->x[0] + 0x40) : 0xdeadbeefu),
+                (unsigned long long)c->x[30], (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: completion thunk steps 0x1e479e0 and 0x1e121d0. */
+    if (a == 0x1e479e0ull || a == 0x1e121d0ull) {
+      static unsigned cc;
+      uint64_t o = c->x[0];
+      uint64_t f = (a == 0x1e479e0ull && o && o + 0x60 <= nx_mem_size) ? nx_ld64(c, o + 0x58ull) : 0;
+      uint64_t fv = (f && f + 8 <= nx_mem_size) ? nx_ld64(c, f) : 0;
+      if (cc++ < 40)
+        fprintf(stderr, "[cc] a=%#llx o=%#llx f=%#llx fvt=%#llx fvt10=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)o, (unsigned long long)f,
+                (unsigned long long)fv,
+                (unsigned long long)(fv && fv + 0x18 <= nx_mem_size ? nx_ld64(c, fv + 0x10) : 0ull),
+                (unsigned long long)c->x[30], (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: scene step 0x1e0bf90 re-entry vs task setup. */
+    static unsigned ds_in, ds_n, ds_s;
+    if (a == 0x1e0bf90ull) {
+      ds_in++;
+      if (ds_n++ < 20)
+        fprintf(stderr, "[ds] step x0=%#llx in=%u st=%u tid=%u\n",
+                (unsigned long long)c->x[0], ds_in,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    } else if (a == 0x2c4c930ull && ds_in && ds_s++ < 20) {
+      fprintf(stderr, "[ds] setup-inside x0=%#llx in=%u st=%u tid=%u\n",
+              (unsigned long long)c->x[0], ds_in,
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: entry of the 0x29ec620 math/RNG routine (tid=35 loop). */
+    if (a == 0x29ec620ull) {
+      static unsigned rng;
+      if (rng++ < 20)
+        fprintf(stderr, "[rng] lr=%#llx x0=%#llx x1=%#llx x2=%#llx x3=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->x[30], (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                (unsigned long long)c->x[3],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: job-lifecycle calls on the scene load task's Job. */
+    uint64_t sc0 = nx_ld64(c, 0x3c9f320ull);
+    uint64_t d8o = (sc0 && sc0 + 0x8d8ull <= nx_mem_size) ? nx_ld64(c, sc0 + 0x8d0ull) : 0;
+    uint64_t job = (d8o && d8o + 0x30 <= nx_mem_size) ? nx_ld64(c, d8o + 0x28ull) : 0;
+    if (job && (a == 0x226dbb0ull || a == 0x226db10ull || a == 0x226d1e0ull ||
+                a == 0x226e040ull || a == 0x226dfa0ull) && c->x[0] == job) {
+      static unsigned dj;
+      if (dj++ < 80)
+        fprintf(stderr, "[d8j] a=%#llx job=%#llx x1=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)job,
+                (unsigned long long)c->x[1], (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: every dispatch whose x0 is the scene load task (d800). */
+    uint64_t sc0 = nx_ld64(c, 0x3c9f320ull);
+    uint64_t d8o = (sc0 && sc0 + 0x8d8ull <= nx_mem_size) ? nx_ld64(c, sc0 + 0x8d0ull) : 0;
+    if (d8o && c->x[0] == d8o) {
+      static unsigned d8c;
+      if (d8c++ < 120)
+        fprintf(stderr, "[d8c] a=%#llx lr=%#llx x1=%#llx f10=%#llx f18=%#llx f40=%#x st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[30],
+                (unsigned long long)c->x[1],
+                (unsigned long long)nx_ld64(c, d8o + 0x10ull),
+                (unsigned long long)nx_ld64(c, d8o + 0x18ull),
+                (unsigned)nx_ld32(c, d8o + 0x40ull),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: loader-manager notify callers. */
+    if (a == 0x2c95150ull || a == 0x2c94f80ull) {
+      static unsigned mg;
+      if (mg++ < 60)
+        fprintf(stderr, "[mgr] a=%#llx x0=%#llx x1=%#llx x2=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: flow state-9 readiness poll (0x1e3a428..0x1e3a4c0).
+       The flow waits for every registry entry of type 0x3ca3890 whose
+       vt[+0x28] (0x25d3510 = byte[+0x17c]&1) reports ready.  Log the
+       matcher/ready calls the flow makes and the first execution of the
+       request-node step (0x25d3520) so we can tell "never polled" from
+       "polled and never ready". */
+    if (a == 0x25d3310ull && c->x[30] == 0x1e3a480ull) {
+      static unsigned f9m;
+      if (f9m++ < 24)
+        fprintf(stderr, "[fl9] match x0=%#llx x1=%#llx tid=%u\n",
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1], nx_host_tid());
+    }
+    if (a == 0x25d3510ull && c->x[30] == 0x1e3a4c0ull) {
+      static unsigned f9r;
+      uint64_t j = c->x[0];
+      unsigned b = (j && j + 0x17d <= nx_mem_size) ? nx_ld32(c, j + 0x17c) : 0xdeadbeefu;
+      if (f9r++ < 24 || (f9r & 1023) == 0)
+        fprintf(stderr, "[fl9] ready job=%#llx f17c=%#x st=%u tid=%u\n",
+                (unsigned long long)j, b,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x25d3520ull) {
+      static unsigned rq;
+      if ((rq++ & 63) == 0)
+        fprintf(stderr, "[rq2] exec x0=%#llx lr=%#llx n=%u tid=%u\n",
+                (unsigned long long)c->x[0], (unsigned long long)c->x[30], rq, nx_host_tid());
+    }
+    if (a == 0x2c4c930ull) {
+      /* TEMP DEBUG (exp=23): the scene engine's start call returns early for a
+         task at status 3 (gate mask 0x43 = states {0,1,6}). Force status 1 so
+         the start path (enqueue/step) runs, to test whether this gate is the
+         sole blocker for d40 3->6. */
+      { extern int nx_experiments_on;
+        if (nx_experiments_on == 23 && c->x[0] && c->x[0] + 0x44 <= nx_mem_size &&
+            nx_ld32(c, c->x[0] + 0x40ull) == 3) {
+          static unsigned e23;
+          if (e23++ < 10)
+            fprintf(stderr, "[exp23] force status 3->1 task=%#llx st=%u tid=%u\n",
+                    (unsigned long long)c->x[0],
+                    (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+          nx_st32(c, c->x[0] + 0x40ull, 1);
+        }
+      }
+      /* Task setup: x0 = task object, x1 = descriptor. Log each distinct
+         descriptor once; flag the scene load task. */
+      static uint64_t dseen[12]; static unsigned dn;
+      uint64_t x0 = c->x[0], x1 = c->x[1];
+      uint64_t sc = nx_ld64(c, 0x3c9f320ull);
+      uint64_t d8 = (sc && sc + 0x8d8 <= nx_mem_size) ? nx_ld64(c, sc + 0x8d0ull) : 0;
+      int isnew = 1;
+      for (unsigned i = 0; i < dn; i++) if (dseen[i] == x1) { isnew = 0; break; }
+      if (isnew && dn < 12) { dseen[dn++] = x1; isnew = 2; }
+      if (isnew == 2 || x0 == d8) {
+        fprintf(stderr, "[lst] task=%#llx d8=%#llx hit=%d desc=%#llx f10=%#llx f18=%#llx f20=%#llx f28=%#llx st=%u lr=%#llx tid=%u\n",
+                (unsigned long long)x0, (unsigned long long)d8, x0 == d8,
+                (unsigned long long)x1,
+                (unsigned long long)(x1 && x1 + 0x30 <= nx_mem_size ? nx_ld64(c, x1 + 0x10) : 0ull),
+                (unsigned long long)(x1 && x1 + 0x30 <= nx_mem_size ? nx_ld64(c, x1 + 0x18) : 0ull),
+                (unsigned long long)(x1 && x1 + 0x30 <= nx_mem_size ? nx_ld64(c, x1 + 0x20) : 0ull),
+                (unsigned long long)(x1 && x1 + 0x30 <= nx_mem_size ? nx_ld64(c, x1 + 0x28) : 0ull),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), (unsigned long long)c->x[30], nx_host_tid());
+      }
+    }
+    if (a == 0x2c4cda0ull || a == 0x2c4d0b0ull) {
+      /* Log each distinct task object once, plus any hit on the scene load
+         task [scene+0x8d0]. */
+      static uint64_t seen[12]; static unsigned ns; static unsigned d8hits, d8miss;
+      uint64_t x0 = c->x[0];
+      uint64_t sc = nx_ld64(c, 0x3c9f320ull);
+      uint64_t d8 = (sc && sc + 0x8d8 <= nx_mem_size) ? nx_ld64(c, sc + 0x8d0ull) : 0;
+      int isnew = 1;
+      for (unsigned i = 0; i < ns; i++) if (seen[i] == x0) { isnew = 0; break; }
+      if (isnew && ns < 12) seen[ns++] = x0;
+      if (x0 && x0 == d8) {
+        if (d8hits++ < 30)
+          fprintf(stderr, "[ldx] D8 a=%#llx x0=%#llx st=%u lr=%#llx tid=%u\n",
+                  (unsigned long long)a, (unsigned long long)x0,
+                  (unsigned)nx_ld32(c, 0x3c9f420ull), (unsigned long long)c->x[30], nx_host_tid());
+      } else if (isnew) {
+        d8miss++;
+        fprintf(stderr, "[ldx] obj a=%#llx x0=%#llx d8=%#llx st=%u lr=%#llx tid=%u\n",
+                (unsigned long long)a, (unsigned long long)x0, (unsigned long long)d8,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), (unsigned long long)c->x[30], nx_host_tid());
+      }
+    }
+    { /* Deferred registry dump: sample at the 1st, 20,000th and 100,000th
+         override call seen while stage==11, so the enqueue performed by the
+         scene engine (which runs after stage 11 begins) is observed. */
+      extern int nx_experiments_on;
+      static unsigned hits, regd;
+      uint32_t st = (0x3c9f420ull + 4 <= nx_mem_size) ? nx_ld32(c, 0x3c9f420ull) : 0xffffffffu;
+      if (st == 11) hits++;
+      if (st == 11 && regd < 3 && (hits == 1 || hits == 20000 || hits == 100000)) {
+        uint64_t rg = nx_ld64(c, 0x3cbf658ull);
+        regd++;
+        fprintf(stderr, "[regd] #%u hits=%u rg=%#llx\n", regd, hits, (unsigned long long)rg);
+        if (rg && rg + 0x198 <= nx_mem_size) {
+          uint32_t c184 = nx_ld32(c, rg + 0x184), c188 = nx_ld32(c, rg + 0x188);
+          uint64_t arr = nx_ld64(c, rg + 0x190);
+          fprintf(stderr, "[regd] obj=%#llx c184=%u c188=%u arr=%#llx exp=%d\n",
+                  (unsigned long long)rg, c184, c188, (unsigned long long)arr, nx_experiments_on);
+          for (unsigned i = 0; i < c188 && i < 8; i++) {
+            uint64_t e = (arr && arr + (i + 1) * 8 <= nx_mem_size) ? nx_ld64(c, arr + i * 8) : 0;
+            unsigned f = (e && e + 0x17d <= nx_mem_size) ? nx_ld32(c, e + 0x17c) : 0xdeadbeefu;
+            uint64_t q = (e && e + 0x184 <= nx_mem_size) ? nx_ld64(c, e + 0x178) : 0;
+            fprintf(stderr, "[regd]  [%u] %#llx vt=%#llx f17c=%#x f178=%#llx\n", i,
+                    (unsigned long long)e,
+                    (unsigned long long)(e && e + 8 <= nx_mem_size ? nx_ld64(c, e) : 0ull), f,
+                    (unsigned long long)q);
+            if (e && e + 0x188 <= nx_mem_size) {
+              fprintf(stderr, "[regd]   f:");
+              for (unsigned k = 0x140; k <= 0x180; k += 8)
+                fprintf(stderr, " %#llx", (unsigned long long)nx_ld64(c, e + k));
+              fputc('\n', stderr);
+            }
+          }
+          if (0x1131b520ull + 0x210 <= nx_mem_size) {
+            uint64_t ldr = nx_ld64(c, 0x1131b520ull + 0x208ull);
+            if (ldr && ldr + 0xb8 <= nx_mem_size) {
+              fprintf(stderr, "[regd] loader %#llx:", (unsigned long long)ldr);
+              for (unsigned k = 0; k < 0xb8; k += 8)
+                fprintf(stderr, " %#llx", (unsigned long long)nx_ld64(c, ldr + k));
+              fputc('\n', stderr);
+            }
+          }
+          { /* Flow job list: nodes embedded at head+j*stride, base = node -
+               stride, next = [node+8], terminator = job+0x148. */
+            uint64_t j0 = (arr && arr + 8 <= nx_mem_size) ? nx_ld64(c, arr) : 0;
+            if (j0 && j0 + 0x160 <= nx_mem_size) {
+              uint64_t head = nx_ld64(c, j0 + 0x150);
+              int32_t stride = (int32_t)nx_ld32(c, j0 + 0x15c);
+              fprintf(stderr, "[regd] list job=%#llx head=%#llx stride=%d end=%#llx\n",
+                      (unsigned long long)j0, (unsigned long long)head, stride,
+                      (unsigned long long)(j0 + 0x148));
+              uint64_t x = head;
+              for (int i = 0; i < 6 && x && x < nx_mem_size && stride > 0 &&
+                              x >= (uint64_t)stride; i++) {
+                uint64_t base = x - (uint64_t)stride;
+                fprintf(stderr, "[regd]  n%d node=%#llx base=%#llx vt=%#llx f8=%#llx f10=%#llx f18=%#llx f20=%#llx f28=%#llx next=%#llx\n",
+                        i, (unsigned long long)x, (unsigned long long)base,
+                        (unsigned long long)(base + 8 <= nx_mem_size ? nx_ld64(c, base) : 0ull),
+                        (unsigned long long)nx_ld64(c, base + 8),
+                        (unsigned long long)nx_ld64(c, base + 0x10),
+                        (unsigned long long)nx_ld64(c, base + 0x18),
+                        (unsigned long long)nx_ld64(c, base + 0x20),
+                        (unsigned long long)nx_ld64(c, base + 0x28),
+                        (unsigned long long)(x + 0x10 <= nx_mem_size ? nx_ld64(c, x + 8) : 0ull));
+                if (x == j0 + 0x148) break;
+                x = (x + 0x10 <= nx_mem_size) ? nx_ld64(c, x + 8) : 0;
+                if (x == j0 + 0x148) break;
+              }
+            }
+          }
+          { /* Scene load task owner/queue: [task+0x20] with node offset at
+               +0x24, count +0x20, capacity +0x28, ring array +0x30. */
+            uint64_t sc = nx_ld64(c, 0x3c9f320ull);
+            uint64_t d8 = (sc && sc + 0x8d8 <= nx_mem_size) ? nx_ld64(c, sc + 0x8d0ull) : 0;
+            if (d8 && d8 + 0x30 <= nx_mem_size) {
+              uint64_t own = nx_ld64(c, d8 + 0x20);
+              fprintf(stderr, "[regd] d8=%#llx own=%#llx st40=%#x sc8d8=%#llx sc8e0=%#llx sc8e8=%#llx",                      (unsigned long long)d8, (unsigned long long)own,
+                      (unsigned)nx_ld32(c, d8 + 0x40),
+                      (unsigned long long)(sc + 0x8e8 <= nx_mem_size ? nx_ld64(c, sc + 0x8d8) : 0ull),
+                      (unsigned long long)(sc + 0x8e8 <= nx_mem_size ? nx_ld64(c, sc + 0x8e0) : 0ull),
+                      (unsigned long long)(sc + 0x8f0 <= nx_mem_size ? nx_ld64(c, sc + 0x8e8) : 0ull));
+              if (own && own + 0xa0 <= nx_mem_size) {
+                fprintf(stderr, " vt=%#llx c20=%#x off24=%d cap28=%#x arr30=%#llx",
+                        (unsigned long long)nx_ld64(c, own),
+                        (unsigned)nx_ld32(c, own + 0x20),
+                        (int)nx_ld32(c, own + 0x24),
+                        (unsigned)nx_ld32(c, own + 0x28),
+                        (unsigned long long)nx_ld64(c, own + 0x30));
+                int off = (int)nx_ld32(c, own + 0x24);
+                if (off > 0 && d8 + (uint64_t)off + 0x18 <= nx_mem_size) {
+                  uint64_t nd = d8 + (uint64_t)off;
+                  fprintf(stderr, " node=%#llx n0=%#llx n8=%#llx", (unsigned long long)nd,
+                          (unsigned long long)nx_ld64(c, nd), (unsigned long long)nx_ld64(c, nd + 8));
+                }
+              }
+              fputc('\n', stderr);
+              for (unsigned k = 0; k < 0xa0; k += 8)
+                if (own && own + k + 8 <= nx_mem_size)
+                  fprintf(stderr, "[regd] own+%#03x %#llx\n", k, (unsigned long long)nx_ld64(c, own + k));
+            }
+          }
+          { /* Objects in the blocking loop: 0xb40fa020 (loop x0) and the
+               d800 delegate 0xb3ee53b0 (its vt[0] is what 0x2c4c8a0 calls). */
+            uint64_t o1 = 0xb40fa020ull, o2 = 0xb3ee53b0ull;
+            uint64_t v1 = (o1 + 8 <= nx_mem_size) ? nx_ld64(c, o1) : 0;
+            uint64_t v2 = (o2 + 8 <= nx_mem_size) ? nx_ld64(c, o2) : 0;
+            fprintf(stderr, "[regd] o1=%#llx vt=%#llx vt100=%#llx | o2=%#llx vt=%#llx vt0=%#llx\n",
+                    (unsigned long long)o1, (unsigned long long)v1,
+                    (unsigned long long)(v1 && v1 + 0x108 <= nx_mem_size ? nx_ld64(c, v1 + 0x100) : 0ull),
+                    (unsigned long long)o2, (unsigned long long)v2,
+                    (unsigned long long)(v2 && v2 + 8 <= nx_mem_size ? nx_ld64(c, v2) : 0ull));
+          }
+          { /* 0x1e479e0: [0xb3ea3918+0x58] -> vt[+0x10] is the last call before
+               the consumer's status write; dump it. */
+            uint64_t tg = 0xb3ea3918ull;
+            uint64_t s = (tg + 0x60 <= nx_mem_size) ? nx_ld64(c, tg + 0x58) : 0;
+            uint64_t sv = (s && s + 8 <= nx_mem_size) ? nx_ld64(c, s) : 0;
+            fprintf(stderr, "[regd] sig=%#llx vt=%#llx vt10=%#llx\n",
+                    (unsigned long long)s, (unsigned long long)sv,
+                    (unsigned long long)(sv && sv + 0x18 <= nx_mem_size ? nx_ld64(c, sv + 0x10) : 0ull));
+            if (s && s + 0x20 <= nx_mem_size) {
+              uint64_t t = nx_ld64(c, s + 8), fn = nx_ld64(c, s + 0x10), fl = nx_ld64(c, s + 0x18);
+              uint64_t tgt = 0, tv = (t && t + 8 <= nx_mem_size) ? nx_ld64(c, t) : 0;
+              if (fl & 1) tgt = (tv && fn + 8 <= 0x2000 && tv + fn + 8 <= nx_mem_size) ? nx_ld64(c, tv + fn) : 0;
+              else tgt = fn;
+              fprintf(stderr, "[regd] sigd=%#llx t=%#llx fn=%#llx fl=%#llx tvt=%#llx tgt=%#llx\n",
+                      (unsigned long long)s, (unsigned long long)t, (unsigned long long)fn,
+                      (unsigned long long)fl, (unsigned long long)tv, (unsigned long long)tgt);
+            }
+          }
+          if (0x3ca51d0ull + 8 <= nx_mem_size) {
+            uint64_t sm = nx_ld64(c, 0x3ca51d0ull);
+            uint64_t mg = nx_ld64(c, 0x3d20f28ull);
+            fprintf(stderr, "[regd] smgr=%#llx sm60=%#x mg=%#llx mgvt=%#llx:", (unsigned long long)sm,
+                    (unsigned)(sm && sm + 0x64 <= nx_mem_size ? nx_ld32(c, sm + 0x60) : 0xffffffffu),
+                    (unsigned long long)mg,
+                    (unsigned long long)(mg && mg + 8 <= nx_mem_size ? nx_ld64(c, mg) : 0ull));
+            if (sm && sm + 0x78 <= nx_mem_size)
+              for (unsigned k = 0; k < 0x78; k += 8)
+                fprintf(stderr, " %#llx", (unsigned long long)nx_ld64(c, sm + k));
+            fputc('\n', stderr);
+          }
+        }
+      }
+    }
+  }
+  { /* TEMP DEBUG (exp=16): the loader step passes target 0x3ca38a0, but the
+       base-Job matcher 0x25d4460 only accepts 0x3ca49c8/0x3ca38b0. Force the
+       match to test whether the applet-identity gate is what blocks loading. */
+    extern int nx_experiments_on;
+    if ((nx_experiments_on == 16 || nx_experiments_on == 20) && a == 0x25d4460ull && c->x[1] == 0x3ca38a0ull) {
+      static unsigned e16;
+      if (e16++ < 20)
+        fprintf(stderr, "[exp16] matcher x0=%#llx x1=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                (unsigned long long)c->x[30], nx_host_tid());
+      c->x[0] = 1; return 1;
+    }
+  }
+  { /* TEMP DEBUG: request-Job subclass methods (poll and step slots). */
+    if (a == 0x226de70ull || a == 0x25d3520ull || a == 0x226dfa0ull ||
+        a == 0x226e040ull || a == 0x25d4460ull || a == 0x25d4600ull) {
+      static unsigned jc;
+      if (jc++ < 60)
+        fprintf(stderr, "[jcall] a=%#llx x0=%#llx x1=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: load orchestrator entry with its descriptor argument. */
+    if (a == 0x28344c0ull) {
+      static unsigned oc;
+      if (oc++ < 8) {
+        uint64_t d = c->x[0];
+        uint64_t v = 0, n = 0, f = 0; uint32_t u = 0xffffffffu;
+        if (d + 0x58ull <= nx_mem_size) {
+          v = nx_ld64(c, d + 0x28ull);
+          n = nx_ld64(c, d + 0x40ull);
+          f = nx_ld64(c, d + 0x48ull);
+          u = *(const uint16_t *)(nx_mem + nx_g2p(d + 0x50ull, 2, c->pc));
+        }
+        fprintf(stderr, "[orc] d=%#llx x1=%#llx x2=%#llx lr=%#llx tid=%u | v28=%#llx n40=%#llx f48=%#llx u50=%#x\n",
+                (unsigned long long)d, (unsigned long long)c->x[1],
+                (unsigned long long)c->x[2], (unsigned long long)c->x[30],
+                nx_host_tid(), (unsigned long long)v, (unsigned long long)n,
+                (unsigned long long)f, u);
+      }
+    }
+  }
+  { /* TEMP DEBUG: command-node step handler (registry notify). */
+    if (a == 0x29307e0ull) {
+      static unsigned nst;
+      if (nst++ < 40)
+        fprintf(stderr, "[nstep] x0=%#llx x1=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: command-node completion setters (progress=1.0 / clear). */
+    if (a == 0x2930580ull || a == 0x29305a0ull) {
+      static unsigned ns;
+      if (ns++ < 40)
+        fprintf(stderr, "[nset] a=%#llx x0=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: command-processor continuation points and their results. */
+    if (a == 0x2930664ull || a == 0x2930680ull) {
+      static unsigned pr;
+      if (pr++ < 80)
+        fprintf(stderr, "[pollr] a=%#llx x0=%#llx x8=%#llx x22=%#llx x24=%#llx tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[8], (unsigned long long)c->x[22],
+                (unsigned long long)c->x[24], nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: latch the system object ([0x3cc4a40]) address as soon as it
+       exists, so the dynamic store watch covers its whole lifetime. */
+    extern uint64_t nx_w_dyn;
+    static unsigned poll;
+    { extern uint64_t nx_w_lp;
+      static unsigned pl;
+      if (!nx_w_lp && (++pl & 511) == 0) {
+        uint64_t o = nx_ld64(c, 0x3d1fd78ull);
+        if (o && o + 0x2a0 <= nx_mem_size) {
+          nx_w_lp = o;
+          fprintf(stderr, "[lp] watch=%#llx\n", (unsigned long long)o);
+        }
+      } }
+    if (!nx_w_dyn && (++poll & 1023) == 0) {
+      uint64_t o = nx_ld64(c, 0x3cc4a40ull);
+      if (o && o + 0x100 <= nx_mem_size) {
+        nx_w_dyn = o;
+        fprintf(stderr, "[dw] early watch base=%#llx\n", (unsigned long long)o);
+      }
+    }
+  }
+  if (a >= 0x407b5f0ull && a < 0x407d500ull) { /* TEMP DEBUG: nn::applet library-applet SDK calls */
+    static unsigned apn; if (apn++ < 64)
+      fprintf(stderr, "[app] a=%#llx x0=%#llx x1=%#llx x2=%#llx lr=%#llx tid=%u\n",
+              (unsigned long long)a, (unsigned long long)c->x[0],
+              (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+              (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (a == 0x2bfd810ull) { /* TEMP DEBUG: state-5 container lookup */
+    { extern uint64_t nx_w_q;
+      if (c->x[0] && !nx_w_q) { nx_w_q = c->x[0];
+        fprintf(stderr, "[qw2] queue watch=%#llx\n", (unsigned long long)c->x[0]); } }
+    static unsigned qn;
+    if (qn < 40) {
+      qn++;
+      uint64_t n2 = c->x[2];
+      fprintf(stderr, "[s5] x0=%#llx x1=%#llx x2=%#llx x3=%#llx f74=%#x tid=%u\n",
+              (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+              (unsigned long long)n2, (unsigned long long)c->x[3],
+              (unsigned)(n2 && n2 + 0x78 <= nx_mem_size ? nx_ld32(c, n2 + 0x74) : 0xffffffffu),
+              nx_host_tid());
+    }
+  }
+  if (a == 0x1e07b90ull && (nx_experiments_on == 15 || nx_experiments_on == 24)) {
+    static unsigned sgb;
+    uint64_t o = c->x[0];
+    if (sgb++ < 24)
+      fprintf(stderr, "[sgb] x0=%#llx s438=%u s8c9=%u st=%u x1=%#llx x2=%#llx lr=%#llx tid=%u\n",
+              (unsigned long long)o,
+              (unsigned)(o && o + 0x43c <= nx_mem_size ? nx_ld32(c, o + 0x438) : 0xffffffffu),
+              (unsigned)(o && o + 0x8ca <= nx_mem_size ? nx_ld32(c, o + 0x8c9) : 0xffffffffu),
+              (unsigned)nx_ld32(c, 0x3c9f420ull),
+              (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+              (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (nx_experiments_on == 1 && a == 0x1e07b90ull) {
+    /* TEMP DEBUG: experiment — the scene's [x0+0x8c9] self-block. The loader
+       clears it only in state 12; state 11 needs it zero to call 0x1e10470. */
+    uint32_t st0 = nx_ld32(c, 0x3c9f420ull);
+    if (st0 == 11 && c->x[0] && c->x[0] + 0x8ca <= nx_mem_size &&
+        nx_ld8(c, c->x[0] + 0x8c9)) {
+      static unsigned h3;
+      if (h3++ < 8)
+        fprintf(stderr, "[hack3] scene=%#llx s8c9 1->0\n", (unsigned long long)c->x[0]);
+      nx_st8(c, c->x[0] + 0x8c9, 0);
+    }
+  }
+  if ((nx_experiments_on == 1 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23 || nx_experiments_on == 24) && a == 0x1e07b90ull) { /* TEMP DEBUG: experiment — march the stage loader
+       through states 4..9 when a state sits for 4000 pumps (the guest waits on
+       tile background / queue producers that never run in this build). */
+    uint32_t st = nx_ld32(c, 0x3c9f420ull);
+    static uint32_t sst = 0xffffffffu;
+    static unsigned sn;
+    if (st != sst) { sst = st; sn = 0; }
+    unsigned thr = (st <= 5) ? 2500u : (st <= 10 ? 400u : 0u);
+    if (thr && st >= 4 && ++sn == thr) {
+      uint64_t tile = nx_ld64(c, 0x3cc4b28ull);
+      fprintf(stderr, "[hack2] force state %u -> %u tile=%#llx\n",
+              (unsigned)st, (unsigned)(st + 1), (unsigned long long)tile);
+      nx_st32(c, 0x3c9f420ull, st + 1);
+      sst = st + 1; sn = 0;
+    }
+  }
+  if (a == 0x2253ce0ull) { /* TEMP DEBUG: member-function delegate thunk */
+    static unsigned dg;
+    uint64_t d = c->x[0];
+    if (d && d + 0x20 <= nx_mem_size) {
+      uint64_t obj = nx_ld64(c, d + 8);
+      uint64_t slot = nx_ld64(c, d + 0x10);
+      uint64_t tag = nx_ld64(c, d + 0x18);
+      uint64_t tgt = 0;
+      if (obj && tag & 1 && obj + 8 <= nx_mem_size && (obj & 7) == 0) {
+        uint64_t vt = nx_ld64(c, obj);
+        tgt = (vt && slot < 0x1000) ? nx_ld64(c, vt + slot) : 0;
+      } else if (tag & 1) {
+        tgt = slot; /* virtual, vtable unavailable */
+      } else {
+        tgt = slot;
+      }
+      nx_dlg_tgt = tgt;
+      nx_dlg_this = obj + (tag >> 1);
+      { /* TEMP DEBUG: always log non-flow delegates (d40 completion path). */
+        static unsigned dnx;
+        int is_flow = (obj == 0x1131b520ull);
+        if ((!is_flow && dnx++ < 120) || (is_flow && dg < 40)) {
+          if (is_flow) dg++;
+          fprintf(stderr, "[dlg]%s d=%#llx obj=%#llx slot=%#llx tag=%#llx tgt=%#llx this=%#llx tid=%u\n",
+                  is_flow ? "" : "*",
+                  (unsigned long long)d, (unsigned long long)obj,
+                  (unsigned long long)slot, (unsigned long long)tag,
+                  (unsigned long long)tgt, (unsigned long long)nx_dlg_this,
+                  nx_host_tid());
+        }
+      }
+    }
+  }
+  if (a == 0x259b260ull || a == 0x259b870ull || a == 0x259b9a0ull || a == 0x259b9d0ull) {
+    static unsigned tm;
+    if (tm++ < 120)
+      fprintf(stderr, "[tmo] a=%#llx this=%#llx lr=%#llx tid=%u\n",
+              (unsigned long long)a, (unsigned long long)c->x[0],
+              (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (a == 0x1e3deccull || a == 0x1e3de3cull || a == 0x1e3a4dcull || a == 0x1e3a4f4ull || a == 0x1e3de0cull ||
+      a == 0x1e3a3dcull || a == 0x1e3a3f8ull || a == 0x1e3a4d8ull) { /* TEMP DEBUG: flow loader continue path */
+    static unsigned fc;
+    if (fc++ < 120) {
+      uint64_t y = nx_ld64(c, 0x3cd1000ull + 1424ull);
+      uint64_t z = (y && y + 48 <= nx_mem_size) ? nx_ld64(c, y + 40) : 0;
+      uint64_t v148 = (z && z + 152 <= nx_mem_size) ? nx_ld32(c, z + 148) : 0xffffffffu;
+      uint32_t st = 0xffffffffu;
+      if (0x1131b520ull + 0x210 <= nx_mem_size) {
+        uint64_t l = nx_ld64(c, 0x1131b520ull + 0x208ull);
+        if (l && l + 0xa0 <= nx_mem_size) st = nx_ld32(c, l + 0x9c);
+      }
+      fprintf(stderr, "[fl] a=%#llx x8=%#llx x19=%#llx x20=%#llx x21=%#llx x22=%#llx x25=%#llx y=%#llx z=%#llx v148=%#llx l9c=%u tid=%u\n",
+              (unsigned long long)a, (unsigned long long)c->x[8],
+              (unsigned long long)c->x[19], (unsigned long long)c->x[20],
+              (unsigned long long)c->x[21], (unsigned long long)c->x[22],
+              (unsigned long long)c->x[25],
+              (unsigned long long)y, (unsigned long long)z, (unsigned long long)v148,
+              st, nx_host_tid());
+      { static unsigned od;
+        uint64_t o19 = c->x[19], o22 = c->x[22];
+        if (a == 0x1e3de0cull && od++ < 2) {
+          if (o19 && o19 + 0x40 <= nx_mem_size) {
+            fprintf(stderr, "[fl] x19=%#llx fields:", (unsigned long long)o19);
+            for (int i = 0; i < 8; i++)
+              fprintf(stderr, " %#llx", (unsigned long long)(*(uint64_t *)(nx_mem + o19 + (uint64_t)i * 8)));
+            fputc('\n', stderr);
+          }
+          if (o22 && o22 + 0x40 <= nx_mem_size) {
+            fprintf(stderr, "[fl] x22=%#llx fields:", (unsigned long long)o22);
+            for (int i = 0; i < 8; i++)
+              fprintf(stderr, " %#llx", (unsigned long long)(*(uint64_t *)(nx_mem + o22 + (uint64_t)i * 8)));
+            fputc('\n', stderr);
+          }
+        } }
+      { static unsigned wd2;
+        uint64_t w = c->x[22] ? c->x[22] + 0x28ull : 0;
+        if (a == 0x1e3de0cull && w && w + 0x60 <= nx_mem_size && wd2++ < 2) {
+          fprintf(stderr, "[fl] item=%#llx fields:", (unsigned long long)w);
+          for (int i = 0; i < 12; i++)
+            fprintf(stderr, " %#llx", (unsigned long long)(*(uint64_t *)(nx_mem + w + (uint64_t)i * 8)));
+          fputc('\n', stderr);
+        } }
+      { static unsigned zd;
+        if (z && z + 0x60 <= nx_mem_size && zd++ < 2) {
+          fprintf(stderr, "[fl] z fields:");
+          for (int i = 0; i < 12; i++)
+            fprintf(stderr, " %#llx", (unsigned long long)(*(uint64_t *)(nx_mem + z + (uint64_t)i * 8)));
+          fputc('\n', stderr);
+          if (y && y + 0x60 <= nx_mem_size) {
+            fprintf(stderr, "[fl] y fields:");
+            for (int i = 0; i < 12; i++)
+              fprintf(stderr, " %#llx", (unsigned long long)(*(uint64_t *)(nx_mem + y + (uint64_t)i * 8)));
+            fputc('\n', stderr);
+          }
+        } }
+    }
+  }
+  if (a == 0x23a03d0ull) { /* TEMP DEBUG: Job::Wait entry — children and their events */
+    static unsigned wn;
+    uint64_t par = c->x[0];
+    if (par && par + 0x88 <= nx_mem_size) {
+      uint32_t n = nx_ld32(c, par + 0x78);
+      uint64_t arr = nx_ld64(c, par + 0x80);
+      int pend = -1; uint32_t pw = 0; uint64_t pc = 0;
+      if (n > 0 && n < 64 && arr && arr + (uint64_t)n * 8 <= nx_mem_size) {
+        for (uint32_t i = 0; i < n; i++) {
+          uint64_t ch = nx_ld64(c, arr + (uint64_t)i * 8);
+          if (ch && ch + 0x174 <= nx_mem_size) {
+            uint32_t w = nx_ld32(c, ch + 0x170);
+            if (w != 2 && pend < 0) { pend = (int)i; pw = w; pc = ch; }
+          }
+        }
+      }
+      uint32_t stage = nx_ld32(c, 0x3c9f420ull);
+      if (pend >= 0 && stage >= 4 && wn++ < 400)
+        fprintf(stderr, "[wait] par=%#llx n=%u pend=%d child=%#llx word=%#x st100=%u cnt120=%u tid=%u lr=%#llx\n",
+                (unsigned long long)par, n, pend, (unsigned long long)pc, pw,
+                nx_ld32(c, pc + 0x100), nx_ld32(c, pc + 0x120),
+                nx_host_tid(), (unsigned long long)c->x[30]);
+    }
+  }
+  if (a == 0x2c4f380ull) { /* TEMP DEBUG: worker command handler (load jobs) */
+    static unsigned cm;
+    uint64_t th = c->x[0];
+    if ((th == 0x1486c390ull || th == 0x1496d390ull) &&
+        th + 0x190 <= nx_mem_size && cm++ < 120) {
+      fprintf(stderr, "[cmd] job=%#llx cmd=%#llx state100=%u flag184=%u cnt120=%u tid=%u\n",
+              (unsigned long long)th, (unsigned long long)c->x[1],
+              nx_ld32(c, th + 0x100), nx_ld32(c, th + 0x184), nx_ld32(c, th + 0x120),
+              nx_host_tid());
+    }
+  }
+  if (a == 0x23a0730ull) { /* TEMP DEBUG: Job::RunTasks (load jobs, log count changes) */
+    static unsigned rn;
+    static uint32_t last1 = 0xffffffffu, last2 = 0xffffffffu;
+    uint64_t th = c->x[0];
+    if ((th == 0x1486c390ull || th == 0x1496d390ull) && th + 0x130 <= nx_mem_size) {
+      uint32_t cnt = nx_ld32(c, th + 0x120);
+      uint32_t *last = (th == 0x1486c390ull) ? &last1 : &last2;
+      if (cnt != *last && rn++ < 200) {
+        *last = cnt;
+        uint64_t arr = nx_ld64(c, th + 0x110);
+        fprintf(stderr, "[run] job=%#llx state100=%u count120=%u w128=%u arr110=%#llx tid=%u lr=%#llx\n",
+                (unsigned long long)th, nx_ld32(c, th + 0x100), cnt,
+                nx_ld32(c, th + 0x128), (unsigned long long)arr,
+                nx_host_tid(), (unsigned long long)c->x[30]);
+        if (arr && arr + 64 <= nx_mem_size && rn < 40) {
+          fprintf(stderr, "[run] tasks:");
+          for (int ti = 0; ti < 8; ti++) {
+            uint64_t tp = nx_ld64(c, arr + (uint64_t)ti * 8);
+            uint64_t vt = (tp && tp + 8 <= nx_mem_size) ? nx_ld64(c, tp) : 0;
+            fprintf(stderr, " [%d]=%#llx(vt=%#llx)", ti, (unsigned long long)tp, (unsigned long long)vt);
+          }
+          fputc('\n', stderr);
+        }
+      }
+    }
+  }
+  if (a == 0x226dbb0ull) { /* TEMP DEBUG: Job::TryStart(item, urgent) */
+    static unsigned ts;
+    if (ts++ < 400) {
+      uint64_t th = c->x[0];
+      uint32_t st = 0; uint64_t want = 0;
+      if (th && th + 0xd0 <= nx_mem_size) { st = nx_ld32(c, th + 212); want = nx_ld64(c, th + 200); }
+      fprintf(stderr, "[ts] job=%#llx item=%#llx urg=%#llx state=%u want=%#llx lr=%#llx tid=%u\n",
+              (unsigned long long)th, (unsigned long long)c->x[1],
+              (unsigned long long)c->x[2], st, (unsigned long long)want,
+              (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  if (a == 0x3128a80ull) { /* TEMP DEBUG: TrySendMessageQueue */
+    static unsigned mqt;
+    uint64_t q = c->x[0], item = c->x[1];
+    if (q >= 0x10000ull && mqt++ < 300)
+      fprintf(stderr, "[mq] trysend q=%#llx item=%#llx lr=%#llx tid=%u\n",
+              (unsigned long long)q, (unsigned long long)item,
+              (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (a == 0x3128a90ull || a == 0x31282e0ull) { /* TEMP DEBUG: Send/JamMessageQueue */
+    static unsigned mq;
+    uint64_t q = c->x[0], item = c->x[1];
+    if (q >= 0x10000ull && mq++ < 300)
+      fprintf(stderr, "[mq] %s q=%#llx item=%#llx lr=%#llx tid=%u\n",
+              a == 0x3128a90ull ? "send" : "jam", (unsigned long long)q,
+              (unsigned long long)item, (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (a == 0x3128a60ull || a == 0x3128a70ull) { /* TEMP DEBUG: Receive/TryReceiveMessageQueue */
+    static unsigned mqr;
+    uint64_t q = c->x[1];
+    if (q >= 0x10000ull && mqr++ < 300)
+      fprintf(stderr, "[mq] %s q=%#llx out=%#llx lr=%#llx tid=%u\n",
+              a == 0x3128a60ull ? "recv" : "tryrecv", (unsigned long long)q,
+              (unsigned long long)c->x[0], (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (a == 0x31280b0ull || a == 0x31280c0ull) { /* TEMP DEBUG: LightEvent init/signal */
+    static unsigned li, ls;
+    static uint64_t seen_i[128], seen_s[128];
+    static int ni, ns_i;
+    uint64_t ev = c->x[0];
+    int heap = (ev >= 0x14000000ull && ev < 0x1b000000ull) ||
+               (ev >= 0xa0000000ull && ev < 0xb0000000ull);
+    if (a == 0x31280b0ull) {
+      int dup = 0;
+      for (int i = 0; i < ni; i++) if (seen_i[i] == ev) dup = 1;
+      if (!dup && heap && ni < 128) { seen_i[ni++] = ev;
+        fprintf(stderr, "[lev] init ev=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)ev, (unsigned long long)c->x[30], nx_host_tid()); }
+      else if (!heap && li++ < 20)
+        fprintf(stderr, "[lev] init(static) ev=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)ev, (unsigned long long)c->x[30], nx_host_tid());
+    } else {
+      static uint32_t seen_n[128];
+      int idx = -1;
+      for (int i = 0; i < ns_i; i++) if (seen_s[i] == ev) { idx = i; break; }
+      if (idx < 0 && heap && ns_i < 128) { seen_s[ns_i] = ev; seen_n[ns_i] = 0; idx = ns_i++; }
+      if (idx >= 0 && heap && seen_n[idx] < 8) {
+        seen_n[idx]++;
+        fprintf(stderr, "[lev] sig#%u ev=%#llx lr=%#llx tid=%u\n",
+                seen_n[idx] - 1, (unsigned long long)ev,
+                (unsigned long long)c->x[30], nx_host_tid());
+      } else if (!heap && ls++ < 20)
+        fprintf(stderr, "[lev] sig(static) ev=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)ev, (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  if (a == 0x3128220ull && c->x[30] == 0x23a0434ull) { /* TEMP DEBUG: job enqueue (child wait loop only) */
+    static unsigned en;
+    if (en++ < 400) {
+      uint64_t child = c->x[0];
+      uint32_t st = 0, ev = 0;
+      if (child && child + 0x180 <= nx_mem_size) {
+        st = nx_ld32(c, child + 0x9c);
+        ev = nx_ld32(c, child + 0x170);
+      }
+      fprintf(stderr, "[enq] child=%#llx arg=%#llx st=%#x ev=%#x lr=%#llx tid=%u\n",
+              (unsigned long long)child, (unsigned long long)c->x[1], st, ev,
+              (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  if (a == 0x3128c80ull && c->x[30] == 0x23a0440ull) { /* TEMP DEBUG: child-job wait (child wait loop only) */
+    static unsigned jw;
+    if (jw++ < 400) {
+      uint64_t ev = c->x[0];
+      uint64_t child = ev - 0x170;
+      uint32_t st = 0, w = 0;
+      if (child + 0x180 <= nx_mem_size) {
+        st = nx_ld32(c, child + 0x9c);
+        w = nx_ld32(c, ev);
+      }
+      fprintf(stderr, "[jw] child=%#llx ev=%#llx st=%#x word=%#x par=%#llx lr=%#llx tid=%u\n",
+              (unsigned long long)child, (unsigned long long)ev, st, w,
+              (unsigned long long)c->x[1], (unsigned long long)c->x[30], nx_host_tid());
+      if (w != 2 && nx_w_ev != ev) { nx_w_ev = ev; nx_w_evn = 0; }
+    }
+  }
+  if (a == 0x205f300ull || a == 0x2062f94ull || a == 0x205f32cull) { /* TEMP DEBUG: scene manager branches */
+    if (nx_ld32(c, 0x3c9f420ull) == 4) {
+      static unsigned sm;
+      if (sm++ < 60) {
+        uint64_t o = c->x[0];
+        uint32_t b1a59 = 0xffffffffu;
+        if (o && o + 0x1a5aull <= nx_mem_size) b1a59 = nx_ld8(c, o + 0x1a59ull);
+        fprintf(stderr, "[sm] a=%#llx obj=%#llx b1a59=%#x lr=%#llx tid=%u\n",
+                (unsigned long long)a, (unsigned long long)o, b1a59,
+                (unsigned long long)c->x[30], nx_host_tid());
+      }
+    }
+  }
+  if (a == 0x1e3a2f0ull || a == 0x1e3a4d8ull || a == 0x1e3a4f4ull) { /* TEMP DEBUG: flow step branch */
+    uint32_t stx = nx_ld32(c, 0x3c9f420ull);
+    uint64_t fl = 0x1131b520ull;
+    uint32_t f2 = 0xffffffffu, l9 = 0xffffffffu;
+    if (fl + 0x204ull <= nx_mem_size) f2 = nx_ld8(c, fl + 0x200ull);
+    uint64_t ld = (fl + 0x210ull <= nx_mem_size) ? nx_ld64(c, fl + 0x208ull) : 0;
+    if (ld && ld + 0xa0ull <= nx_mem_size) l9 = nx_ld32(c, ld + 0x9cull);
+    static unsigned h9a, h9b, h9t;
+    int is_tr = (a == 0x1e3a4d8ull);
+    int is_tail = (a == 0x1e3a4f4ull);
+    if (stx == 4 && ((is_tr && h9b++ < 60) || (is_tail && h9t++ < 5) ||
+                     (l9 == 0 && h9a++ < 20)))
+      fprintf(stderr, "[h9] a=%#llx f200=%u l9c=%u lr=%#llx tid=%u\n",
+              (unsigned long long)a, f2, l9,
+              (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (a == 0x1dfd8b0ull) { /* TEMP DEBUG: loader tick entry (state-4 sample) */
+    static unsigned tk;
+    uint32_t st = nx_ld32(c, 0x3c9f420ull);
+    if (st == 4 && tk < 20) {
+      uint64_t ctx = c->x[0];
+      uint32_t f18 = (ctx && ctx + 0x40 <= nx_mem_size) ? nx_ld32(c, ctx + 0x18) : 0xdeadbeef;
+      uint64_t f0 = ctx ? nx_ld64(c, ctx) : 0;
+      fprintf(stderr, "[ldtk] n=%u ctx=%#llx vt=%#llx f18=%#x st=%u lr=%#llx tid=%u\n",
+              tk, (unsigned long long)ctx, (unsigned long long)f0, f18,
+              (unsigned)st, (unsigned long long)c->x[30], nx_host_tid());
+      tk++;
+    }
+  }
+  if (a == 0x1df2bb0ull) { /* TEMP DEBUG: sequence tick state near the request */
+    static unsigned tk;
+    uint32_t seq = nx_ld32(c, 0x3c9f32cull);
+    uint32_t stp = nx_ld32(c, 0x3c9f328ull);
+    if ((seq >= 0x50 || stp) && tk++ < 160)
+      fprintf(stderr, "[seq] tick seq=%#x step=%#x x19=%#llx tid=%u\n",
+              seq, stp, (unsigned long long)c->x[19], nx_host_tid());
+  }
+  if (a == 0x1e011b0ull) { /* TEMP DEBUG: applet session update entry */
+    static unsigned ap;
+    if (ap++ < 12)
+      fprintf(stderr, "[seq] applet lr=%#llx x0=%#llx tid=%u\n",
+              (unsigned long long)c->x[30], (unsigned long long)c->x[0], nx_host_tid());
+  }
+  if (a == 0x1def180ull) { /* TEMP DEBUG: generic wrapper entry */
+    static unsigned wv2;
+    if (wv2++ < 6) {
+      uint64_t w = c->x[0];
+      uint64_t vt = (w && w + 8 <= nx_mem_size) ? nx_ld64(c, w) : 0;
+      uint64_t obj = (w && w + 0x18 <= nx_mem_size) ? nx_ld64(c, w + 0x10) : 0;
+      fprintf(stderr, "[seq] wrap vt=%#llx obj=%#llx lr=%#llx tid=%u\n",
+              (unsigned long long)vt, (unsigned long long)obj,
+              (unsigned long long)c->x[30], nx_host_tid());
+    }
+  }
+  if (a == 0x1e0b330ull) { /* TEMP DEBUG: scene manager request calls */
+    { extern int nx_req_seen; if ((int32_t)c->x[0] == -99) nx_req_seen = 1; }
+    static unsigned rq;
+    if (rq++ < 40)
+      fprintf(stderr, "[req] w0=%d w1=%#x lr=%#llx tid=%u\n",
+              (int)c->x[0], (unsigned)c->x[1], (unsigned long long)c->x[30], nx_host_tid());
+  }
+  if (a == 0x1e0c130ull) { /* TEMP DEBUG: scene-switch chain entry */
+    static unsigned cn;
+    if (cn++ < 40) {
+      uint64_t sc = c->x[0];
+      uint64_t d0 = (sc && sc + 0x8d8 <= nx_mem_size) ? nx_ld64(c, sc + 0x8d0) : 0;
+      fprintf(stderr, "[t11] chain x0=%#llx x1=%#x x2=%#x b40b=%u e5=%u e6=%u d8d0=%#llx d40=%#x f404=%#x f438=%u f43c=%u\n",
+              (unsigned long long)sc, (unsigned)c->x[1], (unsigned)c->x[2],
+              (unsigned)nx_ld8(c, 0x3c9f40bull),
+              (unsigned)(sc && sc + 0x6e6 <= nx_mem_size ? nx_ld8(c, sc + 0x6e5) : 0xff),
+              (unsigned)(sc && sc + 0x6e7 <= nx_mem_size ? nx_ld8(c, sc + 0x6e6) : 0xff),
+              (unsigned long long)d0,
+              (unsigned)(d0 && d0 + 0x44 <= nx_mem_size ? nx_ld32(c, d0 + 0x40) : 0xffffffffu),
+              (unsigned)nx_ld32(c, 0x3c9f404ull),
+              (unsigned)nx_ld32(c, 0x3c9f438ull),
+              (unsigned)nx_ld32(c, 0x3c9f43cull));
+      { extern uint64_t nx_w_d8;
+        if (d0 && !nx_w_d8 && d0 + 0x90 <= nx_mem_size) {
+          nx_w_d8 = d0;
+          fprintf(stderr, "[d8] watch=%#llx\n", (unsigned long long)d0);
+        } }
+    }
+  }
+  if (a == 0x1e10470ull) { /* TEMP DEBUG: scene-switch handler entry state */
+    static unsigned t11n;
+    if (t11n++ < 60) {
+      uint64_t p0 = nx_ld64(c, 0x3ca51d0ull);
+      fprintf(stderr, "[t11] x0=%#llx p0=%#llx p0_3c=%#x b98=%#x 8c9=%#x\n",
+              (unsigned long long)c->x[0], (unsigned long long)p0,
+              (unsigned)(p0 && p0 + 0x40 <= nx_mem_size ? nx_ld32(c, p0 + 0x3c) : 0xffffffffu),
+              (unsigned)(nx_ld8(c, 0x3c9ed98ull)),
+              (unsigned)(nx_ld64(c, 0x3c9f320ull) && nx_ld64(c, 0x3c9f320ull) + 0x8ca <= nx_mem_size
+                         ? nx_ld8(c, nx_ld64(c, 0x3c9f320ull) + 0x8c9) : 0xff));
+    }
+  }
+  if ((nx_experiments_on == 1 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23) && a == 0x1df4eb0ull) { /* TEMP DEBUG: experiment — the tile-background creator bails
+       when [0x3cc4a40]+0xd0 < 0x200; raise it to see if that is the only gate. */
+    uint64_t o = nx_ld64(c, 0x3cc4a40ull);
+    if (o && o + 0xd4 <= nx_mem_size) {
+      uint32_t v = nx_ld32(c, o + 0xd0);
+      if (v < 0x200) {
+        nx_st32(c, o + 0xd0, 0x400);
+        static unsigned hn; if (hn++ < 8)
+          fprintf(stderr, "[hack] tb gate %u -> 0x400 tid=%u\n", v, nx_host_tid());
+      }
+    }
+  }
+  if (a == 0x1df2f00ull) { nx_app_scene = c->x[0]; nx_app_calls++; nx_app_lr = c->x[30]; nx_app_obj = c->x[0]; } /* TEMP DEBUG */
+  if (a == 0x1df2bb0ull) { nx_seq_calls++; nx_seq_lr = c->x[30]; } /* TEMP DEBUG */
+  if (a == 0x1def180ull) { /* TEMP DEBUG: the generic update wrapper around the sequence tick. */
+    extern uint64_t nx_w_wrap;
+    nx_wrap_vt = nx_ld64(c, c->x[0]);
+    nx_wrap_sub = nx_ld64(c, c->x[0] + 8);
+    if (c->x[0] && !nx_w_wrap) {
+      nx_w_wrap = c->x[0];
+      fprintf(stderr, "[ww] wrap=%#llx vt=%#llx sub=%#llx\n",
+              (unsigned long long)c->x[0], (unsigned long long)nx_wrap_vt,
+              (unsigned long long)nx_wrap_sub);
+    }
+  }
+  if (a == 0x2c8b190ull) nx_latch_cb++;  /* TEMP DEBUG */
+  if (a == 0x1e0b330ull) { nx_evt_calls++; nx_evt_w0 = c->x[0]; nx_evt_w1 = c->x[1]; } /* TEMP DEBUG */
+  if (a == 0x1e200d0ull) nx_sc_calls++; /* TEMP DEBUG */
+  { /* TEMP DEBUG: startup-flow / scene / job-manager entry probes.
+       nx_override is reached through the dispatcher for every call target, so
+       function entries can be observed even when they contain no branch. */
+    static uint64_t last_st, last_jm;
+    if (a == 0x1df2f00ull && nx_read_counter() - last_st > 19200000ull) {
+      last_st = nx_read_counter();
+      uint64_t sc = c->x[0];
+      char nm[20] = {0};
+      uint64_t step = 0;
+      if (sc && sc + 0x730 <= nx_mem_size) step = nx_ld64(c, sc + 0x728);
+      if (step && step + 20 <= nx_mem_size)
+        for (int i = 0; i < 19; i++) {
+          uint8_t b = nx_ld8(c, step + i);
+          if (!b) break;
+          nm[i] = (b >= 0x20 && b < 0x7f) ? (char)b : '.';
+        }
+      fprintf(stderr, "[sm] tid=%u%s sc=%#llx state=%#x state2=%#x b330=%u b348=%u "
+                      "b370=%u step=\"%s\" o1=%#llx o1_280=%#x o2=%#llx a8=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)sc, (unsigned)nx_ld32(c, 0x3c9f328ull),
+              (unsigned)nx_ld32(c, 0x3c9f32cull),
+              (unsigned)nx_ld8(c, 0x3c9f330ull), (unsigned)nx_ld8(c, 0x3c9f348ull),
+              (unsigned)nx_ld8(c, 0x3c9f370ull), nm,
+              (unsigned long long)nx_ld64(c, 0x3ccfb50ull),
+              (unsigned)nx_ld8(c, nx_ld64(c, 0x3ccfb50ull) + 0x280),
+              (unsigned long long)nx_ld64(c, 0x3ca3e48ull),
+              (unsigned long long)(sc ? nx_ld64(c, sc + 0x2a8) : 0));
+    }
+    if (a == 0x1e3a2f0ull) { /* TEMP DEBUG: flow machine entry, 1/s. */
+      static uint64_t last_fl;
+      uint64_t now = nx_read_counter();
+      if (now - last_fl > 19200000ull) {
+        last_fl = now;
+        extern uint64_t nx_flow_fail_pc, nx_flow_fail_w0, nx_flow_fail_x8,
+                        nx_flow_fail_x19;
+        extern unsigned nx_flow_fail_n;
+        uint64_t o = c->x[0];
+        uint32_t st200 = (o && o + 1 <= nx_mem_size) ? nx_ld8(c, o + 0x200) : 0xff;
+        uint32_t cnt = nx_ld32(c, 0x3c9f400ull);  /* state-8 per-frame counter */
+        uint64_t g = nx_ld64(c, 0x3cc6bb0ull);
+        uint64_t s = nx_ld64(c, 0x3ca5490ull);
+        uint64_t g40 = (g && g + 0x48 <= nx_mem_size) ? nx_ld64(c, g + 0x40) : 0;
+        char fl[64];
+        int fn = 0;
+        if (s && s + 0x23d8 <= nx_mem_size)
+          for (int k = 0; k < 48; k++) {
+            uint64_t p = s + 0x23d8 + 0x50ull * (unsigned)k;
+            if (p >= nx_mem_size) break;
+            fl[fn++] = (nx_ld8(c, p) & 2) ? '1' : '0';
+          }
+        fl[fn] = 0;
+        fprintf(stderr, "[fl] tid=%u%s st200=%u cnt=%#x g=%#llx g38=%#x g3c=%#x g54=%#x "
+                        "g60=%#llx g40=%#llx g40_130=%#x g40_10=%#x s=%#llx "
+                        "fail=%#llx w0=%#llx x8=%#llx x19=%#llx nfail=%u flags=%s\n",
+                nx_host_tid(), nx_is_boot_thread() ? "M" : "", st200, cnt,
+                (unsigned long long)g,
+                (unsigned)(g && g + 0x38 < nx_mem_size ? nx_ld8(c, g + 0x38) : 0xff),
+                (unsigned)(g && g + 0x3c < nx_mem_size ? nx_ld32(c, g + 0x3c) : 0xffffffffu),
+                (unsigned)(g && g + 0x54 < nx_mem_size ? nx_ld32(c, g + 0x54) : 0xffffffffu),
+                (unsigned long long)(g ? nx_ld64(c, g + 0x60) : 0),
+                (unsigned long long)g40,
+                (unsigned)(g40 && g40 + 0x134 <= nx_mem_size ? nx_ld32(c, g40 + 0x130) : 0xffffffffu),
+                (unsigned)(g40 && g40 + 0x14 <= nx_mem_size ? nx_ld32(c, g40 + 0x10) : 0xffffffffu),
+                (unsigned long long)s,
+                (unsigned long long)nx_flow_fail_pc, (unsigned long long)nx_flow_fail_w0,
+                (unsigned long long)nx_flow_fail_x8, (unsigned long long)nx_flow_fail_x19,
+                nx_flow_fail_n, fl);
+        {
+          extern uint64_t nx_w_dyn;
+          uint64_t tbo = nx_ld64(c, 0x3cc4a40ull);
+          if (tbo && !nx_w_dyn) { nx_w_dyn = tbo; fprintf(stderr, "[dw] watch base=%#llx\n", (unsigned long long)tbo); }
+          { extern uint64_t nx_w_scene;
+            if (o && !nx_w_scene) { nx_w_scene = o;
+              fprintf(stderr, "[dw] scene watch=%#llx\n", (unsigned long long)o); } }
+          uint64_t tbv = nx_ld64(c, 0x3cc4b28ull);
+          uint32_t nlen = nx_ld32(c, 0x3ccf620ull);
+          uint64_t nptr = nx_ld64(c, 0x3ccf628ull);
+          char nm[17] = {0};
+          if (nptr && nptr + 17 <= nx_mem_size)
+            for (int i = 0; i < 16; i++) {
+              uint8_t ch = nx_ld8(c, nptr + i);
+              nm[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '.';
+            }
+          uint64_t ob0 = tbo ? nx_ld64(c, tbo + 0xb0) : 0;
+          uint64_t ob8 = tbo ? nx_ld64(c, tbo + 0xb8) : 0;
+          uint64_t stp = o ? nx_ld64(c, o + 0x540) : 0;
+          char stpn[17] = {0};
+          if (stp && stp + 17 <= nx_mem_size)
+            for (int i = 0; i < 16; i++) {
+              uint8_t ch = nx_ld8(c, stp + i);
+              stpn[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : (ch ? '?' : 0);
+              if (!ch) break;
+            }
+          fprintf(stderr, "[tb] step=%s obj=%#llx ver=%#x tile=%#llx b60=%#x b0=%#llx b8=%#llx"
+                  " s420=%u s424=%u s42c=%u s42d=%u s8c9=%u b40b=%u b40c=%u g1=%#llx g2=%#llx d40=%#x"
+                  " fo=%llu fr=%llu fb=%llu name_len=%u name=\"%s\"\n",
+                  stpn, (unsigned long long)tbo,
+                  (unsigned)(tbo && tbo + 0xd4 <= nx_mem_size ? nx_ld32(c, tbo + 0xd0) : 0xffffffffu),
+                  (unsigned long long)tbv,
+                  (unsigned)(tbo && tbo + 0x61 <= nx_mem_size ? nx_ld8(c, tbo + 0x60) : 0xff),
+                  (unsigned long long)ob0, (unsigned long long)ob8,
+                  (unsigned)nx_ld32(c, 0x3c9f420ull), (unsigned)nx_ld32(c, 0x3c9f424ull),
+                  (unsigned)nx_ld32(c, 0x3c9f42cull), (unsigned)nx_ld32(c, 0x3c9f42dull),
+                  (unsigned)(o && o + 0x8ca <= nx_mem_size ? nx_ld8(c, o + 0x8c9) : 0xff),
+                  (unsigned)nx_ld8(c, 0x3c9f40bull), (unsigned)nx_ld8(c, 0x3c9f40cull),
+                  (unsigned long long)nx_ld64(c, 0x3c9fd78ull),
+                  (unsigned long long)nx_ld64(c, 0x3d1fd78ull),
+                  (unsigned)(nx_ld64(c, 0x3c9f320ull) &&
+                             nx_ld64(c, 0x3c9f320ull) + 0x8d0 <= nx_mem_size &&
+                             nx_ld64(c, nx_ld64(c, 0x3c9f320ull) + 0x8d0) &&
+                             nx_ld64(c, nx_ld64(c, 0x3c9f320ull) + 0x8d0) + 0x44 <= nx_mem_size
+                             ? nx_ld32(c, nx_ld64(c, nx_ld64(c, 0x3c9f320ull) + 0x8d0) + 0x40)
+                             : 0xffffffffu),
+                  (unsigned long long)({ extern uint64_t nx_fs_opens; nx_fs_opens; }),
+                  (unsigned long long)({ extern uint64_t nx_fs_reads; nx_fs_reads; }),
+                  (unsigned long long)({ extern uint64_t nx_fs_bytes; nx_fs_bytes; }),
+                  nlen, nm);
+          { static uint32_t lastd = 0xffffffffu;
+            extern uint64_t nx_w_d8;
+            uint64_t scx = nx_ld64(c, 0x3c9f320ull);
+            uint64_t d8x = (scx && scx + 0x8d8 <= nx_mem_size) ? nx_ld64(c, scx + 0x8d0) : 0;
+            { extern int nx_req_seen, nx_exp4_n;
+              if (nx_experiments_on == 1 && nx_req_seen && d8x) {
+                static unsigned n4;
+                if (++n4 == 30) {
+                  uint64_t sc2 = nx_ld64(c, 0x3c9f320ull);
+                  uint64_t o2 = (sc2 && sc2 + 0x8d8 <= nx_mem_size) ? nx_ld64(c, sc2 + 0x8d0) : 0;
+                  if (o2 && o2 + 0x44 <= nx_mem_size && nx_ld32(c, o2 + 0x40) == 3) {
+                    nx_st32(c, o2 + 0x40, 6);
+                    nx_exp4_n++;
+                    fprintf(stderr, "[hack4] simulate load complete: d800+0x40 3->6 obj=%#llx\n",
+                            (unsigned long long)o2);
+                  }
+                }
+              } }
+            { uint64_t sc3 = nx_ld64(c, 0x3c9f320ull);
+              uint64_t o3 = (sc3 && sc3 + 0x8d8 <= nx_mem_size) ? nx_ld64(c, sc3 + 0x8d0) : 0;
+              uint32_t dv = (o3 && o3 + 0x44 <= nx_mem_size) ? nx_ld32(c, o3 + 0x40) : 0xffffffffu;
+              if (dv != lastd) {
+                uint32_t od = lastd;
+                lastd = dv;
+                fprintf(stderr, "[d40x] d800+0x40 %#x -> %#x state=%#x\n",
+                        od, dv, nx_ld32(c, 0x3c9f420ull));
+              } }
+            if (d8x && !nx_w_d8 && d8x + 0x90 <= nx_mem_size) {
+              nx_w_d8 = d8x;
+              uint64_t vt = nx_ld64(c, d8x);
+              fprintf(stderr, "[d8] early watch=%#llx vt=%#llx m28=%#llx\n",
+                      (unsigned long long)d8x, (unsigned long long)vt,
+                      (unsigned long long)(vt && vt + 0x30 <= nx_mem_size ? nx_ld64(c, vt + 0x28) : 0));
+            } }
+        }
+        uint64_t lc = nx_ld64(c, 0x3ce0b58ull);
+        if (lc && lc + 0xe0 <= nx_mem_size) {
+          char lcn[33];
+          int k = 0;
+          while (k < 32) {
+            uint8_t ch = nx_ld8(c, lc + 0xc0 + (uint64_t)k);
+            if (!ch || ch < 0x20 || ch > 0x7e) break;
+            lcn[k++] = (char)ch;
+          }
+          lcn[k] = 0;
+          fprintf(stderr, "[lc] lc=%#llx name=\"%s\" a0=%#llx st30=%#x b08=%#x b10=%#x "
+                          "b24=%#x st130=%#x\n",
+                  (unsigned long long)lc, lcn, (unsigned long long)nx_ld64(c, lc + 0xa0),
+                  (unsigned)nx_ld32(c, lc + 0x30), (unsigned)nx_ld8(c, lc + 0x08),
+                  (unsigned)nx_ld32(c, lc + 0x10), (unsigned)nx_ld32(c, lc + 0x24),
+                  (unsigned)nx_ld32(c, lc + 0x130));
+        }
+        { /* TEMP DEBUG: app step machine + GameScene step name. */
+          uint64_t sc = nx_app_scene;
+          uint64_t step = (sc && sc + 0x730 <= nx_mem_size) ? nx_ld64(c, sc + 0x728) : 0;
+          char hex[2 * 32 + 1] = {0}, asc[33] = {0};
+          int n = 0;
+          if (step && step + 32 <= nx_mem_size)
+            for (int i = 0; i < 32; i++) {
+              uint8_t b = nx_ld8(c, step + (uint64_t)i);
+              snprintf(hex + 2 * i, 3, "%02x", b);
+              asc[i] = (b >= 0x20 && b < 0x7f) ? (char)b : '.';
+              if (!b) n = i;
+            }
+          asc[32] = 0;
+          if (step && n) asc[n] = 0;
+          uint64_t sm = nx_ld64(c, 0x3ca49b8ull);
+          fprintf(stderr, "[ap] sc=%#llx a0=%#llx a8=%#llx e0=%#llx d0=%#llx 1e8=%#llx "
+                          "step=%#llx asc=\"%s\" appstate=%#x seq=%#x b330=%u b348=%u "
+                          "b370=%u c14=%#x c18=%#x c29=%u sm=%#llx sm29=%u sm2b=%u sm498=%#x "
+                          "appcnt=%lu seqcnt=%lu gate=%lu b0=%lu b1=%lu "
+                          "gin=%lu l1=%lu l2=%lu lcb=%lu gsm=%#llx gsc=%#llx l1a=%#llx l2a=%#llx "
+                          "evt=%lu evtw0=%#llx evtw1=%#llx nsc=%lu alr=%#llx aobj=%#llx slr=%#llx "
+                          "wvt=%#llx wsub=%#llx\n",
+                  (unsigned long long)sc,
+                  (unsigned long long)(sc ? nx_ld64(c, sc + 0x2a0) : 0),
+                  (unsigned long long)(sc ? nx_ld64(c, sc + 0x2a8) : 0),
+                  (unsigned long long)(sc ? nx_ld64(c, sc + 0x1e0) : 0),
+                  (unsigned long long)(sc ? nx_ld64(c, sc + 0x1d0) : 0),
+                  (unsigned long long)(sc ? nx_ld64(c, sc + 0x1e8) : 0),
+                  (unsigned long long)step, asc,
+                  (unsigned)nx_ld32(c, 0x3c9f328ull), (unsigned)nx_ld32(c, 0x3c9f32cull),
+                  (unsigned)nx_ld8(c, 0x3c9f330ull), (unsigned)nx_ld8(c, 0x3c9f348ull),
+                  (unsigned)nx_ld8(c, 0x3c9f370ull),
+                  (unsigned)nx_ld32(c, 0x3ccfc14ull), (unsigned)nx_ld32(c, 0x3ccfc18ull),
+                  (unsigned)nx_ld8(c, 0x3ccfc29ull),
+                  (unsigned long long)sm,
+                  (unsigned)(sm ? nx_ld8(c, sm + 0x29) : 0xff),
+                  (unsigned)(sm ? nx_ld8(c, sm + 0x2b) : 0xff),
+                  (unsigned)nx_ld32(c, 0x3ca5498ull),
+                  nx_app_calls, nx_seq_calls, nx_gate_hits, nx_gate_2b0, nx_gate_2b1,
+                  nx_gate_in, nx_latch1, nx_latch2, nx_latch_cb,
+                  (unsigned long long)nx_gate_sm, (unsigned long long)nx_gate_scene,
+                  (unsigned long long)nx_l1a, (unsigned long long)nx_l2a,
+                  nx_evt_calls, (unsigned long long)nx_evt_w0, (unsigned long long)nx_evt_w1,
+                  nx_sc_calls, (unsigned long long)nx_app_lr, (unsigned long long)nx_app_obj,
+                  (unsigned long long)nx_seq_lr, (unsigned long long)nx_wrap_vt,
+                  (unsigned long long)nx_wrap_sub);
+        }
+      }
+    }
+    if (a == 0x1df4eb0ull) {
+      static unsigned gsn;
+      if (gsn++ < 8)
+        fprintf(stderr, "[gs] tid=%u%s arg=%#llx lr=%#llx\n",
+                nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+                (unsigned long long)c->x[0], (unsigned long long)c->x[30]);
+    }
+    if (a == 0x2a35860ull || a == 0x2a25370ull) {
+      /* TEMP DEBUG: scene resource bind/unbind by scene id ([obj+0xc0]).
+         Id 1 binds the "Title" resource, 0x5a/0x5b bind "BootUp". */
+      static uint32_t seen[96];
+      static unsigned sn;
+      uint64_t o = c->x[0];
+      uint32_t id = (o && o + 0xc4 <= nx_mem_size) ? nx_ld32(c, o + 0xc0) : 0xffffffffu;
+      uint32_t key = (id << 1) | (a == 0x2a35860ull ? 0u : 1u);
+      int dup = 0;
+      for (unsigned k = 0; k < sn; k++) if (seen[k] == key) { dup = 1; break; }
+      if (!dup && sn < 96) {
+        seen[sn++] = key;
+        fprintf(stderr, "[sc] %s id=%#x obj=%#llx lr=%#llx tid=%u%s\n",
+                a == 0x2a35860ull ? "bind" : "unbind", id,
+                (unsigned long long)o, (unsigned long long)c->x[30], nx_host_tid(),
+                nx_is_boot_thread() ? "M" : "");
+      }
+    }
+    if (a == 0x23a03d0ull && nx_read_counter() - last_jm > 19200000ull) {
+      last_jm = nx_read_counter();
+      uint64_t m = c->x[0];
+      int n = 0;
+      uint64_t arr = 0;
+      if (m && m + 0xb8 <= nx_mem_size) {
+        n = (int)(int32_t)nx_ld32(c, m + 0x78);
+        arr = nx_ld64(c, m + 0x80);
+      }
+      fprintf(stderr, "[jm] tid=%u%s enter mgr=%#llx vt=%#llx n=%d arr=%#llx flag9c=%u "
+                      "flag98=%u lr=%#llx\n",
+              nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+              (unsigned long long)m, (unsigned long long)(m ? nx_ld64(c, m) : 0), n,
+              (unsigned long long)arr, (unsigned)(m ? nx_ld8(c, m + 0x9c) : 0),
+              (unsigned)(m ? nx_ld32(c, m + 0x98) : 0),
+              (unsigned long long)c->x[30]);
+      if (arr && n > 0 && n < 64)
+        for (int i = 0; i < n && i < 6; i++) {
+          uint64_t e = nx_ld64(c, arr + 8ull * (unsigned)i);
+          if (!e || e + 0x178 > nx_mem_size) continue;
+          fprintf(stderr, "[jm]  j%d=%#llx vt=%#llx id=%#x st4=%#x st100=%#x r0=%#x "
+                          "rf8=%#x ev170=%#x ev38=%#x hnd=%#llx\n",
+                  i, (unsigned long long)e, (unsigned long long)nx_ld64(c, e),
+                  (unsigned)nx_ld32(c, e + 0xfc), (unsigned)nx_ld32(c, e + 0xd4),
+                  (unsigned)nx_ld32(c, e + 0x100), (unsigned)nx_ld32(c, e + 0xd0),
+                  (unsigned)nx_ld32(c, e + 0xf8), (unsigned)nx_ld32(c, e + 0x170),
+                  (unsigned)nx_ld32(c, e + 0x38), (unsigned long long)nx_ld64(c, e + 0xe0));
+        }
+    }
+    if (a == 0x2a2b81cull) {
+      static unsigned tn2;
+      if (tn2++ < 8)
+        fprintf(stderr, "[tz] tid=%u%s unit=%#llx lr=%#llx\n",
+                nx_host_tid(), nx_is_boot_thread() ? "M" : "",
+                (unsigned long long)c->x[19], (unsigned long long)c->x[30]);
+    }
+  }
   static Ov sorted[sizeof ovs / sizeof ovs[0]];
   static int ready;
   unsigned n = (unsigned)(sizeof ovs / sizeof ovs[0]);
@@ -496,7 +1913,25 @@ int nx_override(Ctx *c, uint64_t a) {
     unsigned m = (lo + hi) / 2;
     if (sorted[m].a < a) lo = m + 1;
     else if (sorted[m].a > a) hi = m;
-    else { sorted[m].f(c); return 1; }
+    else {
+      /* TEMP DEBUG: first use of each HLE override, so the title-phase stubs
+         (applet/oe/...) can be attributed without instrumenting each one. */
+      static uint64_t seen[160];
+      static unsigned seen_n;
+      int hit = 0;
+      for (unsigned k = 0; k < seen_n; k++) if (seen[k] == a) { hit = 1; break; }
+      if (!hit && seen_n < 160) {
+        seen[seen_n++] = a;
+        fprintf(stderr, "[ov] a=%#llx tid=%u lr=%#llx\n",
+                (unsigned long long)a, nx_host_tid(), (unsigned long long)c->x[30]);
+      }
+      sorted[m].f(c); return 1;
+    }
   }
   return nx_nvn_call(c, a);
 }
+
+int nx_experiments_on;   /* TEMP DEBUG: enables the loader-gate experiments (?exp=1) */
+int nx_req_seen;
+int nx_exp4_n;
+__attribute__((used)) void nx_set_experiments(int on) { nx_experiments_on = on; }

@@ -57,6 +57,16 @@ void nx_svc(Ctx *c, uint32_t imm);
 void nx_break(Ctx *c, uint32_t imm);
 uint64_t nx_read_counter(void);
 void nx_tick(Ctx *c, uint64_t pc);
+/* Host-thread identity for diagnostics: a small numeric id, and whether the
+   caller is the guest's boot (main) thread. */
+uint32_t nx_host_tid(void);
+int nx_is_boot_thread(void);
+/* Diagnostics: recent synchronization syscalls (waits/signals/threads). */
+void nx_sync_rec(uint32_t imm, uint64_t a, uint64_t b, uint64_t c, uint64_t pc);
+void nx_dump_sync_ring(void);
+/* Diagnostics: snapshot every guest thread's pc/lr/sp. */
+void nx_dump_threads(void);
+void nx_dump_boot_ring(void);
 extern uint64_t nx_steps, nx_step_limit;
 
 // Allocate/zero the physical arena (native test harness; wasm uses its memory).
@@ -129,10 +139,18 @@ static inline void nx_null_page_touch(Ctx *c, uint64_t a, int wr) {
             (unsigned long long)a, (unsigned long long)c->pc);
   }
 }
-static inline uint8_t nx_ld8(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 1)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys8(nx_g2p(a, 1, c->pc)); }
+static inline uint8_t nx_ld8(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 1)) { nx_null_page_touch(c, a, 0); return 0; } uint8_t r = nx_phys8(nx_g2p(a, 1, c->pc)); { /* TEMP DEBUG: count hits of the 0x1df3420 first-run gate and its +0x2b flag. */
+    extern unsigned long nx_gate_hits, nx_gate_2b0, nx_gate_2b1;
+    if (c->pc == 0x1df3434ull) { nx_gate_hits++; if (r) nx_gate_2b1++; else nx_gate_2b0++; }
+  } return r; }
 static inline uint16_t nx_ld16(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 2)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys16(nx_g2p(a, 2, c->pc)); }
 static inline uint32_t nx_ld32(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 4)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys32(nx_g2p(a, 4, c->pc)); }
-static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) { nx_null_page_touch(c, a, 0); return 0; } return nx_phys64(nx_g2p(a, 8, c->pc)); }
+static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) { nx_null_page_touch(c, a, 0); return 0; } uint64_t r = nx_phys64(nx_g2p(a, 8, c->pc)); { /* TEMP DEBUG: capture the latch object and scene at the 0x1df3420 gate. */
+    extern uint64_t nx_gate_sm, nx_gate_scene, nx_gate_step;
+    extern unsigned long nx_gate_n;
+    if (c->pc == 0x1df3430ull) { nx_gate_sm = r; nx_gate_scene = c->x[19]; nx_gate_n++; }
+    if (c->pc == 0x1df2fd4ull) nx_gate_step = c->x[19];
+  } return r; }
 static inline V128 nx_ld128(Ctx *c, uint64_t a) {
   V128 v;
   if (nx_on_null_page(a, 16)) { nx_null_page_touch(c, a, 0); memset(&v, 0, sizeof v); return v; }
@@ -144,10 +162,132 @@ static inline void nx_st8(Ctx *c, uint64_t a, uint8_t v);
 static inline void nx_st16(Ctx *c, uint64_t a, uint16_t v);
 static inline void nx_st32(Ctx *c, uint64_t a, uint32_t v);
 static inline void nx_st64(Ctx *c, uint64_t a, uint64_t v);
+/* Cross-part watch state: nx_watch_store is inline and instantiated in every
+   part_*.c, so function-local statics would only observe stores emitted by the
+   same part. Keep the state in main_wasm.c (one TU). */
+extern uint64_t nx_w_tbg;
+extern int nx_w_tgn;
+extern int nx_w_stn;
+extern uint64_t nx_w_stl[8];
+/* Dynamic watch: base of the system object whose +0xc0..+0xff block gates the
+   tile background processor ([0x3cc4a40]+0xd0). 0 = disabled. */
+extern uint64_t nx_w_dyn;
+extern int nx_w_dynn;
+extern uint64_t nx_w_scene;
+extern int nx_w_scenen;
+extern uint64_t nx_w_wrap;
+extern int nx_w_wrapn;
+extern uint64_t nx_w_q;
+extern int nx_w_qn;
+extern uint64_t nx_w_lp, nx_w_d8;
+extern int nx_w_lpn, nx_w_d8n;
+extern int nx_w_g12n;
+extern uint64_t nx_w_ev;
+extern int nx_w_evn;
+extern uint64_t nx_dlg_tgt, nx_dlg_this;
+extern uint64_t nx_w_itm;
+extern int nx_w_itmn;
+extern uint64_t nx_w_gate;
+extern int nx_w_gaten;
+extern int nx_w_tgpn;
+extern uint64_t nx_w_tgs;
+extern int nx_w_tgsn;
+extern int nx_w_fsn;
+extern uint64_t nx_w_node, nx_w_node2;
+extern int nx_w_noden, nx_w_node2n;
+extern uint64_t nx_w_req;
+extern int nx_w_rqn;
 /* TEMP DEBUG: watch the one-time flag byte [[0x3ce0e78]+0x419]. */
 static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
   static int n;
   static int ln;
+  { /* TEMP DEBUG: lifecycle of the loader job completion event words. */
+    static unsigned ev500, evc500;
+    if ((a == 0x1496d500ull || a == 0x1496d504ull) && ev500++ < 300)
+      fprintf(stderr, "[evd] 496 tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v);
+    if ((a == 0x1486c500ull || a == 0x1486c504ull) && evc500++ < 300)
+      fprintf(stderr, "[evd] 486 tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v);
+  }
+  { /* TEMP DEBUG: stores into the tile gate counter. */
+    if (nx_w_gate && a >= nx_w_gate && a < nx_w_gate + 8ull && nx_w_gaten < 120) {
+      nx_w_gaten++;
+      fprintf(stderr, "[gat] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: stores into the loader work-request record. */
+    if (nx_w_itm && a >= nx_w_itm && a < nx_w_itm + 0x80ull && nx_w_itmn < 200) {
+      nx_w_itmn++;
+      fprintf(stderr, "[itm] tid=%u pc=%#llx lr=%#llx a=%#llx sz=%u v=%#llx r0=%#llx r1=%#llx r2=%#llx sp=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, sz, (unsigned long long)v,
+              (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+              (unsigned long long)c->x[2], (unsigned long long)c->sp);
+    }
+  }
+  { /* TEMP DEBUG: who sets the tile-background singleton pointer. */
+    if (a == 0x3cc4a40ull && nx_w_tgpn < 20) {
+      nx_w_tgpn++;
+      fprintf(stderr, "[tgp] tid=%u pc=%#llx lr=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: stores around the tile gate field (+0xc0..+0xe0 of singleton). */
+    if (nx_w_tgs && a + sz > nx_w_tgs && a < nx_w_tgs + 0x20ull && nx_w_tgsn < 80) {
+      nx_w_tgsn++;
+      fprintf(stderr, "[tgd] tid=%u pc=%#llx lr=%#llx a=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: flow state byte writes ([0x1131b520+0x200]). */
+    if (a + sz > 0x1131b520ull + 0x200ull && a < 0x1131b520ull + 0x204ull && nx_w_fsn < 60) {
+      nx_w_fsn++;
+      fprintf(stderr, "[fs2] tid=%u pc=%#llx lr=%#llx a=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: writes into the loader request Job (registry array[0]). */
+    if (nx_w_req && a + sz > nx_w_req && a < nx_w_req + 0x80ull && nx_w_rqn < 200) {
+      nx_w_rqn++;
+      fprintf(stderr, "[rq] tid=%u pc=%#llx lr=%#llx a=%#llx off=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, (unsigned long long)(a - nx_w_req), sz,
+              (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: writes into the loader command-list nodes. */
+    if (nx_w_node && a + sz > nx_w_node && a < nx_w_node + 0x50ull && nx_w_noden < 160) {
+      nx_w_noden++;
+      fprintf(stderr, "[nd] tid=%u pc=%#llx lr=%#llx a=%#llx off=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, (unsigned long long)(a - nx_w_node), sz,
+              (unsigned long long)v);
+    }
+    if (nx_w_node2 && a + sz > nx_w_node2 && a < nx_w_node2 + 0x50ull && nx_w_node2n < 160) {
+      nx_w_node2n++;
+      fprintf(stderr, "[nd2] tid=%u pc=%#llx lr=%#llx a=%#llx off=%#llx sz=%u v=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, (unsigned long long)(a - nx_w_node2), sz,
+              (unsigned long long)v);
+    }
+    /* The command-node constructor stores the class vptr (0x3bec478) at the
+       node base; catch it even before the dynamic watch is armed. */
+    if ((a == 0xaaba4cb8ull || a == 0xaaba53a0ull) && v == 0x3bec478ull) {
+      static unsigned nv;
+      if (nv++ < 20)
+        fprintf(stderr, "[ndvt] tid=%u pc=%#llx lr=%#llx a=%#llx v=%#llx\n",
+                nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned long long)a, (unsigned long long)v);
+    }
+  }
   if (a < 0x1000ull) {
     if (ln < 120) {
       ln++;
@@ -156,7 +296,351 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
               (unsigned long long)v);
     }
   }
+  if (nx_w_ev && a >= nx_w_ev && a < nx_w_ev + 8ull && nx_w_evn < 120) {
+    nx_w_evn++;
+    fprintf(stderr, "[ev] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  }
+  if ((a == 0x3d1fd78ull || a == 0x3c9fd78ull) && nx_w_g12n < 60) {
+    nx_w_g12n++;
+    fprintf(stderr, "[g12] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  }
+  if (nx_w_lp && a >= nx_w_lp + 0x280ull && a < nx_w_lp + 0x2a0ull && nx_w_lpn < 200) {
+    nx_w_lpn++;
+    fprintf(stderr, "[lp] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  }
+  if (sz == 8 && v == 0x1e479e0ull) {
+    static unsigned dg;
+    if (dg++ < 20)
+      fprintf(stderr, "[dg] pc=%#llx lr=%#llx a=%#llx st=%u tid=%u\n",
+              (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
+  if (sz == 4 && c->pc == 0x2c4aed8ull) {
+    static unsigned edw;
+    if (edw++ < 40) {
+      uint64_t b = a - 0x40;
+      uint64_t dl = (b + 0x20 <= nx_mem_size) ? *(uint64_t *)(nx_mem + b + 0x10ull) : 0;
+      uint64_t dv = (dl && dl + 8 <= nx_mem_size) ? *(uint64_t *)(nx_mem + dl) : 0;
+      fprintf(stderr, "[edw] base=%#llx v=%#llx f10=%#llx dvt=%#llx st=%u tid=%u\n",
+              (unsigned long long)b, (unsigned long long)(uint32_t)v,
+              (unsigned long long)dl, (unsigned long long)dv,
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  if (sz == 4 && a >= 0x438) {
+    uint64_t sc4 = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
+    if (sc4 && a == sc4 + 0x438ull) {
+      static unsigned s4w;
+      if (s4w++ < 40)
+        fprintf(stderr, "[s4w] pc=%#llx lr=%#llx v=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned long long)(uint32_t)v,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  if (sz == 4 && a >= 0xd0) {
+    uint64_t tb = (0x3cc4a48ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3cc4a40ull) : 0;
+    if (tb && a == tb + 0xd0ull) {
+      static unsigned tww;
+      if (tww++ < 40)
+        fprintf(stderr, "[tww] pc=%#llx lr=%#llx v=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned long long)(uint32_t)v,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  if (sz == 4 && a >= 0x40 && a + 4 <= nx_mem_size) {
+    uint64_t sc = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
+    uint64_t d8 = (sc && sc + 0x8d8ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + sc + 0x8d0ull) : 0;
+    if (d8 && a == d8 + 0x40) {
+      static unsigned d8w;
+      if (d8w++ < 40)
+        fprintf(stderr, "[d8w] pc=%#llx lr=%#llx v=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned long long)(uint32_t)v,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  if (nx_w_d8 && a >= nx_w_d8 && a < nx_w_d8 + 0x90ull && nx_w_d8n < 400) {
+    nx_w_d8n++;
+    fprintf(stderr, "[d8] tid=%u pc=%#llx lr=%#llx a=%#llx sz=%u v=%#llx dlg=%#llx dthis=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
+            (unsigned long long)a, sz, (unsigned long long)v,
+            (unsigned long long)nx_dlg_tgt, (unsigned long long)nx_dlg_this);
+  }
+  if (nx_w_q && a >= nx_w_q && a < nx_w_q + 0x120ull && nx_w_qn < 200) {
+    nx_w_qn++;
+    fprintf(stderr, "[qw2] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  }
+  if (nx_w_wrap && a >= nx_w_wrap && a < nx_w_wrap + 0x40ull && nx_w_wrapn < 120) {
+    nx_w_wrapn++;
+    fprintf(stderr, "[ww] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  }
+  if ((a == 0x3c9f420ull ||
+       (nx_w_scene && a >= nx_w_scene + 0x180ull && a < nx_w_scene + 0x2c0ull)) &&
+      nx_w_scenen < 260) {
+    nx_w_scenen++;
+    fprintf(stderr, "[sw] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  }
+  if (nx_w_dyn && a >= nx_w_dyn + 0xc0ull && a < nx_w_dyn + 0x100ull && nx_w_dynn < 200) {
+    nx_w_dynn++;
+    fprintf(stderr, "[dw] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx\n",
+            nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+            (unsigned long long)v);
+  }
+  { /* TEMP DEBUG: writers of the layout job / message queue object. */
+    static int qw;
+    if ((a == 0xb6021098ull || a == 0xb60210a0ull) && qw < 80) {
+      qw++;
+      fprintf(stderr, "[qw] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx lr=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v, (unsigned long long)c->pc);
+    }
+  }
+  { /* TEMP DEBUG: first-run latch writes on object [0x3ca49b8] = 0x100015c8
+       (+0x28..+0x2f), and the two latch flag words touched by 0x1df343c. */
+    static int fr;
+    if (fr < 200 &&
+        ((a >= 0x100015c8ull && a < 0x100015d0ull) ||
+         (a >= 0x3ca3a70ull + 0x44b0ull && a < 0x3ca3a70ull + 0x44d0ull) ||
+         (a >= 0x3ce0a98ull + 0x28ull && a < 0x3ce0a98ull + 0x30ull) ||
+         (a >= 0x3ca5498ull && a < 0x3ca549cull))) {
+      fr++;
+      fprintf(stderr, "[fr] tid=%u pc=%#llx a=%#llx sz=%u v=%#llx lr=%#llx\n",
+              nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v, (unsigned long long)c->x[30]);
+    }
+  }
+  { /* TEMP DEBUG: first word of the 48 static stage records (base 0x3cef048, stride 0x2f0). */
+    static int rw;
+    uint64_t roff = a - 0x3cef048ull;
+    if (roff < 0x100ull * 0x2f0ull && (roff % 0x2f0ull) == 0 && rw < 300) {
+      rw++;
+      fprintf(stderr, "[rw] rec=%#llx idx=%llu v=%#llx sz=%u pc=%#llx tid=%u lr=%#llx cnt=%u\n",
+              (unsigned long long)a, (unsigned long long)(roff / 0x2f0ull),
+              (unsigned long long)v, sz,
+              (unsigned long long)c->pc, nx_host_tid(), (unsigned long long)c->x[30],
+              nx_ld32(c, 0x3d1e048ull));
+    }
+  }
   if (n >= 40) return;
+  { /* TEMP DEBUG: who seeds the ASLR AddressSpaceAllocator at 0x4ca5b68? */
+    static int an;
+    if (a >= 0x4ca5b60ull && a < 0x4ca5b90ull && an < 32) {
+      an++;
+      fprintf(stderr, "[asw] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: track heap/global stores of the -8 poison pointer. */
+    static int pn;
+    if (v == 0xfffffffffffffff8ull && a >= 0xA000000ull && pn < 40) {
+      pn++;
+      fprintf(stderr, "[pn] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: who initializes the archive resource object p? */
+    static int kn;
+    if (a >= 0xb20768a0ull && a < 0xb20768c0ull && kn < 64) {
+      kn++;
+      fprintf(stderr, "[pw] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: resource interface wrapper 0x3250a438 and its +0x38. */
+    static int wn;
+    if (a >= 0x3250a438ull && a < 0x3250a500ull && wn < 64) {
+      wn++;
+      fprintf(stderr, "[ww] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: startup flow state machine (main 0x1df2f20) variables. */
+    static int s0, s1, s2;
+    if (a == 0x3c9f328ull && sz == 4 && s0 < 96) {
+      s0++;
+      fprintf(stderr, "[sw] state <- %#llx pc=%#llx tid=%u lr=%#llx\n",
+              (unsigned long long)(v & 0xffffffffu), (unsigned long long)c->pc,
+              nx_host_tid(), (unsigned long long)c->x[30]);
+    }
+    if ((a == 0x3c9f330ull || a == 0x3c9f370ull || a == 0x3c9f348ull) && sz == 1 && s1 < 96) {
+      s1++;
+      fprintf(stderr, "[sw] byte[%#llx] <- %#llx pc=%#llx tid=%u lr=%#llx\n",
+              (unsigned long long)a, (unsigned long long)(v & 0xffu),
+              (unsigned long long)c->pc, nx_host_tid(),
+              (unsigned long long)c->x[30]);
+    }
+    if ((a == 0x3ccfb50ull || a == 0x3ca3e48ull) && s2 < 64) {
+      s2++;
+      fprintf(stderr, "[sw] ptr[%#llx] <- %#llx sz=%u pc=%#llx tid=%u\n",
+              (unsigned long long)a, (unsigned long long)v, sz,
+              (unsigned long long)c->pc, nx_host_tid());
+    }
+  }
+  { /* TEMP DEBUG: sequence id / step-index globals, on value change. */
+    static uint64_t lstep = ~0ull, lseq = ~0ull;
+    static int sqn;
+    extern uint64_t nx_app_scene;
+    if (a == 0x3c9f328ull && sz == 4 && (v & 0xffffffffu) != lstep && sqn < 160) {
+      sqn++;
+      lstep = v & 0xffffffffu;
+      fprintf(stderr, "[sq] step <- %#llx pc=%#llx tid=%u lr=%#llx\n",
+              (unsigned long long)lstep, (unsigned long long)c->pc,
+              nx_host_tid(), (unsigned long long)c->x[30]);
+    }
+    if (a == 0x3c9f32cull && sz == 4 && (v & 0xffffffffu) != lseq && sqn < 160) {
+      sqn++;
+      lseq = v & 0xffffffffu;
+      fprintf(stderr, "[sq] seq  <- %#llx pc=%#llx tid=%u lr=%#llx\n",
+              (unsigned long long)lseq, (unsigned long long)c->pc,
+              nx_host_tid(), (unsigned long long)c->x[30]);
+    }
+    { /* TEMP DEBUG: applet scene-op state block 0x3c9f420..0x3c9f437. */
+      /* State lives in main_wasm.c (one TU): every part_*.c instantiates this
+         inline function, so function-local statics would only see stores
+         emitted by their own part. */
+      if (nx_w_stn < 220 && a >= 0x3c9f420ull && a < 0x3c9f438ull) {
+        int k = (int)(a - 0x3c9f420ull);
+        uint64_t nv = (sz == 1) ? (v & 0xff) : (sz == 4) ? (v & 0xffffffffu) : v;
+        if (k < 8 && nv != nx_w_stl[k]) {
+          nx_w_stn++; nx_w_stl[k] = nv;
+          fprintf(stderr, "[st8] %#llx <- %#llx sz=%u pc=%#llx tid=%u lr=%#llx\n",
+                  (unsigned long long)a, (unsigned long long)nv, sz,
+                  (unsigned long long)c->pc, nx_host_tid(), (unsigned long long)c->x[30]);
+        }
+      }
+    }
+    { /* TEMP DEBUG: title-background object handle and its +0x40 state word. */
+      extern uint64_t nx_app_scene;
+      if (nx_app_scene && a == nx_app_scene + 0x8d0ull && nx_w_tgn < 40) {
+        nx_w_tgn++;
+        fprintf(stderr, "[tg] scene+0x8d0 <- %#llx pc=%#llx tid=%u lr=%#llx j20=%#llx j28=%#llx j40=%#x j44=%#x j58=%#x vt=%#llx\n",
+                (unsigned long long)v, (unsigned long long)c->pc, nx_host_tid(),
+                (unsigned long long)c->x[30],
+                (unsigned long long)(v && v + 0x28 < nx_mem_size ? nx_ld64(c, v + 0x20) : 0ull),
+                (unsigned long long)(v && v + 0x30 < nx_mem_size ? nx_ld64(c, v + 0x28) : 0ull),
+                (unsigned)(v && v + 0x44 < nx_mem_size ? nx_ld32(c, v + 0x40) : 0xffffffffu),
+                (unsigned)(v && v + 0x48 < nx_mem_size ? nx_ld32(c, v + 0x44) : 0xffffffffu),
+                (unsigned)(v && v + 0x5c < nx_mem_size ? nx_ld32(c, v + 0x58) : 0xffffffffu),
+                (unsigned long long)(v && v + 8 < nx_mem_size ? nx_ld64(c, v) : 0ull));
+        nx_w_tbg = v;
+      }
+      if (nx_w_tbg && nx_w_tgn < 80) {
+        /* Match on *physical* addresses: the phase write can arrive through a
+           virtual-pool alias (NX_ALIAS_BASE), which an identity VA compare
+           misses. The alias test is a single compare on the hot path. */
+        int hit = (a == nx_w_tbg + 0x40ull);
+        uint64_t aphys = 0;
+        if (!hit && a >= NX_ALIAS_BASE && a < NX_ALIAS_BASE + NX_ALIAS_SIZE) {
+          aphys = nx_g2p(a, sz, c->pc);
+          hit = (aphys == nx_g2p(nx_w_tbg + 0x40ull, 4, c->pc));
+        }
+        if (hit) {
+          nx_w_tgn++;
+          fprintf(stderr, "[tg] tbg+0x40 <- %#llx sz=%u raw=%#llx phys=%#llx pc=%#llx tid=%u lr=%#llx\n",
+                  (unsigned long long)v, sz, (unsigned long long)a,
+                  (unsigned long long)(aphys ? aphys : nx_g2p(a, sz, c->pc)),
+                  (unsigned long long)c->pc, nx_host_tid(),
+                  (unsigned long long)c->x[30]);
+        }
+      }
+    }
+    } /* end [sq] block */
+    { /* TEMP DEBUG: mark execution of the first-run latch path (stores at known pcs). */
+      extern unsigned long nx_gate_in, nx_latch1, nx_latch2;
+      extern uint64_t nx_l1a, nx_l2a;
+      if (c->pc == 0x1df3428ull) nx_gate_in++;
+      else if (c->pc == 0x1df3448ull) { nx_latch1++; nx_l1a = a; }
+      else if (c->pc == 0x1df3790ull) { nx_latch2++; nx_l2a = a - 0x28ull; }
+    }
+    { /* TEMP DEBUG: first-run latch writes (save-check object, flags, title bits). */
+      static int tm;
+      static uint64_t lt[8];
+      const uint64_t ta[8] = { 0x3ca5498ull, 0x100015f1ull, 0x100015f3ull, 0x3cae3f8ull,
+                               0x3cae430ull, 0x3ce0ac0ull, 0x3ce2388ull, 0x100015f0ull };
+      if (tm < 160) {
+        for (int i = 0; i < 8; i++) {
+          if (a == ta[i] && v != lt[i]) {
+            tm++; lt[i] = v;
+            fprintf(stderr, "[tm] %#llx <- %#llx sz=%u pc=%#llx tid=%u lr=%#llx\n",
+                    (unsigned long long)a, (unsigned long long)v, sz,
+                    (unsigned long long)c->pc, nx_host_tid(),
+                    (unsigned long long)c->x[30]);
+            break;
+          }
+        }
+      }
+    }
+    { /* TEMP DEBUG: who fills the GameScene step slots +0x2a0/+0x2a8. */
+      extern uint64_t nx_app_scene;
+      static int apn;
+      if (nx_app_scene && apn < 48 &&
+          (a == nx_app_scene + 0x2a0ull || a == nx_app_scene + 0x2a8ull ||
+           a == nx_app_scene + 0x1e0ull || a == nx_app_scene + 0x1d0ull)) {
+        apn++;
+        fprintf(stderr, "[apw] a=%#llx off=%#llx v=%#llx sz=%u pc=%#llx tid=%u lr=%#llx\n",
+                (unsigned long long)a, (unsigned long long)(a - nx_app_scene),
+                (unsigned long long)v, sz, (unsigned long long)c->pc,
+                nx_host_tid(), (unsigned long long)c->x[30]);
+      }
+    }
+  { /* TEMP DEBUG: sdk descriptor 0xa9b7c000 used by the serialization loop. */
+    static int an2;
+    if (a >= 0xa9b7c000ull && a < 0xa9b7c100ull && an2 < 96) {
+      an2++;
+      fprintf(stderr, "[aw] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: who writes the SLink2DB decompression buffer? */
+    static int dz;
+    if (a >= 0xa93b17a0ull && a < 0xa93b27a0ull && dz < 64) {
+      dz++;
+      fprintf(stderr, "[dz] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: track writers of two mid-buffer regions (decompressor vs overwrite). */
+    static int dx;
+    int in1 = a >= 0xa93b57a0ull && a < 0xa93b57c0ull;   /* buffer+0x4000 */
+    int in2 = a >= 0xa93b97a0ull && a < 0xa93b97c0ull;   /* buffer+0x8000 */
+    if ((in1 || in2) && dx < 96) {
+      dx++;
+      fprintf(stderr, "[dx] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: first output bytes after the initial 0x100 match. */
+    static int dw;
+    if (a >= 0xa93b18a0ull && a < 0xa93b1ca0ull && dw < 400) {
+      dw++;
+      fprintf(stderr, "[dw] pc=%#llx a=%#llx sz=%u v=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz, (unsigned long long)v);
+    }
+  }
+  { /* TEMP DEBUG: every writer covering the bytes at buffer+0x100/+0x101. */
+    static int dv;
+    if (a <= 0xa93b18a0ull && a + sz > 0xa93b18a0ull && dv < 64) {
+      dv++;
+      fprintf(stderr, "[dv] pc=%#llx a=%#llx sz=%u v=%#llx tls=%#llx\n",
+              (unsigned long long)c->pc, (unsigned long long)a, sz,
+              (unsigned long long)v, (unsigned long long)c->tpidrro_el0);
+    }
+  }
   if (a >= 0x3ce0e78ull && a < 0x3ce0e80ull) {
     n++;
     fprintf(stderr, "[pl] pc=%#llx a=%#llx sz=%u v=%#llx\n",
