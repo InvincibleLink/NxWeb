@@ -759,6 +759,12 @@ int nx_override(Ctx *c, uint64_t a) {
     if (a == 0x226dbb0ull || a == 0x226db10ull) {
       static unsigned jl;
       uint64_t j = c->x[0];
+      if (j == 0xb3ea4b90ull && a == 0x226dbb0ull)
+        fprintf(stderr, "[jl] TryStart c8=%#llx d4=%#x d8=%#x x1=%#llx st=%u tid=%u\n",
+                (unsigned long long)nx_ld64(c, j + 0xc8ull),
+                (unsigned)(nx_ld32(c, j + 0xd4ull)), (unsigned)(nx_ld32(c, j + 0xd8ull)),
+                (unsigned long long)c->x[1],
+                (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
       if (j == 0xb3ea4b90ull && jl++ < 40)
         fprintf(stderr, "[jl] a=%#llx job=%#llx vt=%#llx x1=%#llx st=%u tid=%u\n",
                 (unsigned long long)a, (unsigned long long)j,
