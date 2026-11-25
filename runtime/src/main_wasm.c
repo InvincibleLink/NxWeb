@@ -2123,6 +2123,14 @@ static void *watchdog_main(void *arg) {
         if (nx_experiments_on == 26 && st == 11 && !sc26) {
           sc26 = 1;
           unsigned hits = 0, cand = 0;
+          if (0xb3ea3040ull + 0x48 <= nx_mem_size) {
+            fprintf(stderr, "[sobj] vt=%#llx w:",
+                    (unsigned long long)(*(uint64_t *)(nx_mem + 0xb3ea3040ull)));
+            for (int k = 1; k < 9; k++)
+              fprintf(stderr, " %#llx",
+                      (unsigned long long)(*(uint64_t *)(nx_mem + 0xb3ea3040ull + (uint64_t)k * 8)));
+            fputc('\n', stderr);
+          }
           uint64_t lo = 0x3200000ull, hi = nx_mem_size < 0xc000000ull ? nx_mem_size : 0xc000000ull;
           for (uint64_t a = lo; a + 0x170 < hi; a += 8) {
             uint64_t v = *(uint64_t *)(nx_mem + a);
