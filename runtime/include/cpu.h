@@ -314,6 +314,17 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
             nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
             (unsigned long long)v);
   }
+  if (a >= 0x160 && a < 0x178) {
+    uint64_t scv2 = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
+    if (scv2 == 0xb3ea3040ull && a - 0x160 == scv2 + 0 && a >= scv2 + 0x160ull && a < scv2 + 0x178ull) {
+      static unsigned q170;
+      if (q170++ < 60)
+        fprintf(stderr, "[q170] pc=%#llx lr=%#llx a=%#llx off=%#llx sz=%u v=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned long long)a, (unsigned long long)(a - scv2), sz,
+                (unsigned long long)v, (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
   if (a >= 0x168 && a < 0x170) {
     uint64_t scv = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
     if (scv && a - 0x168 == scv && a - 0x168 == 0xb3ea3040ull) {
