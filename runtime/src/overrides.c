@@ -755,6 +755,16 @@ int nx_override(Ctx *c, uint64_t a) {
       }
     }
   }
+  { /* TEMP DEBUG: app-class init slots 0x1e12160 (+0x4e0) and 0x1e121d0 (+0x4f0). */
+    if (a == 0x1e12160ull || a == 0x1e121d0ull) {
+      static unsigned sl;
+      if (sl++ < 30)
+        fprintf(stderr, "[slot] a=%#llx obj=%#llx vt=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)(c->x[0] && c->x[0] + 8 <= nx_mem_size ? nx_ld64(c, c->x[0]) : 0ull),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
   { /* TEMP DEBUG: is the scene-helper constructor 0x1e10550 ever called? */
     static const uint64_t ctfs[4] = {0x1e10550ull, 0x1e2d8a0ull, 0x1e2d920ull, 0x1e2f9a0ull};
     for (int ci = 0; ci < 4; ci++) if (a == ctfs[ci]) {
