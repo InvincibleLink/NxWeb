@@ -769,6 +769,18 @@ int nx_override(Ctx *c, uint64_t a) {
       }
     }
   }
+  { /* TEMP DEBUG: who calls the job start routine 0x226cec0. */
+    if (a == 0x226cec0ull) {
+      static unsigned st_;
+      uint64_t j = c->x[0];
+      if (st_++ < 40)
+        fprintf(stderr, "[stt] job=%#llx vt=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)j,
+                (unsigned long long)(j && j + 8 <= nx_mem_size ? nx_ld64(c, j) : 0ull),
+                (unsigned long long)c->x[30],
+                (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+    }
+  }
   { /* TEMP DEBUG: job lifecycle entry points (TryStart / Execute). */
     if (a == 0x226dbb0ull || a == 0x226db10ull) {
       static unsigned jl;
