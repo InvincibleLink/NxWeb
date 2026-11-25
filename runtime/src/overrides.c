@@ -741,11 +741,17 @@ int nx_override(Ctx *c, uint64_t a) {
                   (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
       } else if (isnew && ns < 16 && nx_ld32(c, 0x3c9f420ull) >= 3) {
         seen[ns++] = t;
-        fprintf(stderr, "[t40] new t=%#llx f40=%#x lr=%#llx st=%u tid=%u\n",
-                (unsigned long long)t,
-                (unsigned)(t && t + 0x44 <= nx_mem_size ? nx_ld32(c, t + 0x40ull) : 0xdeadbeefu),
-                (unsigned long long)c->x[30],
-                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+        { uint64_t o = c->x[0];
+          fprintf(stderr, "[t40] new t=%#llx f40=%#x owner=%#llx c24=%d c28=%d arr30=%#llx lr=%#llx st=%u tid=%u\n",
+                  (unsigned long long)t,
+                  (unsigned)(t && t + 0x44 <= nx_mem_size ? nx_ld32(c, t + 0x40ull) : 0xdeadbeefu),
+                  (unsigned long long)o,
+                  (int)(o && o + 0x30 <= nx_mem_size ? nx_ld32(c, o + 0x24ull) : -1),
+                  (int)(o && o + 0x30 <= nx_mem_size ? nx_ld32(c, o + 0x28ull) : -1),
+                  (unsigned long long)(o && o + 0x38 <= nx_mem_size ? nx_ld64(c, o + 0x30ull) : 0ull),
+                  (unsigned long long)c->x[30],
+                  (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+        }
       }
     }
   }
