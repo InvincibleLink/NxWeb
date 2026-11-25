@@ -139,7 +139,7 @@ static inline void nx_null_page_touch(Ctx *c, uint64_t a, int wr) {
             (unsigned long long)a, (unsigned long long)c->pc);
   }
 }
-static inline uint8_t nx_ld8(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 1)) { nx_null_page_touch(c, a, 0); return 0; } if (a == 0xb3ea31a8ull) { static unsigned rd; if (rd++ < 24) fprintf(stderr, "[rd168] pc=%#llx lr=%#llx st=%u tid=%u\n", (unsigned long long)c->pc, (unsigned long long)c->x[30], (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid()); } uint8_t r = nx_phys8(nx_g2p(a, 1, c->pc)); { /* TEMP DEBUG: count hits of the 0x1df3420 first-run gate and its +0x2b flag. */
+static inline uint8_t nx_ld8(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 1)) { nx_null_page_touch(c, a, 0); return 0; } if (a == 0xb3ea31a8ull) { static unsigned rd; if (rd++ < 24) fprintf(stderr, "[rd168] pc=%#llx lr=%#llx st=%u tid=%u\n", (unsigned long long)c->pc, (unsigned long long)c->x[30], (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid()); } uint8_t r = nx_phys8(nx_g2p(a, 1, c->pc)); { /* TEMP DEBUG: count hits of the 0x1df3420 first-run gate and its +0x2b flag. */
     extern unsigned long nx_gate_hits, nx_gate_2b0, nx_gate_2b1;
     if (c->pc == 0x1df3434ull) { nx_gate_hits++; if (r) nx_gate_2b1++; else nx_gate_2b0++; }
   } return r; }

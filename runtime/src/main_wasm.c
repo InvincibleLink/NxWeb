@@ -2201,7 +2201,7 @@ static void *watchdog_main(void *arg) {
             }
           }
           if (0x3d20e00ull <= nx_mem_size) mdf8 = *(uint64_t *)(nx_mem + 0x3d20df8ull);
-          fprintf(stderr, "[g42] f428=%#x b42c=%u b42d=%u st=%u tid=%u sc=%#x b168=%#x bit1=%u f170=%#llx f190=%#llx f198=%#llx f1a0=%#llx f1a8=%#llx mdf8=%#llx q200=%#x q208=%#llx q1a8c=%#llx q1a8p=%#llx\n",
+          fprintf(stderr, "[g42] f428=%#x b42c=%u b42d=%u st=%u tid=%u sc=%#x b168=%#x bit1=%u f170=%#llx f190=%#llx f198=%#llx f1a0=%#llx f1a8=%#llx mdf8=%#llx q200=%#x q208=%#llx q1a8c=%#llx q1a8p=%#llx g2d8=%#llx o168=%#x o170=%#llx o190=%#llx\n",
                   (unsigned)(*(uint32_t *)(nx_mem + 0x3c9f428ull)),
                   (unsigned)(*(uint8_t *)(nx_mem + 0x3c9f42cull)),
                   (unsigned)(*(uint8_t *)(nx_mem + 0x3c9f42dull)),
@@ -2209,7 +2209,11 @@ static void *watchdog_main(void *arg) {
                   (unsigned long long)s170, (unsigned long long)s190,
                   (unsigned long long)s198, (unsigned long long)s1a0, (unsigned long long)s1a8,
                   (unsigned long long)mdf8, q200, (unsigned long long)q208,
-                  (unsigned long long)q1a8c, (unsigned long long)q1a8p);
+                  (unsigned long long)q1a8c, (unsigned long long)q1a8p,
+                  (unsigned long long)(0x3cca2e0ull <= nx_mem_size ? *(uint64_t *)(nx_mem + 0x3cca2d8ull) : 0ull),
+                  (unsigned)(0x97821b0ull <= nx_mem_size ? *(uint8_t *)(nx_mem + 0x97821940ull + 0x168ull) : 0xffu),
+                  (unsigned long long)(0x97821b0ull <= nx_mem_size ? *(uint64_t *)(nx_mem + 0x97821940ull + 0x170ull) : 0ull),
+                  (unsigned long long)(0x97821b0ull <= nx_mem_size ? *(uint64_t *)(nx_mem + 0x97821940ull + 0x190ull) : 0ull));
         }
       }
       fprintf(stderr, "[wd] steps=%llu st=%u d40=%u s438=%u s8c9=%u f200=%u itm=%#llx itm24=%#x itm2c=%#x ldr=%#llx l9c=%u gate=%u gsm=%#llx gbe0=%#llx gA=%#llx gAvt=%#llx g178=%u smgr=%#llx sm60=%u sm8c9=%#x sm1a59=%#x md=%x,%x,%x,%x,%x,%x,%x,%x w=%x,%x,%x,%x,%x,%x,%x,%x ctx=%x,%x,%x,%x,%x,%x draws=%u presents=%u clears=%u\n",
