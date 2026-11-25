@@ -773,7 +773,9 @@ int nx_override(Ctx *c, uint64_t a) {
     if (a == 0x226cec0ull) {
       static unsigned st_;
       uint64_t j = c->x[0];
-      if (st_++ < 40)
+      uint64_t jvt = (j && j + 8 <= nx_mem_size) ? nx_ld64(c, j) : 0;
+      uint32_t stg = *(volatile uint32_t *)(nx_mem + 0x3c9f420ull);
+      if ((stg >= 3 || jvt == 0x3c0ede8ull) && st_++ < 40)
         fprintf(stderr, "[stt] job=%#llx vt=%#llx lr=%#llx st=%u tid=%u\n",
                 (unsigned long long)j,
                 (unsigned long long)(j && j + 8 <= nx_mem_size ? nx_ld64(c, j) : 0ull),
