@@ -727,6 +727,39 @@ int nx_override(Ctx *c, uint64_t a) {
               (unsigned long long)c->x[1], (unsigned long long)c->x[2], nx_host_tid());
     }
   }
+  { /* TEMP DEBUG: who calls the task-list helper 0x2a55900 and with what task. */
+    if (a == 0x2a55900ull) {
+      static unsigned t40; static uint64_t seen[16]; static unsigned ns;
+      uint64_t t = c->x[1];
+      int isnew = 1;
+      for (unsigned i = 0; i < ns; i++) if (seen[i] == t) { isnew = 0; break; }
+      if (t == 0xb3ee53f0ull) {
+        if (t40++ < 20)
+          fprintf(stderr, "[t40] D8 f40=%#x lr=%#llx st=%u tid=%u\n",
+                  (unsigned)(t + 0x44 <= nx_mem_size ? nx_ld32(c, t + 0x40ull) : 0xdeadbeefu),
+                  (unsigned long long)c->x[30],
+                  (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      } else if (isnew && ns < 16 && nx_ld32(c, 0x3c9f420ull) >= 3) {
+        seen[ns++] = t;
+        fprintf(stderr, "[t40] new t=%#llx f40=%#x lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)t,
+                (unsigned)(t && t + 0x44 <= nx_mem_size ? nx_ld32(c, t + 0x40ull) : 0xdeadbeefu),
+                (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      }
+    }
+  }
+  { /* TEMP DEBUG: is the scene-helper constructor 0x1e10550 ever called? */
+    static const uint64_t ctfs[4] = {0x1e10550ull, 0x1e2d8a0ull, 0x1e2d920ull, 0x1e2f9a0ull};
+    for (int ci = 0; ci < 4; ci++) if (a == ctfs[ci]) {
+      static unsigned ctf;
+      if (ctf++ < 40)
+        fprintf(stderr, "[ctf] a=%#llx x0=%#llx x1=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
   { /* TEMP DEBUG: any dispatch mentioning the scene load task Job in x0/x1. */
     static uint64_t dja;
     if (!dja && 0x3c9f328ull <= nx_mem_size) {
@@ -736,11 +769,16 @@ int nx_override(Ctx *c, uint64_t a) {
     }
     if (dja && (c->x[0] == dja || c->x[1] == dja)) {
       static unsigned djn;
-      if (djn++ < 60)
-        fprintf(stderr, "[d8a] a=%#llx x0=%#llx x1=%#llx lr=%#llx st=%u tid=%u\n",
+      if (djn++ < 60) {
+        uint64_t t = c->x[1], w0 = 0, w1 = 0, tv = 0;
+        if (t && t + 0x10 <= nx_mem_size) { w0 = nx_ld64(c, t); w1 = nx_ld64(c, t + 8); }
+        if (w0 >= 0x1000000ull && w0 < 0x3d66000ull && w0 + 8 <= nx_mem_size) tv = nx_ld64(c, w0);
+        fprintf(stderr, "[d8a] a=%#llx x0=%#llx x1=%#llx x1w0=%#llx x1w1=%#llx x1vt=%#llx lr=%#llx st=%u tid=%u\n",
                 (unsigned long long)a, (unsigned long long)c->x[0],
-                (unsigned long long)c->x[1], (unsigned long long)c->x[30],
+                (unsigned long long)c->x[1], (unsigned long long)w0, (unsigned long long)w1,
+                (unsigned long long)tv, (unsigned long long)c->x[30],
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      }
     }
   }
   { /* TEMP DEBUG: candidate writers of [0x3cc4a40]+0xd0 (tile progress). */

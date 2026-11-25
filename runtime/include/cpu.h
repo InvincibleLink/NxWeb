@@ -314,6 +314,24 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
             nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
             (unsigned long long)v);
   }
+  if (a >= 0x168 && a < 0x170) {
+    uint64_t scv = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
+    if (scv && a - 0x168 == scv && a - 0x168 == 0xb3ea3040ull) {
+      static unsigned s168;
+      if (s168++ < 40)
+        fprintf(stderr, "[s168] pc=%#llx lr=%#llx sz=%u v=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->pc, (unsigned long long)c->x[30], sz,
+                (unsigned long long)v, (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  if (a >= 0x3ca3b28ull && a < 0x3ca3b88ull) {
+    static unsigned pbw;
+    if (pbw++ < 48)
+      fprintf(stderr, "[pbw] pc=%#llx lr=%#llx a=%#llx sz=%u v=%#llx st=%u tid=%u\n",
+              (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)a, sz, (unsigned long long)v,
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
   if (sz == 8 && v == 0x1e479e0ull) {
     static unsigned dg;
     if (dg++ < 20)

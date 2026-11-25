@@ -2119,12 +2119,27 @@ static void *watchdog_main(void *arg) {
         for (int i = 0; i < 8; i++) md[i] = *(uint8_t *)(nx_mem + mo[i]);
       }
       { static unsigned g42;
-        if (0x3c9f430ull <= nx_mem_size && (g42++ & 31) == 0)
-          fprintf(stderr, "[g42] f428=%#x b42c=%u b42d=%u st=%u tid=%u\n",
+        if (0x3c9f430ull <= nx_mem_size && (g42++ & 31) == 0) {
+          uint32_t scb = 0, s168 = 0xffffffffu, s170 = 0, s190 = 0;
+          uint64_t mdf8 = 0;
+          if (0x3c9f328ull <= nx_mem_size) {
+            uint64_t scv = *(uint64_t *)(nx_mem + 0x3c9f320ull);
+            if (scv && scv + 0x198 <= nx_mem_size) {
+              s168 = *(uint8_t *)(nx_mem + scv + 0x168ull);
+              s170 = *(uint64_t *)(nx_mem + scv + 0x170ull);
+              s190 = *(uint64_t *)(nx_mem + scv + 0x190ull);
+              scb = (uint32_t)scv;
+            }
+          }
+          if (0x3d20e00ull <= nx_mem_size) mdf8 = *(uint64_t *)(nx_mem + 0x3d20df8ull);
+          fprintf(stderr, "[g42] f428=%#x b42c=%u b42d=%u st=%u tid=%u sc=%#x b168=%#x bit1=%u f170=%#llx f190=%#llx mdf8=%#llx\n",
                   (unsigned)(*(uint32_t *)(nx_mem + 0x3c9f428ull)),
                   (unsigned)(*(uint8_t *)(nx_mem + 0x3c9f42cull)),
                   (unsigned)(*(uint8_t *)(nx_mem + 0x3c9f42dull)),
-                  st, nx_host_tid());
+                  st, nx_host_tid(), scb, s168, (s168 >> 1) & 1,
+                  (unsigned long long)s170, (unsigned long long)s190,
+                  (unsigned long long)mdf8);
+        }
       }
       fprintf(stderr, "[wd] steps=%llu st=%u d40=%u s438=%u s8c9=%u f200=%u itm=%#llx itm24=%#x itm2c=%#x ldr=%#llx l9c=%u gate=%u gsm=%#llx gbe0=%#llx gA=%#llx gAvt=%#llx g178=%u smgr=%#llx sm60=%u sm8c9=%#x sm1a59=%#x md=%x,%x,%x,%x,%x,%x,%x,%x w=%x,%x,%x,%x,%x,%x,%x,%x ctx=%x,%x,%x,%x,%x,%x draws=%u presents=%u clears=%u\n",
               (unsigned long long)nx_steps, st, d40, s438, s8c9, f200,
