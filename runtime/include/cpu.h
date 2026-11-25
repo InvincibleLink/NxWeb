@@ -314,12 +314,17 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
             nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
             (unsigned long long)v);
   }
-  if (a == 0xb3ea4bd4ull) {
+  if (a >= 0xd4 && 0x3c9f328ull <= nx_mem_size) {
+    uint64_t sc_ = *(uint64_t *)(nx_mem + 0x3c9f320ull);
+    uint64_t d8_ = (sc_ && sc_ + 0x8d8ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + sc_ + 0x8d0ull) : 0;
+    uint64_t jb_ = (d8_ && d8_ + 0x30ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + d8_ + 0x28ull) : 0;
+    if (jb_ && a == jb_ + 0xd4ull) {
     static unsigned d4w;
     if (d4w++ < 40)
       fprintf(stderr, "[d4w] pc=%#llx lr=%#llx sz=%u v=%#llx st=%u tid=%u\n",
               (unsigned long long)c->pc, (unsigned long long)c->x[30], sz,
               (unsigned long long)v, (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+    }
   }
   if (a == 0x97821aa8ull) {
     static unsigned w168b;
