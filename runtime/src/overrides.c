@@ -682,6 +682,20 @@ int nx_override(Ctx *c, uint64_t a) {
       uint64_t dst = c->x[0], src = c->x[1], n = c->x[2];
       if (dst && n && n < (1ull << 30) && dst + n <= nx_mem_size &&
           (a == 0x44f7a70ull || (src && src + n <= nx_mem_size))) {
+        { /* TEMP DEBUG: bulk writes bypass the store hook; check overlap. */
+          uint64_t sc_ = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
+          uint64_t d8_ = (sc_ && sc_ + 0x8d8ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + sc_ + 0x8d0ull) : 0;
+          uint64_t jb_ = (d8_ && d8_ + 0x30ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + d8_ + 0x28ull) : 0;
+          uint64_t w_ = jb_ ? jb_ + 0xd4ull : 0;
+          if (w_ && w_ >= dst && w_ < dst + n) {
+            static unsigned bw;
+            if (bw++ < 40)
+              fprintf(stderr, "[bw] a=%#llx dst=%#llx n=%#llx off=%#llx lr=%#llx st=%u tid=%u\n",
+                      (unsigned long long)a, (unsigned long long)dst, (unsigned long long)n,
+                      (unsigned long long)(w_ - dst), (unsigned long long)c->x[30],
+                      (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+          }
+        }
         uint8_t *d = nx_mem + nx_g2p(dst, (size_t)n, c->pc);
         if (a == 0x44f7a70ull) {
           memset(d, (int)(uint8_t)src, (size_t)n);
