@@ -2130,6 +2130,13 @@ static void *watchdog_main(void *arg) {
             if (v + 0x558ull > nx_mem_size) continue;
             if (*(uint64_t *)(nx_mem + v + 0x550ull) != 0x1e121d0ull) continue;
             cand++;
+            if (cand <= 8)
+              fprintf(stderr, "[scan] cand %#llx vt=%#llx b168=%#x f170=%#llx f190=%#llx f2a8=%#llx\n",
+                      (unsigned long long)a, (unsigned long long)v,
+                      (unsigned)(*(uint8_t *)(nx_mem + a + 0x168ull)),
+                      (unsigned long long)(*(uint64_t *)(nx_mem + a + 0x170ull)),
+                      (unsigned long long)(*(uint64_t *)(nx_mem + a + 0x190ull)),
+                      (unsigned long long)(*(uint64_t *)(nx_mem + a + 0x2a8ull)));
             if (((*(uint8_t *)(nx_mem + a + 0x168ull)) & 2)) {
               if (hits < 8)
                 fprintf(stderr, "[scan] hit %#llx vt=%#llx b168=%#x\n",
