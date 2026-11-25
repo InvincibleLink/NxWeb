@@ -2120,7 +2120,7 @@ static void *watchdog_main(void *arg) {
       }
       { static unsigned g42;
         if (0x3c9f430ull <= nx_mem_size && (g42++ & 31) == 0) {
-          uint32_t scb = 0, s168 = 0xffffffffu, s170 = 0, s190 = 0;
+          uint32_t scb = 0, s168 = 0xffffffffu; uint64_t s170 = 0, s190 = 0, s198 = 0, s1a0 = 0, s1a8 = 0;
           uint64_t mdf8 = 0;
           if (0x3c9f328ull <= nx_mem_size) {
             uint64_t scv = *(uint64_t *)(nx_mem + 0x3c9f320ull);
@@ -2128,16 +2128,20 @@ static void *watchdog_main(void *arg) {
               s168 = *(uint8_t *)(nx_mem + scv + 0x168ull);
               s170 = *(uint64_t *)(nx_mem + scv + 0x170ull);
               s190 = *(uint64_t *)(nx_mem + scv + 0x190ull);
+              s198 = *(uint64_t *)(nx_mem + scv + 0x198ull);
+              s1a0 = *(uint64_t *)(nx_mem + scv + 0x1a0ull);
+              s1a8 = *(uint64_t *)(nx_mem + scv + 0x1a8ull);
               scb = (uint32_t)scv;
             }
           }
           if (0x3d20e00ull <= nx_mem_size) mdf8 = *(uint64_t *)(nx_mem + 0x3d20df8ull);
-          fprintf(stderr, "[g42] f428=%#x b42c=%u b42d=%u st=%u tid=%u sc=%#x b168=%#x bit1=%u f170=%#llx f190=%#llx mdf8=%#llx\n",
+          fprintf(stderr, "[g42] f428=%#x b42c=%u b42d=%u st=%u tid=%u sc=%#x b168=%#x bit1=%u f170=%#llx f190=%#llx f198=%#llx f1a0=%#llx f1a8=%#llx mdf8=%#llx\n",
                   (unsigned)(*(uint32_t *)(nx_mem + 0x3c9f428ull)),
                   (unsigned)(*(uint8_t *)(nx_mem + 0x3c9f42cull)),
                   (unsigned)(*(uint8_t *)(nx_mem + 0x3c9f42dull)),
                   st, nx_host_tid(), scb, s168, (s168 >> 1) & 1,
                   (unsigned long long)s170, (unsigned long long)s190,
+                  (unsigned long long)s198, (unsigned long long)s1a0, (unsigned long long)s1a8,
                   (unsigned long long)mdf8);
         }
       }
