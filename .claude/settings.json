@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(./build/**)",
+      "Write(./build/**)",
+      "Edit(./data/**)",
+      "Write(./data/**)",
+      "Edit(./node_modules/**)",
+      "Write(./node_modules/**)",
+      "Edit(./.venv/**)",
+      "Write(./.venv/**)",
+      "Read(./data/**/*.keys)",
+      "Read(./data/prod.keys)"
+    ],
+    "ask": [
+      "Bash(git push:*)",
+      "Bash(git reset:*)",
+      "Bash(git clean:*)",
+      "Bash(git stash:*)",
+      "Bash(git checkout:*)"
+    ]
+  }
+}
