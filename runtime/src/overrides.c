@@ -1256,7 +1256,7 @@ int nx_override(Ctx *c, uint64_t a) {
       nx_st8(c, c->x[0] + 0x8c9, 0);
     }
   }
-  if ((nx_experiments_on == 1 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23 || nx_experiments_on == 24 || nx_experiments_on == 25) && a == 0x1e07b90ull) { /* TEMP DEBUG: experiment — march the stage loader
+  if ((nx_experiments_on == 1 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23 || nx_experiments_on == 24 || nx_experiments_on == 25 || nx_experiments_on == 26) && a == 0x1e07b90ull) { /* TEMP DEBUG: experiment — march the stage loader
        through states 4..9 when a state sits for 4000 pumps (the guest waits on
        tile background / queue producers that never run in this build). */
     uint32_t st = nx_ld32(c, 0x3c9f420ull);

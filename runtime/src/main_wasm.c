@@ -1878,7 +1878,7 @@ static void *watchdog_main(void *arg) {
       }
       { /* TEMP DEBUG (exp=15): start the 10 Hz pattern ticker. */
         extern int nx_experiments_on;
-        if ((nx_experiments_on == 15 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23 || nx_experiments_on == 24 || nx_experiments_on == 25) && wfun && !nx_exp15_started) {
+        if ((nx_experiments_on == 15 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23 || nx_experiments_on == 24 || nx_experiments_on == 25 || nx_experiments_on == 26) && wfun && !nx_exp15_started) {
           nx_exp15_started = 1;
           nx_exp15_run = 1;
           pthread_t t;
@@ -2119,6 +2119,29 @@ static void *watchdog_main(void *arg) {
         for (int i = 0; i < 8; i++) md[i] = *(uint8_t *)(nx_mem + mo[i]);
       }
       { extern int nx_experiments_on;
+        static unsigned sc26;
+        if (nx_experiments_on == 26 && st == 11 && !sc26) {
+          sc26 = 1;
+          unsigned hits = 0, cand = 0;
+          uint64_t lo = 0x3200000ull, hi = nx_mem_size < 0xc000000ull ? nx_mem_size : 0xc000000ull;
+          for (uint64_t a = lo; a + 0x170 < hi; a += 8) {
+            uint64_t v = *(uint64_t *)(nx_mem + a);
+            if (v < 0x3b00000ull || v >= 0x3d66000ull) continue;
+            if (v + 0x558ull > nx_mem_size) continue;
+            if (*(uint64_t *)(nx_mem + v + 0x550ull) != 0x1e121d0ull) continue;
+            cand++;
+            if (((*(uint8_t *)(nx_mem + a + 0x168ull)) & 2)) {
+              if (hits < 8)
+                fprintf(stderr, "[scan] hit %#llx vt=%#llx b168=%#x\n",
+                        (unsigned long long)a, (unsigned long long)v,
+                        (unsigned)(*(uint8_t *)(nx_mem + a + 0x168ull)));
+              hits++;
+            }
+          }
+          fprintf(stderr, "[scan] done cand=%u hits=%u\n", cand, hits);
+        }
+      }
+      { extern int nx_experiments_on;
         if (nx_experiments_on == 25 && st == 11 && 0x3c9f328ull <= nx_mem_size) {
           uint64_t sv = *(uint64_t *)(nx_mem + 0x3c9f320ull);
           if (sv && sv + 0x169ull <= nx_mem_size) {
@@ -2185,7 +2208,7 @@ static void *watchdog_main(void *arg) {
               w0,w1,w2,w3,w4,w5,w6,w7, t0,t1,t2,t3,t4_,t5,
               nx_nvn_draw_count(), nx_nvn_presents(), nx_nvn_clears()); }
     { extern int nx_experiments_on;
-      if ((nx_experiments_on == 15 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23 || nx_experiments_on == 24 || nx_experiments_on == 25) && nx_w_node && nx_w_node + 0x58ull <= nx_mem_size) {
+      if ((nx_experiments_on == 15 || nx_experiments_on == 17 || nx_experiments_on == 19 || nx_experiments_on == 20 || nx_experiments_on == 23 || nx_experiments_on == 24 || nx_experiments_on == 25 || nx_experiments_on == 26) && nx_w_node && nx_w_node + 0x58ull <= nx_mem_size) {
         float a40 = *(float *)(nx_mem + nx_w_node + 0x40ull);
         float a50 = *(float *)(nx_mem + nx_w_node + 0x50ull);
         uint8_t a4d = *(uint8_t *)(nx_mem + nx_w_node + 0x4dull);
