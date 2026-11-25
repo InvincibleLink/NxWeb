@@ -5,6 +5,34 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## A17 — 装载 Job 的未入队状态（进行中）
+
+**Date:** 2026-11-26
+**Goal:** 让标题场景装载完成（`d40 3→6`），从而进入 stage 12 并出画面。
+
+**Completed:**
+- [x] 资金链收口：装载 Job `d8+0x28` 在 st=0 被 worker Execute 一次（`0x226db10`），st=3 主线程调用
+  `TryStart`（`0x226dbb0`）时 `c8=0x7fffffff`、`d4=1`，不满足 {3,4,5} → 被拒，此后无 Execute。
+- [x] 请求提交点确认：`0x2c72738..0x2c72754` 在 st=0 已调用 `0x2c81820` 提交，随后 `r+8 |= 8`。
+  （此前“请求从未提交”的结论作废。）
+- [x] `d800` 的 `vt[+0x30]`=`0x2c4c8a0` 语义：同步执行完成委托并把结果位写 `task+0xa`；该调用不返回，
+  故消费线程写不回 `status 5/6`，`d40` 恒 3。
+- [x] 消费线程 = 常驻几何 worker（tid 复核：`arg=0xb3ee5020`、`wait=0`、PC 在 `0x29ea970..`）。
+- [x] 处理器对象更正为 `[0x3cca2d8]=0x97821940`（`vt=0x3be2090`），请求对象 `r=0x97821aa0` 内嵌于 `+0x160`。
+- [x] 探针方法学：禁用硬编码 guest 地址；宿主 memset/memcpy 快路径绕过存储钩子（已加区间重叠检测）。
+
+**Not completed:**
+- [ ] 找到把 Job `d4` 置为 3 的入队调用（`[d4w]`/`[bw]` 均 0 命中，因状态在 Job 被链接前写入）。
+- [ ] `d40 → 6`、stage 12、标题画面可见。
+
+**Next goal:** 在 `0x2c81820` 捕获其创建/使用的 Job 地址，自创建时刻起监视 `+0xd4`，取得状态写入序列。
+
+**Evidence:** `docs/EXECUTION-PLAN.md` 的「A17 现状总结」；日志 `/tmp/{jl3,jl2,d4w2,bw,scan4,w168b}-run.log`；
+提交 `035f0bd`（文档压缩）与分支 `wip/a17-diagnostics` 上的探针提交。
+
+---
+
+
 ## R4 — TLS slots, NVN feature level, slot arena, resource archives
 
 **Date:** 2026-11-21
