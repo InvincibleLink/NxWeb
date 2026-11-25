@@ -759,7 +759,7 @@ int nx_override(Ctx *c, uint64_t a) {
     if (a == 0x226dbb0ull || a == 0x226db10ull) {
       static unsigned jl;
       uint64_t j = c->x[0];
-      if (jl++ < 40)
+      if (j == 0xb3ea4b90ull && jl++ < 40)
         fprintf(stderr, "[jl] a=%#llx job=%#llx vt=%#llx x1=%#llx st=%u tid=%u\n",
                 (unsigned long long)a, (unsigned long long)j,
                 (unsigned long long)(j && j + 8 <= nx_mem_size ? nx_ld64(c, j) : 0ull),
