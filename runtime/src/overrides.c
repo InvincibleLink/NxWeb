@@ -755,6 +755,18 @@ int nx_override(Ctx *c, uint64_t a) {
       }
     }
   }
+  { /* TEMP DEBUG: job lifecycle entry points (TryStart / Execute). */
+    if (a == 0x226dbb0ull || a == 0x226db10ull) {
+      static unsigned jl;
+      uint64_t j = c->x[0];
+      if (jl++ < 40)
+        fprintf(stderr, "[jl] a=%#llx job=%#llx vt=%#llx x1=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)j,
+                (unsigned long long)(j && j + 8 <= nx_mem_size ? nx_ld64(c, j) : 0ull),
+                (unsigned long long)c->x[1],
+                (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+    }
+  }
   { /* TEMP DEBUG: app-class init slots 0x1e12160 (+0x4e0) and 0x1e121d0 (+0x4f0). */
     if (a == 0x1e12160ull || a == 0x1e121d0ull) {
       static unsigned sl;
