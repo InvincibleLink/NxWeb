@@ -5,6 +5,27 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — stage 12 帧线程空页锁活锁（已修复）
+
+**Date:** 2026-11-26
+**Goal:** 解释并消除 stage 12 起引擎帧线程停止提交 NVN 的直接原因。
+
+**Completed:**
+- [x] 定位：t4/tid=1 卡在 `0x24f9240` 的排他存储释放循环（`0x24f9330..0x24f9334`），`x21=0`、锁字 `0x160`、`lock=0x80000000`、`excl_val=0`。
+- [x] 根因：dispatcher **cmd 0xc** 的 `x2=[x20+0x28]` 在 stage 12 短暂为 0；锁地址落到空页 `0x160`；acquire 排他写把 `0x80000000` 写入空页，空页读返回 0 → 释放 CAS 永不匹配（运行时“空页读 0/写丢弃”与排他存储路径不一致）。
+- [x] 修复：`nx_excl_store` 对 `VA < NX_NULL_PAGE` 同样按写丢弃执行并返回成功；前 24 条 `[nx0]` 记录，`[wd] nx0=` 计数。
+- [x] 验证：`r3+r4` 连续 3 次 2 passed；240 s `?limit=240000&exp=23`（清理探针后的构建）：stage 12→0（下一序列），`draws` 25240→45673+，`nx0` 0→670，无 `[stall12]`/fault。另一次门禁 r4 单独失败（等待点已过、`[gt] pthread_create` 尚未进入捕获日志）——随后 3/3 通过，判定为测试等待/日志捕获竞态，非行为回归；未改超时。
+
+**Not completed:**
+- [ ] 空子对象 `s40=[x20+0x28]=0` 的置位者/时序仍未定位（C3 待查，不得静默忽略）。
+- [ ] 标题仍黑：重放 `non-black 0.0% max 0`；新缺口 `unsupported texture format 0x32`、`no texture bound for texture_2d<f32> stage=1 ord=2`。
+
+**Next goal:** 补齐重放侧纹理格式 `0x32` 解码与 `texture_2d` 绑定缺口，再判定标题画面。
+
+**Evidence:** `/tmp/gate-r3r4-clean.log`、`/tmp/c3nullfix.log`（探针轮：stage 12→13→0、draws 47274+）、`/tmp/c3clean.log`（清理后构建：stage 12→0、draws 45673+、nx0 670）。
+
+---
+
 ## A17 — 状态回写先行 / 重提交放行（受控修复）
 
 **Date:** 2026-11-26

@@ -3,6 +3,11 @@
 
 #include "cpu.h"
 
+/* Count of exclusive stores directed at the null page (VA < NX_NULL_PAGE).
+   See nx_excl_store: the null page follows the documented read-0 /
+   write-discard policy, so exclusive stores there must be no-ops too. */
+extern unsigned long nx_excl_null_n;
+
 #define NX_N (1u << 3)
 #define NX_Z (1u << 2)
 #define NX_C (1u << 1)
@@ -191,6 +196,23 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
      spin forever, so match on the address alone and compare only the bytes the
      store actually covers. */
   if (c->excl_addr != a) return 1;
+  /* Keep the exclusive path consistent with the documented null-page policy
+     (VA < NX_NULL_PAGE: reads return 0, writes are discarded).  Without this,
+     a guard word at an absent/null object (x+0x160 with x == 0 -> 0x160) is
+     written by the fetch_or below but read back as 0 by nx_excl_load, so the
+     release CAS can never match and the frame thread spins forever (stage-12
+     livelock).  Log the first occurrences so the null object is not silent. */
+  if (nx_on_null_page(a, (size_t)size)) {
+    if (nx_excl_null_n < 24)
+      fprintf(stderr, "[nx0] excl store at null page a=%#llx sz=%d v=%#llx pc=%#llx lr=%#llx "
+                      "tid=%u n=%lu\n",
+              (unsigned long long)a, size, (unsigned long long)v,
+              (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              nx_host_tid(), nx_excl_null_n);
+    nx_excl_null_n++;
+    c->excl_addr = ~0ull;
+    return 0;
+  }
   uint64_t p = nx_g2p(a, (size_t)size, c->pc);
   int ok = 0;
   if (size == 4 && !(p & 3)) {

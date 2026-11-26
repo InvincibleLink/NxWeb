@@ -106,6 +106,8 @@ uint64_t nx_read_counter(void) {
 
 uint64_t nx_steps = 0;
 uint64_t nx_step_limit = 200000000000ull;
+/* Exclusive stores aimed at the null page (see nx_excl_store in nx_ops.h). */
+unsigned long nx_excl_null_n = 0;
 __attribute__((weak)) void nx_dump_threads(void) {}
 
 /* TEMP DEBUG: last failing readiness check in the startup flow machine's

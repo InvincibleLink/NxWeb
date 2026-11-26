@@ -546,6 +546,14 @@
   - 即：stage 12 下引擎帧循环照常跑，但渲染提交被状态逻辑关掉（画面保持黑）。下一个定位点：stage 12 对应的状态处理器（0x1e07b90 分发）与主链三个函数（0x22bba90/0x23e92ec/0x241d6f0）的语义；同时确认这些阶段是否本就由**系统 applet 显示画面**（我们的 applet HLE 是成功桩，不产生画面）。
   - pace=0 全程 `non-black` 仍为 0.0%：即便重放连续、无丢包（frames=6636, draws=24987），目标 1280x720 仍是全零。渲染黑屏与 stage 12 冻结是两个问题，需分别处理。
 
+- **stage 12 帧线程卡死的直接原因（2026-11-26，已验证）**：
+  - 新 300 s 轮（受控修复后，`?exp=23`）中 t4（tid=6）从 ~stage 12 起 `wait=0` 固定停在 `pc=0x24f9330..0x24f9334`（`0x24f9240` 的排他存储释放循环），draws/presents/clears 冻结在 25240/21836/16541；`[lk]` 采样显示 `x21=0`、`x23=0x160`、`lock=0x80000000`、`excl_val=0`。
+  - `[lk] entry`：卡死的是 **cmd 0xc**（调用点 `0x2bef628`，`x2=[x20+0x28]`）；`[dsp2]`（stage 12）：`this=0xa8b3af88`、`x20=[this+0x1048]=0xa8b3a768` 非空，但 `s40=[x20+0x28]=0`，`s80/s176` 非空；guard `f600=[this+0x600]=0xa832ba28` 非零所以 cmd 0xc 未被跳过。
+  - 因果：`x2=0` → 锁字地址 `0x160`（空页）→ acquire 的排他写把 `0x80000000` 写入空页，而 `nx_ld32` 对空页读返回 0 → 释放 CAS 期望 0、实际 `0x80000000`，永远失败。**这是运行时“空页读 0 / 写丢弃”语义与排他存储路径不一致**（排他写绕过了丢弃）。
+  - 修复（已验证，2026-11-26）：`nx_excl_store` 对 `VA < NX_NULL_PAGE` 的地址同样按写丢弃执行（返回成功），并以前 24 条 `[nx0]` 日志显式记录空页排他写；`[wd]` 增加 `nx0=` 计数。空子对象 `s40=0` 本身作为 C3 待查项保留（谁应在 stage 11→12 置位 `[x20+0x28]`），不得静默忽略。
+  - 验证（240 s，`?limit=240000&exp=23`，`/tmp/c3nullfix.log`）：门禁 `r3+r4` 2 passed；`[nx0]` 记录 `pc=0x24f92d0 v=0x80000000` / `pc=0x24f9334 v=0`（tid=1/6），`[wd] nx0` 单调增长（290→688）；stage 由 **12→13→0（新序列）**，`draws` 从冻结的 25240 恢复到 **47274+**、presents/clears 同步增长；guest 开始读 `save:/option.sav`、`save:/0/game_data.sav`、`save:/0/caption.sav`（存档探测，属新阶段行为）；无 unlifted/ABORT/fault，无 `[stall12]`。
+  - 仍为黑屏（已验证）：重放侧 `target 1280x720 non-black 0.0% max 0`（至 frame 7323），新增两条缺口：`nvn-replay: unsupported texture format 0x32` 与 `no texture bound for texture_2d<f32> stage=1 ord=2 old=3`。这是 C3 的下一组待修项（纹理格式解码 + 绑定表）。
+
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。
   - 这些 hack（位于 `overrides.c`，由 `nx_experiments_on` 控制）会：清 `scene+0x8c9`、把舞台状态 4..9 强行 +1、把 `d800+0x40` 从 3 写成 6、把 tile gate 写成 0x400。
