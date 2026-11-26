@@ -5,6 +5,28 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## A17 — 状态回写先行 / 重提交放行（受控修复）
+
+**Date:** 2026-11-26
+**Goal:** 以 `?exp=23` 成功路径为基准，把“装载任务状态 3→1 的写回”实现为按任务限定、带计数与日志的受控修复，并验证 `d40=6`、stage 12。
+
+**Completed:**
+- [x] `runtime/src/overrides.c` `0x2c4c930` 入口：当 `x0 == [scene+0x8d0]` 且 `[x0+0x40] == 3` 时，先把状态写回 1（运行中→就绪），再让原有 `{0,1,6}` 闸门放行重提交；取代 `?exp=23` 的诊断写。
+- [x] 计数/日志：`[swb] load task ... status 3 -> 1, re-submission released ... n=<count>`；`[wd] ... d40=.. swb=..`。
+- [x] 门禁 `r3+r4` 通过（2 passed，无 unlifted/ABORT）。
+- [x] 300 s（`?limit=300000&exp=23`）达到 `st=12 d40=6 swb=1` 并稳定；`[d40x]` 3→2→6。
+- [x] 默认启动 150 s 对照：`st=4 d40=3 swb=0`，修复不改变默认行为、无 fault。
+
+**Not completed:**
+- [ ] 标题画面仍为纯黑（C3）——与 stage 12 冻结/场景内容产生同源，需另开里程碑。
+- [ ] `0x2c4c8a0` 同步委托返回链的根因（写回为何丢失）未定位；本修复为受控 workaround。
+
+**Next goal:** 回到 `0x2c4c8a0` 委托链，定位“完成写回丢失”的根因并移除 workaround。
+
+**Evidence:** `/tmp/gate-r3r4-a17fix2.log`；`/tmp/a17fix300.log`（`[swb]` 行 169227、`[d40x]` 行 169303/194557、`[wd]` 末段 st=12 d40=6 swb=1）；`/tmp/a17default150.log`。
+
+---
+
 ## A17 — 装载 Job 的未入队状态（进行中）
 
 **Date:** 2026-11-26

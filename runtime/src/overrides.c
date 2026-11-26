@@ -650,6 +650,7 @@ unsigned long nx_gate_n; /* TEMP DEBUG */
 unsigned long nx_evt_calls, nx_sc_calls; uint64_t nx_evt_w0, nx_evt_w1; /* TEMP DEBUG: scene request */
 uint64_t nx_app_lr, nx_app_obj, nx_seq_lr, nx_wrap_vt, nx_wrap_sub; /* TEMP DEBUG: driver chain */
 static unsigned long nx_app_calls, nx_seq_calls;     /* TEMP DEBUG: app/sequence tick counts */
+unsigned long nx_wb_state_n; /* A17: scene load-task state write-backs performed (see 0x2c4c930) */
 
 int nx_override(Ctx *c, uint64_t a) {
   extern int nx_experiments_on;
@@ -973,19 +974,34 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)c->x[0], (unsigned long long)c->x[30], rq, nx_host_tid());
     }
     if (a == 0x2c4c930ull) {
-      /* TEMP DEBUG (exp=23): the scene engine's start call returns early for a
-         task at status 3 (gate mask 0x43 = states {0,1,6}). Force status 1 so
-         the start path (enqueue/step) runs, to test whether this gate is the
-         sole blocker for d40 3->6. */
-      { extern int nx_experiments_on;
-        if (nx_experiments_on == 23 && c->x[0] && c->x[0] + 0x44 <= nx_mem_size &&
-            nx_ld32(c, c->x[0] + 0x40ull) == 3) {
-          static unsigned e23;
-          if (e23++ < 10)
-            fprintf(stderr, "[exp23] force status 3->1 task=%#llx st=%u tid=%u\n",
-                    (unsigned long long)c->x[0],
-                    (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
-          nx_st32(c, c->x[0] + 0x40ull, 1);
+      /* A17 controlled fix — "state write-back first / re-submission release".
+         The scene load task d800 ([scene+0x8d0]) is left at status 3
+         ("running") because its synchronous completion delegate
+         (0x2c4c8a0 -> 0x1e47a10 -> ... -> 0x1e12210) never returns, so the
+         consumer never reaches the 5/6 write-back at 0x2c4aed8/0x2c4afb0.
+         The scene handler then re-submits the load request through
+         0x2c81820 -> 0x2c4d5c0 -> here; the gate at 0x2c4c9b0 only lets
+         states {0,1,6} through (mask 0x43), so status 3 is rejected and the
+         handler retries forever (d40 stays 3, stage never advances).
+         Write the missing state back (running -> ready) *before* the gate:
+         addJob then re-arms the task for the submission that follows, the
+         task runs to completion and d40 becomes 6.  Deliberately scoped to
+         the scene load task: it is the only task whose delegate is stuck
+         ([wb] shows 20/20 other tasks returning and writing v=5), so other
+         tasks keep the stock "reject a duplicate submission" semantics.
+         This is the controlled form of the ?exp=23 diagnostic write. */
+      {
+        uint64_t t = c->x[0];
+        uint64_t sc = nx_ld64(c, 0x3c9f320ull);
+        uint64_t d8 = (sc && sc + 0x8d8ull <= nx_mem_size) ? nx_ld64(c, sc + 0x8d0ull) : 0;
+        if (t && t == d8 && t + 0x44ull <= nx_mem_size && nx_ld32(c, t + 0x40ull) == 3) {
+          nx_wb_state_n++;
+          if (nx_wb_state_n <= 8 || (nx_wb_state_n & 63) == 0)
+            fprintf(stderr, "[swb] load task %#llx status 3 -> 1, re-submission released "
+                            "st=%u n=%lu tid=%u lr=%#llx\n",
+                    (unsigned long long)t, (unsigned)nx_ld32(c, 0x3c9f420ull),
+                    nx_wb_state_n, nx_host_tid(), (unsigned long long)c->x[30]);
+          nx_st32(c, t + 0x40ull, 1);
         }
       }
       /* Task setup: x0 = task object, x1 = descriptor. Log each distinct

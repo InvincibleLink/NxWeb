@@ -984,8 +984,21 @@
 
 ⇒ **A17 根因定案**：装载任务状态停在 3，使“重提交”永远被 `0x2c4c930` 拒绝，处理器在提交重试中不返回。修复应针对**状态回写**（让任务在完成/空闲时回到 1 或 6），而不是在 `0x2c4c930` 处放行 3。
 
+**受控修复（2026-11-26，已实现并验证）：“状态回写先行 / 重提交放行”**
+- 位置：`runtime/src/overrides.c` 的 `nx_override` 入口 `a == 0x2c4c930`（`JobQueue::addJob`）。
+- 条件：`x0 == [scene+0x8d0]`（装载任务 d800，运行期解析，禁止硬编码）且 `[x0+0x40] == 3`——即“任务仍处于运行中，却收到重提交”。
+- 动作：先把状态写回 **1（空闲/就绪）**，再让原有 `{0,1,6}` 闸门（mask `0x43`，`0x2c4c9b0`）放行；`addJob` 随后重新配置并执行该任务，装载自然走 3→2→…→6。
+- 作用域：仅 d800（`[wb]` 20/20 其它任务正常返回并写 5，保留“拒绝重复提交”的原始语义）。
+- 计数/日志：`[swb] load task <task> status 3 -> 1, re-submission released st=.. n=.. tid=.. lr=..`（前 8 次及每 64 次），计数 `nx_wb_state_n` 输出到 `[wd] ... d40=.. swb=..`。
+- 依据：`exp=23` 的同一 `3→1` 写入实测让 `d40 3→6`、stage 12；本实现取代该诊断 hack。
+- 验证（2026-11-26）：
+  - 门禁 `r3+r4`：`2 passed (3.5s)`，无 `unlifted target`/ABORT（`/tmp/gate-r3r4-a17fix2.log`）。
+  - 300 s（`?limit=300000&exp=23`，`/tmp/a17fix300.log`）：`[swb] load task 0xb3ee53f0 status 3 -> 1, re-submission released st=6 n=1 tid=1 lr=0x1e0af38`（行 169227）；`[d40x] 0xffffffff -> 0x3 state=0x4` → `0x3 -> 0x2 state=0x7`（行 169303）→ `0x2 -> 0x6 state=0xb`（行 194557）；末段 `[wd] st=12 d40=6 swb=1 ... draws=25240 presents=21836 clears=16541` 稳定；无 unlifted/ABORT/guest fault。
+  - 默认启动对照（150 s，`/tmp/a17default150.log`）：`st=4 d40=3 swb=0` 全程不变、无 `[swb]`、无 fault ⇒ 默认启动（无 stairs）在 150 s 内不到达该重提交点，受控修复不改变默认行为。
+- 说明：写回默认开启（条件本身即作用域）；待 `0x2c4c8a0` 同步委托返回链的根因修复后移除。
+
 **下一步（唯一入口）**：对该函数入口 `0x226cec0` 加运行时探针（记录 `x0`/`lr`/阶段/线程），一次运行即可显式列出**谁在何时调用它**；随后对照 `0x2c81820` 创建装载 Job 的路径，定位缺失的这次调用。
 
-**实验开关**：`?exp=24`（干净基线：stairs+ticker）、`25`（强制 `scene+0x168` bit1，已证明无效）、`26`（协议对象运行期扫描）。全部为 TEMP DEBUG，位于分支 `wip/a17-diagnostics`，合入 main 前须剥离。
+**实验开关**：`?exp=23`（stairs + 瓦片门 + 10 Hz ticker；本次受控修复的验证组合，写回已改为默认开启）、`?exp=24`（干净基线：stairs+ticker）、`25`（强制 `scene+0x168` bit1，已证明无效）、`26`（协议对象运行期扫描）。全部为 TEMP DEBUG，位于分支 `wip/a17-diagnostics`，合入 main 前须剥离。
 
 **验收拆分**：C3「标题画面可见」优先（现测得重放侧 3300 draws / 14852 presents 正常，但画面纯黑 —— 因场景内容未产生，与 A17 同源），再冲 D「大高原可玩」。
