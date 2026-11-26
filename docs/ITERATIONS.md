@@ -20,11 +20,11 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 **Not completed:**
 - [ ] 最新 `noc` program 的两个 key 在 manifest 中但从未编译；miss 日志/dump 仅 cs —— 疑似 graphics miss 的 dump 因地址/长度边界失败而未入队/未落盘。
 - [ ] 6 个 cs 零 code（`[sk] unresolved data=0x1b200`）；O_BUFFER 回退实测无效已回退。
-- [ ] 标题仍黑（`non-black 0.0%`）；600 s 轮在负载 18–32 下到达 stage 11 但 `d40` 停在 2（未到 6/12），需安静窗口复核 stage 12 像素。
+- [ ] 标题仍黑（`non-black 0.0%`）：420 s 轮（负载 12–26）已到 stage 12、`d40 2→6`、`compile failed=0`、`textureSkips=0`，剩余 `noProgram` 为瞬态；下一步查未绑定纹理槽与 depth-array 比较采样绑定。
 
-**Next goal:** 安静窗口跑 `?limit=360000&exp=23` 复核 `[d40x] 2 -> 6`、`[wd] st=12 d40=6` 与 `non-black`；如仍黑，转向未绑定纹理槽与 depth-array 比较采样绑定。
+**Next goal:** 未绑定纹理槽（`stage1 old=3/4`）与 `texture_depth_2d_array` 比较采样的真实绑定；必要时加 canvas 像素探针区分“未呈现”与“内容黑”。
 
-**Evidence:** `/tmp/c3sweep.log`（noProgram=274、`stages(...noc)`、2 条 compile failed）、`/tmp/c3wgf3.log`（compile failed=0、npdiag 干净）、`/tmp/c3pixel600.log`（600 s、stage 11、d40=2、compile 0、0.0%）、`/tmp/shdump5.json`、`/tmp/ext-winners.json`、`/tmp/ext-inv`。
+**Evidence:** `/tmp/c3sweep.log`、`/tmp/c3wgf3.log`（compile failed=0、npdiag 干净）、`/tmp/c3final.log`（420 s、stage 12、d40 2→6、0.0%）、`/tmp/shdump5.json`、`/tmp/ext-winners.json`、`/tmp/ext-inv`。
 
 ---
 

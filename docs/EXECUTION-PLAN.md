@@ -587,7 +587,9 @@
   - 仍未解决（已验证现象）：最新一轮 `noProgram` 的 `noc` program 两个 key **都在 manifest 中但从未编译**；`shader-cache: miss` 与 dump 只含 cs，说明这些 graphics key 是 miss 但 `dumpMissedShader` 的地址/长度边界检查失败而未落盘、也未入队 → 下一轮需加 `shaderSeen`/`shaderQueue` 状态诊断。
   - 2 个新 vs 变体的 WGSL 被 Tint 拒绝：`textureSample* must only be called from uniform control flow`。**已修复（2026-11-27）**：按 `tools/shader/fix_wgsl.py` 的既有规则改写（`textureSample`→`textureSampleLevel(...,0f)`、`textureSampleCompare`→`textureSampleCompareLevel`；vertex stage 无导数，level 0 等价）。复跑 `compile failed=0`、`npdiag: no program is missing a pipeline`；改动在 `build/shader-cache`（游戏派生，不入库），工具已入库。
   - 6 个 cs 仍为全零 code（`[sk] unresolved data=0x1b200`；mempool `a+data` 无 SBF magic）；O_BUFFER-relative 回退实测无效，已回退，不作为修复保留。
-  - 复跑环境：2026-11-27 02:22 的 600 s 轮（负载 18–32，StorageManagement + Dart LS）到达 **stage 11** 但 `d40` 停在 2、未到 6/12，`compile failed=0`、npdiag 干净、`non-black 0.0%`；安静轮的 360 s 曾到 stage 12→0。**标题像素复核仍需安静窗口**（URL `?limit=360000&exp=23`，观察 `[d40x] 2 -> 6`、`[wd] st=12 d40=6`、`non-black`）。
+  - 复跑环境：2026-11-27 02:22 的 600 s 轮（负载 18–32）到达 stage 11 但 `d40` 停在 2；**2026-11-27 02:35 的 420 s 轮（负载 12–26）到达 stage 12、`[d40x] 2 -> 6`、`[wd] st=12 d40=6`**，`compile failed=0`、`textureSkips=0`、draws 82454，但 `non-black` 仍 **0.0%**。
+  - 剩余 `noProgram`（约 290）为**瞬态**：`noProgram prog=…` 每轮指向不同 program，120 s 的 npdiag 报告“no program is missing a pipeline”；即 draw 在对应 key/pipeline 就绪前被跳过，随后可渲染，不是永久缺口。
+  - 标题黑屏的下一组怀疑点：未绑定纹理槽（`stage1 old=3/4`，packet 只绑 2 张）、`texture_depth_2d_array` 比较采样绑定（目前仅 dummy）、以及 uniform/纹理内容是否为零。
 
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。
