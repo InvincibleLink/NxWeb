@@ -78,6 +78,13 @@ export function formatBinding(format) {
     case 0x10: return { kind: 'copy', wgsl: 'rg8sint' };
     case 0x11: return { kind: 'copy', wgsl: 'rg16float' };
     case 0x16: return { kind: 'copy', wgsl: 'rg32float' };
+    /* Sampled depth textures (shadow maps). WebGPU cannot bind depth formats as
+       texture_2d<f32>, and r32float is not filterable, so expose both as
+       r16float: D16 is a natural unorm16 -> half conversion, D32 is rounded to
+       half (enough for shadow comparisons, the only consumer here). Render
+       targets keep using depthFormat() below. */
+    case 0x32: return { kind: 'r16', wgsl: 'r16float' };     /* depth16unorm */
+    case 0x34: return { kind: 'f32r16', wgsl: 'r16float' };  /* depth32float */
     case 0x2e: return { kind: 'copy', wgsl: 'rgba32float' };
     case 0x2f: return { kind: 'copy', wgsl: 'rgba32uint' };
     case 0x30: return { kind: 'copy', wgsl: 'rgba32sint' };
@@ -379,6 +386,14 @@ function convertRow(kind, src, srcOff, w, dst, dstOff, littleEndian) {
       }
       return w * 2;
     }
+    case 'f32r16': {
+      const out = new DataView(dst.buffer, dst.byteOffset, dst.byteLength);
+      for (let i = 0; i < w; i++) {
+        const v = dv.getFloat32(srcOff + i * 4, littleEndian);
+        out.setUint16(dstOff + i * 2, f16bits(v), littleEndian);
+      }
+      return w * 2;
+    }
     default:
       return 0;
   }
@@ -430,8 +445,9 @@ export function decodeTexture(desc, layout, heap, hostBase) {
     /* Compressed textures need 256-aligned rows for writeTexture. */
     const pitch = fb.block ? Math.ceil(g.rowBytes / 256) * 256 : g.rowBytes;
     const texels = g.rowBytes / bytesPerTexel;
-    const outRow = (fb.kind === 'raw' || fb.kind === 'copy' || fb.kind === 'rgba16f' ||
-                    fb.kind === 'r16') ? pitch : texels * 4;
+    const outRow = (fb.kind === 'raw' || fb.kind === 'copy' || fb.kind === 'rgba16f') ? pitch
+                 : (fb.kind === 'r16' || fb.kind === 'f32r16') ? texels * 2
+                 : texels * 4;
     const planes = [];
     /* A 3D level is one contiguous plane of `slices` slices; array layers are
        independent planes uploaded at their own array index. */

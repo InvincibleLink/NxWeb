@@ -5,6 +5,26 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — 深度纹理采样与完整变体实验
+
+**Date:** 2026-11-27
+**Goal:** 消除重放侧深度纹理采样缺口，判断标题黑屏的下一层阻塞。
+
+**Completed:**
+- [x] `formatBinding` 支持采样深度纹理：0x32→r16float（unorm16→half）、0x34→r16float（f32→half）；深度附件路径不变。
+- [x] 验证：`r3+r4` 2 passed；360 s `?exp=23` 到达 stage 12→0，`textureSkips` **8666→0**，`textures` 10，`draws` 61971，无 bind/pipeline/upload 错误。
+- [x] 记录失败变体的完整变体翻译实验（17/40 可映射到 inventory 完整变体；高负载轮收益未证实）。
+
+**Not completed:**
+- [ ] 标题仍黑（`non-black 0.0%`）；`noProgram=216` 与未绑定纹理槽。
+- [ ] 23 个无 inventory 前缀对应的失败变体。
+
+**Next goal:** 解决 `noProgram` 与未绑定槽；安静环境下 stage 12 截图。
+
+**Evidence:** `/tmp/c3depth.log`（textureSkips=0、stage 12、non-black 0.0%）、`/tmp/gate-depth.log`、`/tmp/c3depth2.log`（完整变体实验）。
+
+---
+
 ## C3/C2 — 标题黑屏的下游缺口与缺失 shader 变体抓取
 
 **Date:** 2026-11-26

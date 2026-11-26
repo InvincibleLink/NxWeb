@@ -570,6 +570,13 @@
   - 复跑（600 s，`/tmp/c2dump.log`）：已到达阶段的 manifest `misses=0`（此前同阶段的 82 miss 消失），无 `noProgram`/跳过；但该轮在系统高负载（TOTK 进程 245%、load≈15）下只到 **stage 11**，未及 stage 12，标题像素验证待安静环境重跑。
   - 注意：manifest/译文是游戏派生数据，只写 `build/shader-cache`（gitignore），不入库；入库的是抓取/转换代码。
 
+- **深度纹理采样支持（2026-11-27，已验证）**：
+  - `formatBinding` 将采样用的 `0x32 depth16unorm` 映射为 `r16`→`r16float`、`0x34 depth32float` 映射为新增 `f32r16`→`r16float`（`r32float` 不可过滤，`r16float` 可过滤且对阴影比较足够）；深度附件路径仍走 `depthFormat()`，不受影响。
+  - 验证（360 s，`?limit=360000&exp=23`，`/tmp/c3depth.log`）：门禁 `r3+r4` 2 passed；重放 `textureSkips` **8666→0**、`textures` 5→10、`draws` 61971、stage 12→0，无 bind group/pipeline/upload 错误，`rtFail=1(fmt0x49)` 与本次无关。仍黑屏（`non-black 0.0%`）。
+  - 剩余：`noProgram=216`（40 个变体缺译）与 `stage1 old3/4` 未绑定槽。
+
+- **完整变体翻译实验（2026-11-27，收益未证实）**：40 个失败变体中，17 个的 code 是某 inventory 项 code 的前缀；用该 inventory 项的 control+完整 code、以 guest key 命名翻译（manifest 10017→10034）。在高负载轮（只到 stage 11）测得 `noProgram=287`、标题像素未变，收益未证实；23 个无 inventory 前缀对应，需更大窗口的运行时抓取或翻译器支持。
+
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。
   - 这些 hack（位于 `overrides.c`，由 `nx_experiments_on` 控制）会：清 `scene+0x8c9`、把舞台状态 4..9 强行 +1、把 `d800+0x40` 从 3 写成 6、把 tile gate 写成 0x400。
