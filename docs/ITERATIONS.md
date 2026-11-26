@@ -5,6 +5,26 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — 混合状态捕获与回放
+
+**Date:** 2026-11-27
+**Goal:** 让重放复现 guest 的 alpha 混合，判断黑色淡入/覆盖层是否为标题黑屏原因。
+
+**Completed:**
+- [x] 定位绑定 API：`nvnCommandBufferBindColorState`/`BindBlendState`（此前 `classify()` 的 `Bind` 将其当 no-op）；颜色字 `0x83ff`（8 目标 blendEnable），blend 字 `0x4860a1828`（SRC_ALPHA / ONE_MINUS_SRC_ALPHA / ADD，枚举来自参考 `nvn_mtl.m`）。
+- [x] 实现：C 侧 per-CB 捕获 + draw packet 新字段（偏移导出）；worker 解析；replay `blendFor()` 逐目标映射 WebGPU blend 并纳入 pipeline 签名。
+- [x] 验证：门禁 2 passed；600 s 轮 stage 12→0、draws 160254、textureSkips=0，0 pipeline/bind/compile 错误。
+
+**Not completed:**
+- [ ] `non-black` 仍 0.0%。下一假设：呈现目标选错——replay 只 blit/探测最后一个渲染目标组；应改为 blit guest 实际 present 的交换链纹理（id 512/513）。
+- [ ] UI 四边形首个 UB 48 B 全零（`[drawd]`），需确认其为黑色覆盖层还是无效槽。
+
+**Next goal:** 跟踪 present 的交换链纹理并改为 blit 该目标；复核标题像素。
+
+**Evidence:** `/tmp/c3mix600.log`（stage 12、d40 2→6、0.0%、0 错误）、`/tmp/c3blend2.log`（`[bl]` 状态字）、`/tmp/nxweb-mix600.png`。
+
+---
+
 ## C2/C3 — shader ring 顺序、pipeline 兜底与剩余变体
 
 **Date:** 2026-11-27

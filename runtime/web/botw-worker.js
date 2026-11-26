@@ -450,6 +450,7 @@ const NVN_DRAW_SIZE = 1784;
 const NVN_DRAW_SAMPLE_MAX = 32;
 let drawSeen = 0;
 let drawLayout = null;
+let nvnColorOff = 0, nvnBlendOff = 0;   /* packet offsets of the blend state */
 const drawStats = { total: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
                     withUb: 0, withTex: 0, withColor: 0, withDepth: 0 };
 let drawSamples = [];
@@ -470,6 +471,10 @@ function scanDraws() {
   const slots = Number(nxModule._nx_nvn_draw_slots()) >>> 0;
   drawLayout = { size, slots, addr: !!addr };
   if (!total || !addr || !slots || size < NVN_DRAW_SIZE) return;
+  if (!nvnColorOff && typeof nxModule._nx_nvn_draw_color_state_off === 'function') {
+    nvnColorOff = Number(nxModule._nx_nvn_draw_color_state_off()) >>> 0;
+    nvnBlendOff = Number(nxModule._nx_nvn_draw_blend_state_off()) >>> 0;
+  }
   if (total - drawSeen > slots) drawSeen = total - slots;      /* host fell behind */
   const dv = new DataView(heap.buffer);
   const at = addr;                                            /* heap address of slot 0 */
@@ -531,6 +536,10 @@ function scanDraws() {
     for (let k = 0; k < 4; k++) pkt.vp.push(dv.getFloat32(p + 1744 + k * 4, true));
     for (let k = 0; k < 2; k++) pkt.dr.push(dv.getFloat32(p + 1760 + k * 4, true));
     for (let k = 0; k < 4; k++) pkt.sc.push(dv.getInt32(p + 1768 + k * 4, true));
+    pkt.colorState = (nvnColorOff && size >= nvnColorOff + 4)
+      ? dv.getUint32(p + nvnColorOff, true) : 0;
+    pkt.blendState = (nvnBlendOff && size >= nvnBlendOff + 8)
+      ? u64(p + nvnBlendOff) : 0;
     if (dv.getUint32(p, true) !== seq) continue;              /* overwritten mid-read */
     drawSeen = i + 1;
     drawStats.total++;

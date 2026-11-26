@@ -283,6 +283,11 @@ typedef struct {
   uint32_t ncolor;
   float vp[4], dr[2];
   int32_t sc[4];
+  /* Bound through nvnCommandBufferBindColorState/BindBlendState; the guest
+     enables standard SRC_ALPHA/ONE_MINUS_SRC_ALPHA blending for the UI/title
+     passes, which the replay must reproduce per target. */
+  uint32_t color_state;
+  uint64_t blend_state;
 } NvnCbState;
 static NvnCbState g_cbs[NVN_CB_SLOTS];
 static unsigned g_cb_used;
@@ -317,6 +322,8 @@ typedef struct {
   uint32_t texsnap[NVN_STAGES][NVN_TEX_PER_STAGE];
   uint32_t rtsnap[NVN_RT_COLOR], depthsnap;
   uint32_t frame;                                    /* guest presents so far */
+  uint32_t color_state;                              /* NVNcolorState word */
+  uint64_t blend_state;                              /* NVNblendState word */
 } NvnDrawPacket;
 static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
 static volatile uint32_t g_draw_seq;
@@ -347,6 +354,8 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   memcpy(d->vp, s->vp, sizeof d->vp);
   memcpy(d->dr, s->dr, sizeof d->dr);
   memcpy(d->sc, s->sc, sizeof d->sc);
+  d->color_state = s->color_state;
+  d->blend_state = s->blend_state;
   __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
 }
 /* The guest's latest clear colour and the swapchain cursor. The queue executes
@@ -618,6 +627,27 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
   uint64_t a4 = c->x[4], a5 = c->x[5], a6 = c->x[6], a7 = c->x[7];
 
+  if (name_is(n, "nvnCommandBufferBindBlendState") ||
+      name_is(n, "nvnCommandBufferBindColorState") ||
+      name_is(n, "nvnCommandBufferSetBlendState") ||
+      name_is(n, "nvnCommandBufferSetColorState")) {
+    /* Capture the per-command-buffer blend/color state so the replay can
+       reproduce alpha blending.  The engine binds it through
+       BindColorState/BindBlendState (K_VOID would drop it). */
+    static unsigned bln;
+    uint64_t st = a1;
+    uint32_t cw = (st && st + 4 <= nx_mem_size) ? nx_ld32(c, st) : 0;
+    uint64_t bw = (st && st + 8 <= nx_mem_size) ? nx_ld64(c, st) : 0;
+    NvnCbState *cs = cb_state(a0);
+    if (name_is(n, "nvnCommandBufferBindBlendState") ||
+        name_is(n, "nvnCommandBufferSetBlendState")) cs->blend_state = bw;
+    else cs->color_state = cw;
+    if (bln++ < 8)
+      fprintf(stderr, "[bl] %s state=%#llx color=%#x blend=%#llx st=%u\n", n,
+              (unsigned long long)st, cw, (unsigned long long)bw,
+              (unsigned)nx_ld32(c, 0x3c9f420ull));
+    c->x[0] = 0; return 1;
+  }
   if (name_is(n, "nvnCommandBufferEndRecording")) {
     c->x[0] = NVN_CMD_HANDLE_BASE + ++g_cmd_serial;
     return 1;
@@ -1696,6 +1726,8 @@ __attribute__((used)) uint32_t nx_nvn_draw_count(void) {
 __attribute__((used)) uint32_t nx_nvn_draw_addr(void) { return (uint32_t)(uintptr_t)g_draws; }
 __attribute__((used)) uint32_t nx_nvn_draw_size(void) { return (uint32_t)sizeof(NvnDrawPacket); }
 __attribute__((used)) uint32_t nx_nvn_draw_slots(void) { return NVN_DRAW_SLOTS; }
+__attribute__((used)) uint32_t nx_nvn_draw_color_state_off(void) { return (uint32_t)offsetof(NvnDrawPacket, color_state); }
+__attribute__((used)) uint32_t nx_nvn_draw_blend_state_off(void) { return (uint32_t)offsetof(NvnDrawPacket, blend_state); }
 
 /* Stage-loader state the host uses to pace the replay: while the guest is
    still loading, replaying every draw competes with its loader threads. */

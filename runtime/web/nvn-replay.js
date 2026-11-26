@@ -34,6 +34,20 @@ const TOPOLOGY = {
   4: 'triangle-list', 5: 'triangle-strip',
 };
 
+/* NVN blend enums (nvn_mtl.m's bfac/bop; the NVN headers use the same
+   numbering): 1 zero, 2 one, 3 src, 4 1-src, 5 src-alpha, 6 1-src-alpha,
+   7 dst-alpha, 8 1-dst-alpha, 9 dst, 10 1-dst, 11 src-alpha-saturate,
+   0x61..0x64 constant color/alpha.  Equations: 1 add, 2 sub, 3 rsub,
+   4 min, 5 max. */
+const NVN_BLEND = {
+  1: 'zero', 2: 'one', 3: 'src', 4: 'one-minus-src',
+  5: 'src-alpha', 6: 'one-minus-src-alpha', 7: 'dst-alpha', 8: 'one-minus-dst-alpha',
+  9: 'dst', 10: 'one-minus-dst', 11: 'src-alpha-saturated',
+  0x61: 'constant', 0x62: 'one-minus-constant',
+  0x63: 'constant', 0x64: 'one-minus-constant',
+};
+const NVN_BLEND_OP = { 1: 'add', 2: 'subtract', 3: 'reverse-subtract', 4: 'min', 5: 'max' };
+
 const INDEX_BYTES = [1, 2, 4];
 
 function align4(n) { return (n + 3) & ~3; }
@@ -194,6 +208,18 @@ export class NvnReplayer {
       return null;
     }
     try {
+      /* Bounded diagnosis: is the guest storage (or the decode) all zero?
+         Sampling every 17th byte is enough to tell a black texture apart. */
+      if ((this.texLogged || 0) < 12) {
+        this.texLogged = (this.texLogged || 0) + 1;
+        let nz = 0, tot = 0;
+        for (const lvl of decoded.levels)
+          for (const plane of lvl.planes)
+            for (let i = 0; i < plane.length; i += 17) { tot++; if (plane[i]) nz++; }
+        this.push('[texd] fmt=0x' + desc.format.toString(16) + ' ' + desc.width + 'x' +
+                  desc.height + ' guest=' + (desc.guest >>> 0).toString(16) +
+                  ' nz=' + (tot ? (100 * nz / tot).toFixed(1) : '?') + '%');
+      }
       const tex = uploadTexture(device, decoded);
       const v = desc.view || {};
       let baseMipLevel = Math.max(0, Math.min(v.baseLevel || 0, decoded.mipLevelCount - 1));
@@ -599,6 +625,21 @@ export class NvnReplayer {
     return s;
   }
 
+  /* Blend state bound through nvnCommandBufferBindColorState/BindBlendState.
+     `en` is a per-target enable mask; the factors/equations are shared. */
+  blendFor(pkt) {
+    const en = (pkt.colorState >>> 0) & 0xff;
+    if (!en || !pkt.blendState) return null;
+    const b = Number(pkt.blendState);
+    const bit = (off, mask) => Math.floor(b / Math.pow(2, off)) & mask;
+    const src = NVN_BLEND[bit(3, 0x7f)], dst = NVN_BLEND[bit(10, 0x7f)];
+    const srcA = NVN_BLEND[bit(17, 0x7f)], dstA = NVN_BLEND[bit(24, 0x7f)];
+    const op = NVN_BLEND_OP[bit(31, 7)] || 'add';
+    const opA = NVN_BLEND_OP[bit(34, 7)] || 'add';
+    if (!src || !dst || !srcA || !dstA) return null;
+    return { en, src, dst, srcA, dstA, op, opA };
+  }
+
   async pipelineFor(pkt, budget) {
     const base = this.pipelines.get(pkt.prog);
     if (!base || !base.pipeline) {
@@ -618,8 +659,14 @@ export class NvnReplayer {
     const tfmt = this.targetFormat(pkt);
     const dfmt = this.depthFormatFor(pkt);
     const sc = this.sampleCountFor(pkt);
+    const blend = this.blendFor(pkt);
+    const bkey = blend
+      ? (blend.en + ':' + blend.src + ':' + blend.dst + ':' + blend.srcA + ':' +
+         blend.dstA + ':' + blend.op + ':' + blend.opA)
+      : '-';
+    const colorCount = Math.max(1, Math.min(((pkt.rtsnap || []).filter((x) => x)).length || 1, 8));
     const sig = this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-') +
-                '|s' + sc;
+                '|s' + sc + '|b' + bkey + '|c' + colorCount;
     let cached = this.pipeCache.get(sig);
     if (!cached) {
       if (budget && budget.left <= 0) { this.skip('pipelineBudget'); return null; }
@@ -630,7 +677,8 @@ export class NvnReplayer {
           { code: vsCode.code, label: 'vs:' + base.vs.slice(0, 8) },
           { code: psCode.code, label: 'ps:' + base.ps.slice(0, 8) },
           { format: tfmt, topology, vertexBuffers: buffers, sampleCount: sc,
-            depth: dfmt ? { format: dfmt, compare: 'less', write: true } : undefined });
+            depth: dfmt ? { format: dfmt, compare: 'less', write: true } : undefined,
+            colorCount, blend });
         cached = { pipeline: r.pipeline, shift: r.shift, vsBindings: r.vsBindings,
                    psBindings: r.psBindings, vs: base.vs, ps: base.ps };
         this.pipeCache.set(sig, cached);
@@ -974,6 +1022,26 @@ export class NvnReplayer {
      are linear, exactly what writeTexture wants, so no swizzle is needed. */
   /* One draw inside an already-open pass. */
   drawPacket(pass, { p, pipe }, device, cache, gpu, target) {
+    /* One-shot: dump the per-frame UI/loading quad's guest buffers to see
+       whether its geometry and uniforms are degenerate. */
+    if (!this.drawDumped && (p.prog >>> 0) === 0x9892a128) {
+      this.drawDumped = 1;
+      const heap = this.getModule().HEAPU8;
+      const hex = (host, len) => {
+        if (host < 0) return '-';
+        let s = '';
+        for (let i = 0; i < len && host + i < heap.length; i++)
+          s += (heap[host + i] < 16 ? '0' : '') + heap[host + i].toString(16);
+        return s;
+      };
+      const vb0 = p.vb[0] ? this.hostOffset(p.vb[0].addr) : -1;
+      const idx = this.hostOffset(p.indexAddr);
+      const ub0 = p.ub[0] ? this.hostOffset(p.ub[0].addr) : -1;
+      this.push('[drawd] prog=0x9892a128 count=' + p.count + ' indexed=' + !!p.indexed +
+                ' vbN=' + p.vb.length + ' ubN=' + p.ub.length + ' texN=' + (p.tex || []).length +
+                ' vb0=' + hex(vb0, 32) + ' idx=' + hex(idx, 16) + ' ub0=' + hex(ub0, 48) +
+                ' vp=' + JSON.stringify(p.vp) + ' sc=' + JSON.stringify(p.sc));
+    }
     const bg = this.bindGroup(device, pipe, p, cache);
     if (!bg) return;
     const heap = this.getModule().HEAPU8;

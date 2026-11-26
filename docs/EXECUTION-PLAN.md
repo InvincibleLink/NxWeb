@@ -591,6 +591,14 @@
   - 剩余 `noProgram`（约 290）为**瞬态**：`noProgram prog=…` 每轮指向不同 program，120 s 的 npdiag 报告“no program is missing a pipeline”；即 draw 在对应 key/pipeline 就绪前被跳过，随后可渲染，不是永久缺口。
   - 标题黑屏的下一组怀疑点：未绑定纹理槽（`stage1 old=3/4`，packet 只绑 2 张）、`texture_depth_2d_array` 比较采样绑定（目前仅 dummy）、以及 uniform/纹理内容是否为零。
 
+- **混合状态捕获与回放（2026-11-27，已实现）**：
+  - 引擎通过 `nvnCommandBufferBindColorState`/`BindBlendState` 绑定混合（此前被 `classify()` 的 `Bind`→`K_VOID` 丢弃）。实测目标颜色状态字 `0x83ff`（8 个目标 blendEnable 全开），blend 字 `0x4860a1828`：src=5 `SRC_ALPHA`、dst=6 `ONE_MINUS_SRC_ALPHA`、eq=1 `ADD`（枚举取自参考 `nvn_mtl.m` 的 `bfac`/`bop`；默认 2=`ONE`/1=`ZERO`）。
+  - 实现：C 侧每 CB 保存 color/blend 字并写入 draw packet（新字段，偏移经 `_nx_nvn_draw_color_state_off`/`_nx_nvn_draw_blend_state_off` 导出）；worker 解析；replay 的 `blendFor()` 逐目标映射为 WebGPU `GPUBlendState`，`colorCount/blend` 纳入 pipeline 签名。
+  - 验证：门禁 2 passed；600 s 轮（stage 12→0、draws 160254、`textureSkips=0`）无 pipeline/bind/compile 错误；`non-black` 仍 **0.0%**。
+  - **待验证假设（下一入口）**：黑屏可能不是“未混合”，而是**呈现目标选错**——replay 只 blit/探测每帧最后一个渲染目标组（`frameTarget = t0` 覆盖），若标题画在更早目标、最后一个组是黑色后处理/UI 目标，画布与 `non-black` 探针都只会看到黑色。下一步应跟踪 guest 实际 present 的交换链纹理（窗口纹理 id 512/513）并 blit 它，而不是“最后一个目标”。
+  - 辅助诊断（已随本轮提交）：`[texd]`（上传纹理非零比例；标题 0x3d 纹理 5.6% 非零、多处目标 0.0%）、`[drawd]`（UI 四边形顶点/索引正常，但首个 UB 48 B 全零）。
+
+
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。
   - 这些 hack（位于 `overrides.c`，由 `nx_experiments_on` 控制）会：清 `scene+0x8c9`、把舞台状态 4..9 强行 +1、把 `d800+0x40` 从 3 写成 6、把 tile gate 写成 0x400。

@@ -171,10 +171,24 @@ export async function createPipeline(device, vs, ps, state = {}) {
     vertexBuffers = vl ? [{ arrayStride: vl.stride, stepMode: 'vertex', attributes: vl.attributes }] : [];
   }
 
+  const ncol = Math.max(1, Math.min(state.colorCount || 1, 8));
+  const bl = state.blend;
+  const targets = [];
+  for (let i = 0; i < ncol; i++) {
+    const t = { format };
+    if (bl && (bl.en & (1 << i))) {
+      t.blend = {
+        color: { srcFactor: bl.src, dstFactor: bl.dst, operation: bl.op },
+        alpha: { srcFactor: bl.srcA, dstFactor: bl.dstA, operation: bl.opA },
+      };
+    }
+    targets.push(t);
+  }
+
   const descriptor = {
     layout,
     vertex: { module: vsModule, entryPoint: 'main', buffers: vertexBuffers },
-    fragment: { module: psModule, entryPoint: 'main', targets: [{ format }] },
+    fragment: { module: psModule, entryPoint: 'main', targets },
     primitive: { topology: state.topology || 'triangle-list', cullMode: state.cullMode || 'none' },
     multisample: { count: state.sampleCount || 1 },
   };
