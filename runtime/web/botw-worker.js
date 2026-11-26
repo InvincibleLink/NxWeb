@@ -227,6 +227,41 @@ function readKeyHex(heap, off) {
   return s;
 }
 
+/* C2 gap capture: a shader key absent from the manifest has no WGSL variant.
+   The shader ring still carries the guest control/code addresses, so copy the
+   bytes out (to the page, then /tmp) for the offline translator. */
+function guestHostOffset(va) {
+  if (!nxModule || typeof nxModule._nx_nvn_g2p !== 'function') return -1;
+  const lo = va >>> 0, hi = Math.floor(va / 4294967296);
+  const off = Number(nxModule._nx_nvn_g2p(lo, hi)) >>> 0;
+  if (off === 0xffffffff) return -1;
+  return (Number(nxModule._nx_nvn_mem_addr()) + off) >>> 0;
+}
+
+function bytesB64(heap, off, len) {
+  let s = '';
+  const CH = 0x8000;
+  for (let i = 0; i < len; i += CH) {
+    const sub = heap.subarray(off + i, off + Math.min(len, i + CH));
+    s += String.fromCharCode.apply(null, sub);
+  }
+  return btoa(s);
+}
+
+function dumpMissedShader(key, stage, control, code) {
+  if (!nxModule || !nxModule.HEAPU8) return;
+  const heap = nxModule.HEAPU8;
+  const ch = guestHostOffset(control), dh = guestHostOffset(code);
+  if (ch < 0 || ch + 0x720 > heap.length || dh < 0) return;
+  const rd = (o) => (heap[o] | (heap[o + 1] << 8) | (heap[o + 2] << 16) | (heap[o + 3] << 24)) >>> 0;
+  const size = rd(ch + 0x20);
+  const keyLen = (size >= 0x7cc && size < 0x880) ? size : 0x880;
+  const len = rd(ch + 0x704);
+  if (!len || len > (16 << 20) || ch + keyLen > heap.length || dh + len > heap.length) return;
+  post('shader_dump', { key, stage, control: bytesB64(heap, ch, keyLen),
+                        code: bytesB64(heap, dh, len) });
+}
+
 function noteShaderKey(key, stage, prog, control, code) {
   const stageName = STAGE_NAMES[stage] || ('stage' + stage);
   /* The same shader key is shared by many programs, so the program's stage
@@ -256,6 +291,7 @@ function noteShaderKey(key, stage, prog, control, code) {
     shaderStats.misses++;
     if (shaderStats.misses <= 8)
       push('shader-cache: miss ' + rec.stageName + ' ' + key.slice(0, 16));
+    dumpMissedShader(key, rec.stageName, control, code);
     return;
   }
   shaderStats.hits++;

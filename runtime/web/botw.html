@@ -86,6 +86,11 @@ worker.onmessage = (e) => {
       if (!nxm[key] && m.s.includes(needle)) nxm[key] = true;
     return;
   }
+  if (m.type === 'shader_dump') {
+    const a = window.__nxShaderDump || (window.__nxShaderDump = []);
+    if (a.length < 512) a.push(m);       /* bounded: misses only, ~2 KB each */
+    return;
+  }
   if (m.type === 'done') {
     window.__botw = { rc: m.rc, status: m.status, error: m.error, logs: m.logs || logs,
                       frames: m.frames, waits: m.waits, shaders: m.shaders };

@@ -554,6 +554,21 @@
   - 验证（240 s，`?limit=240000&exp=23`，`/tmp/c3nullfix.log`）：门禁 `r3+r4` 2 passed；`[nx0]` 记录 `pc=0x24f92d0 v=0x80000000` / `pc=0x24f9334 v=0`（tid=1/6），`[wd] nx0` 单调增长（290→688）；stage 由 **12→13→0（新序列）**，`draws` 从冻结的 25240 恢复到 **47274+**、presents/clears 同步增长；guest 开始读 `save:/option.sav`、`save:/0/game_data.sav`、`save:/0/caption.sav`（存档探测，属新阶段行为）；无 unlifted/ABORT/fault，无 `[stall12]`。
   - 仍为黑屏（已验证）：重放侧 `target 1280x720 non-black 0.0% max 0`（至 frame 7323），新增两条缺口：`nvn-replay: unsupported texture format 0x32` 与 `no texture bound for texture_2d<f32> stage=1 ord=2 old=3`。这是 C3 的下一组待修项（纹理格式解码 + 绑定表）。
 
+- **C3 后续：标题仍黑的三类缺口（2026-11-26，已验证）**：
+  - 重放统计（240 s，`?exp=23`，`/tmp/c3replay.log`、`/tmp/c3replay2.log`）：stage 12 后每帧约 5.6 个 6 索引全屏四边形，`last` draw 为 `prog` 0x9892…/0x9898…（无纹理）；
+    `texUploaded=7`、`texSkip` 1496–2481、`texUnbound` 1231–1682。
+  - 纹理跳过**全部是深度格式**：`fmtSkip={"50":806,"52":690}`（十进制 → 0x32 depth16unorm / 0x34 depth32float，阴影/深度图被当采样纹理，`formatBinding` 无对应）。
+  - 未绑定样本：`stage=1 ord=2 old=3`；plan 的 stage1 纹理 `old=1..4` 共 4 张，packet 的 tex 只有 `1:0`、`1:1` 两槽（另有 stage0 高索引槽）。引擎只绑定 2 张，或绑定/序数映射仍缺。
+  - 程序缺口：manifest `misses=82`（vs/ps）→ `noProgram` 跳过 311 次 draw；`compileFailed/pipelineFailed=0`（不是编译失败，是变体不在 manifest）。
+  - 结论：黑屏不是单一渲染 bug，而是 (a) 82 个 shader 变体缺失 → 标题 draw 被跳过；(b) 深度纹理采样未实现；(c) 部分纹理槽未绑定。按该顺序推进。
+
+- **C2 缺失变体运行时抓取与离线翻译（2026-11-26，已验证）**：
+  - shader ring（`nvnProgramSetShadersExt`，每槽 64 B）已带 `control`/`code` 地址；`botw-worker.js` 在 manifest miss 时读取 `control[:key_len]` 与 `code[:len]`，经 `postMessage` 交页面 `window.__nxShaderDump`，测试落盘 `/tmp/shdump.json`（82 条，control≈2 KB/条）。
+  - 离线：由 dump 生成临时 inventory（`inventory.json` + `shaders.bin`）→ `tools/shader/translate_wgsl.py --keys ...` → `build/shader-cache`（manifest **9975→10017**）。
+  - 结果：**42/82 翻译成功**；40 失败（`totk_xlate` 抛 `ArgumentOutOfRangeException`，待查控制块/特性）。已翻译键含标题路径（如 `7133fd77…`、`3d18ad12…`）。
+  - 复跑（600 s，`/tmp/c2dump.log`）：已到达阶段的 manifest `misses=0`（此前同阶段的 82 miss 消失），无 `noProgram`/跳过；但该轮在系统高负载（TOTK 进程 245%、load≈15）下只到 **stage 11**，未及 stage 12，标题像素验证待安静环境重跑。
+  - 注意：manifest/译文是游戏派生数据，只写 `build/shader-cache`（gitignore），不入库；入库的是抓取/转换代码。
+
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。
   - 这些 hack（位于 `overrides.c`，由 `nx_experiments_on` 控制）会：清 `scene+0x8c9`、把舞台状态 4..9 强行 +1、把 `d800+0x40` 从 3 写成 6、把 tile gate 写成 0x400。

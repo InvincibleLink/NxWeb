@@ -5,6 +5,28 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3/C2 — 标题黑屏的下游缺口与缺失 shader 变体抓取
+
+**Date:** 2026-11-26
+**Goal:** 在 stage 12 帧线程解卡后，找出黑屏的直接原因并补齐缺失的 shader 变体。
+
+**Completed:**
+- [x] 重放统计：stage 12 后每帧约 5.6 个 6 索引四边形；`texSkip` 1496–2481 全为深度格式（0x32/0x34）；`texUnbound` 1231–1682（样本 `stage1 ord2 old3`）；`noProgram` 311（manifest `misses=82`）。
+- [x] 运行时抓取：worker 在 manifest miss 时读 shader ring 的 `control`/`code`，页面 `window.__nxShaderDump` → `/tmp/shdump.json`（82 条）。
+- [x] 离线翻译：临时 inventory → `tools/shader/translate_wgsl.py` → `build/shader-cache`（manifest 9975→10017）；42/82 成功，40 失败（`totk_xlate` 抛 `ArgumentOutOfRangeException`）。
+- [x] 复跑：已到阶段的 manifest `misses` 82→0，无 `noProgram` 跳过；黑屏未变（`non-black 0.0%`）。
+
+**Not completed:**
+- [ ] 40 个失败变体的翻译（translator 异常）。
+- [ ] 深度纹理（0x32/0x34）采样支持与未绑定纹理槽（stage1 old3/4）。
+- [ ] 安静环境下跑到 stage 12 的标题像素验证（本轮高负载只到 stage 11）。
+
+**Next goal:** 修 40 个失败变体 + 深度纹理采样；再跑 stage 12 截图。
+
+**Evidence:** `/tmp/c3replay2.log`（fmtSkip/texUnbound/reasons）、`/tmp/shdump.json`（82 条）、`/tmp/c2dump.log`（misses=0、stage 11、non-black 0.0%）、`/tmp/nxweb-c2-after.png`（黑屏）。
+
+---
+
 ## C3 — stage 12 帧线程空页锁活锁（已修复）
 
 **Date:** 2026-11-26
