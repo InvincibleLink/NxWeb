@@ -566,6 +566,7 @@
   - shader ring（`nvnProgramSetShadersExt`，每槽 64 B）已带 `control`/`code` 地址；`botw-worker.js` 在 manifest miss 时读取 `control[:key_len]` 与 `code[:len]`，经 `postMessage` 交页面 `window.__nxShaderDump`，测试落盘 `/tmp/shdump.json`（82 条，control≈2 KB/条）。
   - 离线：由 dump 生成临时 inventory（`inventory.json` + `shaders.bin`）→ `tools/shader/translate_wgsl.py --keys ...` → `build/shader-cache`（manifest **9975→10017**）。
   - 结果：**42/82 翻译成功**；40 失败（`totk_xlate` 抛 `ArgumentOutOfRangeException`，待查控制块/特性）。已翻译键含标题路径（如 `7133fd77…`、`3d18ad12…`）。
+  - 失败变体线索（2026-11-26，已验证）：以 `a0911ae2…` 为例，其 code（7680 B）是 inventory 项 `365a76a7…` 的 code（14848 B）的**精确前缀**，control 前 64 B 相同、但从 `0x6f8` 起有 13 字节差异（含 `size`/`len` 字段，`len`=7680 vs 14848）。失败集合为 vs 18 / ps 12 / cs 10，控制块长度大多 2001 B。推测：guest 使用了“截断变体”（control 声明更短的 code），translator 按控制块解析时越界；或 runtime 的 control/len 解析对该变体不匹配。下一轮需比对 guest 传入的 control 指针与 pool 内控制表条目。
   - 复跑（600 s，`/tmp/c2dump.log`）：已到达阶段的 manifest `misses=0`（此前同阶段的 82 miss 消失），无 `noProgram`/跳过；但该轮在系统高负载（TOTK 进程 245%、load≈15）下只到 **stage 11**，未及 stage 12，标题像素验证待安静环境重跑。
   - 注意：manifest/译文是游戏派生数据，只写 `build/shader-cache`（gitignore），不入库；入库的是抓取/转换代码。
 
