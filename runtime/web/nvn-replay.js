@@ -182,6 +182,13 @@ export class NvnReplayer {
     return desc.guest + ':' + desc.width + 'x' + desc.height + ':' + wgsl;
   }
 
+  /* Storage address -> first uploaded texture (see the present handler). */
+  presentedEntry(guest) {
+    const pfx = guest + ':';
+    for (const [k, e] of this.store) if (k.startsWith(pfx) && e.view) return e;
+    return null;
+  }
+
   textureFor(device, handle, serial) {
     const desc = this.textureDesc(handle, serial);
     if (!desc) { this.texSkipped++; return null; }
@@ -995,6 +1002,29 @@ export class NvnReplayer {
           lastTarget = frameTarget;
         }
         this.frames++;
+      }
+
+      /* Prefer the texture the guest actually presented over the last
+         render-target group seen in this batch (the latter can be a black
+         post-process/UI overlay while the title lives in an earlier target). */
+      {
+        const mod = this.getModule();
+        if (mod && typeof mod._nx_nvn_present_storage_lo === 'function') {
+          const lo = mod._nx_nvn_present_storage_lo() >>> 0;
+          const hi = (typeof mod._nx_nvn_present_storage_hi === 'function')
+            ? mod._nx_nvn_present_storage_hi() >>> 0 : 0;
+          const g = lo + hi * 4294967296;
+          if (g) {
+            const e = this.presentedEntry(g);
+            if (e && e.view) {
+              this.blitToCanvas(device, enc, gpu, e);
+              lastTarget = e;
+            } else if (this.presMiss !== g) {
+              this.presMiss = g;
+              this.push('[pres] no replayed texture for presented storage ' + g.toString(16));
+            }
+          }
+        }
       }
 
       if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);

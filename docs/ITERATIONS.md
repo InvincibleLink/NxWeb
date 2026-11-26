@@ -5,6 +5,26 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — 呈现纹理捕获（窗口交换链）
+
+**Date:** 2026-11-27
+**Goal:** 判断黑屏是否因为 replay blit 的目标与 guest 实际 present 的纹理不一致。
+
+**Completed:**
+- [x] `nvnWindowPresentTexture`/`nvnQueuePresentTexture` 解析窗口交换链纹理（`O_WINDOW` textures → `O_TEXTURE` storage/尺寸），导出 `nx_nvn_present_storage_{lo,hi}/w/h`；replay 按 storage 优先 blit 该纹理。
+- [x] 实测：两个交换链槽（`0x111cf020/0x111cf100`）都指向 storage `0x111cc0c0`、尺寸 0×0；replay 的 store 无此 storage（`[pres] no replayed texture ...`）⇒ present 的纹理不是 replay 渲染过的目标。
+- [x] 复跑 stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误。
+
+**Not completed:**
+- [ ] 对齐窗口纹理身份：registry（id 512/513）descriptor 的 guest storage/尺寸 vs `O_TEXTURE` 字段（i0/i1=0）；确认 guest 是直接渲染到窗口纹理还是经未捕获的拷贝路径。
+- [ ] `non-black` 仍 0.0%。
+
+**Next goal:** 打印 registry 中窗口纹理（id 512/513）的 descriptor 与 `rtsnap` serial 对应关系，修正窗口纹理 storage/尺寸或补齐拷贝路径。
+
+**Evidence:** `/tmp/c3pres.log`（`[pres]` storage、0.0%）、`/tmp/nxweb-pres.png`。
+
+---
+
 ## C3 — 混合状态捕获与回放
 
 **Date:** 2026-11-27

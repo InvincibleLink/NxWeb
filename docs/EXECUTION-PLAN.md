@@ -598,6 +598,12 @@
   - **待验证假设（下一入口）**：黑屏可能不是“未混合”，而是**呈现目标选错**——replay 只 blit/探测每帧最后一个渲染目标组（`frameTarget = t0` 覆盖），若标题画在更早目标、最后一个组是黑色后处理/UI 目标，画布与 `non-black` 探针都只会看到黑色。下一步应跟踪 guest 实际 present 的交换链纹理（窗口纹理 id 512/513）并 blit 它，而不是“最后一个目标”。
   - 辅助诊断（已随本轮提交）：`[texd]`（上传纹理非零比例；标题 0x3d 纹理 5.6% 非零、多处目标 0.0%）、`[drawd]`（UI 四边形顶点/索引正常，但首个 UB 48 B 全零）。
 
+- **呈现纹理捕获（2026-11-27，诊断已验证）**：实现 `nvnWindowPresentTexture`/`nvnQueuePresentTexture` 的窗口交换链解析（`O_WINDOW` 的 textures 数组 → `O_TEXTURE` 的 storage/尺寸，导出 `nx_nvn_present_storage_{lo,hi}`/`w`/`h`），replay 按 storage 查找对应纹理并优先 blit（无匹配则回退到最后一个目标组）。
+  - 实测（600 s，`/tmp/c3pres.log`）：两个交换链槽 `0x111cf020/0x111cf100` 都指向 storage **`0x111cc0c0`**、对象尺寸 **0×0**；replay 的 `store` 中**没有**该 storage —— 日志 `[pres] no replayed texture for presented storage 111cc0c0`。即 **guest present 的纹理不是 replay 渲染过的任何目标**。
+  - 推论（待验证）：窗口交换链纹理经注册表（id 512/513、fmt 0x3d）建模，但其 guest storage/尺寸与 `O_TEXTURE` 字段不一致（对象 i0/i1=0），或 guest 通过尚未捕获的路径（直接渲染到窗口纹理/拷贝）写入。下一步需对齐窗口纹理身份与 storage，并确认绘制包的 `rtsnap` 是否包含它；否则标题可能被写入一个 replay 从未看到的目标。
+  - 本轮其余验证：stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误；`non-black` 仍 0.0%。
+
+
 
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。

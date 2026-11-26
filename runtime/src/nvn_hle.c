@@ -362,6 +362,10 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
    synchronously on this host, so fences are complete as soon as the guest can
    wait on them, and every acquire hands back the next swapchain slot. */
 static float g_last_clear[4];
+/* Swapchain texture the guest last presented (see the Present handler); the
+   replay blits this texture instead of guessing from the last draw group. */
+static uint64_t g_present_storage;
+static uint32_t g_present_w, g_present_h;
 static uint64_t g_last_clear_mask;
 static int g_have_clear;
 static uint64_t g_sync_value = 1;
@@ -646,6 +650,33 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       fprintf(stderr, "[bl] %s state=%#llx color=%#x blend=%#llx st=%u\n", n,
               (unsigned long long)st, cw, (unsigned long long)bw,
               (unsigned)nx_ld32(c, 0x3c9f420ull));
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnWindowPresentTexture") || name_is(n, "nvnQueuePresentTexture")) {
+    /* (window, textureIndex) / (queue, window, textureIndex): record the
+       swapchain texture the guest presents so the replay can blit that
+       texture instead of the last render-target group. */
+    uint64_t win = name_is(n, "nvnWindowPresentTexture") ? a0 : a1;
+    uint64_t idx = name_is(n, "nvnWindowPresentTexture") ? a1 : a2;
+    NvnObj *w = nvn_obj(win, O_WINDOW, 0);
+    if (w && w->b && w->c && idx < w->b) {
+      uint64_t ap = w->c + idx * 8;
+      if (ap + 8 <= nx_mem_size) {
+        uint64_t tp = nx_ld64(c, ap);
+        NvnObj *t = tp ? nvn_obj(tp, O_TEXTURE, 0) : NULL;
+        if (t && t->a) {
+          g_present_storage = t->a;
+          g_present_w = (uint32_t)(t->i0 > 0 ? t->i0 : 0);
+          g_present_h = (uint32_t)(t->i1 > 0 ? t->i1 : 0);
+          static unsigned pn;
+          if (pn++ < 4)
+            fprintf(stderr, "[pres] win=%#llx idx=%llu tex=%#llx storage=%#llx %ux%u\n",
+                    (unsigned long long)win, (unsigned long long)idx,
+                    (unsigned long long)tp, (unsigned long long)t->a,
+                    g_present_w, g_present_h);
+        }
+      }
+    }
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnCommandBufferEndRecording")) {
@@ -1685,6 +1716,10 @@ __attribute__((used)) uint32_t nx_nvn_last_clear_mask(void) { return (uint32_t)g
    callbacks are captured (the guest builds the window against 1280x720). */
 __attribute__((used)) uint32_t nx_nvn_window_w(void) { return 1280; }
 __attribute__((used)) uint32_t nx_nvn_window_h(void) { return 720; }
+__attribute__((used)) uint32_t nx_nvn_present_storage_lo(void) { return (uint32_t)g_present_storage; }
+__attribute__((used)) uint32_t nx_nvn_present_storage_hi(void) { return (uint32_t)(g_present_storage >> 32); }
+__attribute__((used)) uint32_t nx_nvn_present_w(void) { return g_present_w; }
+__attribute__((used)) uint32_t nx_nvn_present_h(void) { return g_present_h; }
 
 /* Shader-set ring (see NvnShaderKey): total sets recorded, the ring address
    and its capacity, plus the guest arena so the worker can read both. */
