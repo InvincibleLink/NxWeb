@@ -314,6 +314,13 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
             nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)a, sz,
             (unsigned long long)v);
   }
+  if (c->pc == 0x2c4aed8ull && sz == 4) {
+    static unsigned wb;
+    uint32_t st_ = *(volatile uint32_t *)(nx_mem + 0x3c9f420ull);
+    if (st_ >= 3 && wb++ < 20)
+      fprintf(stderr, "[wb] task=%#llx v=%#x st=%u tid=%u\n",
+              (unsigned long long)(a - 0x40ull), (unsigned)(uint32_t)v, st_, nx_host_tid());
+  }
   if (sz == 4 && (uint32_t)v == 3 && a >= 0xd4 && a + 8 <= nx_mem_size) {
     uint64_t base = a - 0xd4;
     uint64_t vt = *(uint64_t *)(nx_mem + base);
