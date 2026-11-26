@@ -403,6 +403,7 @@ function sweepPipelines() {
 }
 
 let compileInFlight = 0;
+let npDiagDone = false;   /* one-shot: why is a program missing its pipeline? */
 function pumpShaderQueue() {
   if (!gpu) return;
   while (compileInFlight < 16 && shaderQueue.length) {
@@ -835,6 +836,27 @@ try {
     const status = m.UTF8ToString(m._nx_status());
     const elapsed = Date.now() - started;
     if (running) sweepPipelines();
+    if (running && elapsed > 120000 && !npDiagDone) {
+      npDiagDone = true;
+      const man = shaderManifest && shaderManifest.shaders;
+      let n = 0;
+      for (const [prog, p] of shaderPrograms) {
+        if (programPipelines.has(prog)) continue;
+        const vk = p.stages.vs, pk = p.stages.ps;
+        if (!vk || !pk) continue;
+        if (shaderCompiled.has(vk) && shaderCompiled.has(pk)) continue;
+        const sv = shaderSeen.get(vk), sp = shaderSeen.get(pk);
+        const flag = (k, s) => k.slice(0, 8) +
+          (shaderCompiled.has(k) ? 'ok' : 'noc') +
+          (s ? (s.entry ? 'M' : 'X') : '!seen') +
+          (shaderQueue.some((r) => r.key === k) ? 'Q' : '');
+        push('npdiag prog=0x' + (prog >>> 0).toString(16) +
+             ' vs=' + flag(vk, sv) + ' ps=' + flag(pk, sp) +
+             ' man=' + (man && man[vk] ? 'vs' : '-') + (man && man[pk] ? 'ps' : '-'));
+        if (++n >= 6) break;
+      }
+      if (!n) push('npdiag: no program is missing a pipeline for uncompiled keys');
+    }
     if (running && (Math.floor(elapsed / 1000) === 60 || Math.floor(elapsed / 1000) === 120)) {
       m._nx_guest_bt();
       m._nx_guest_threads();

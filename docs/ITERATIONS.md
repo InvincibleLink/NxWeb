@@ -14,17 +14,17 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 - [x] `scanShaderRing` 按发布序（seq）处理 ring 槽，修复“同轮内 high 提前推进导致低 seq 槽被永久跳过”（槽位序 ≠ 发布序）。
 - [x] pipeline 兜底扫描（每 2 s，含在途去重），针对 `stages=[vs=…(ok),ps=…(ok)] base=none`。
 - [x] 13 个新 vs/ps 变体经扩窗 + 最小长度探测翻译进 manifest（10034→10047）。
+- [x] 两个剩余 `noProgram` program 的 vs key 被 Tint 拒绝（非一致控制流采样）；按 `tools/shader/fix_wgsl.py` 规则改写后 `compile failed=0`、`npdiag: no program is missing a pipeline`。
 - [x] 门禁 `r3+r4` 2 passed；360 s 轮 stage 12→0 可到达、`textureSkips=0`、draws 64695。
 
 **Not completed:**
 - [ ] 最新 `noc` program 的两个 key 在 manifest 中但从未编译；miss 日志/dump 仅 cs —— 疑似 graphics miss 的 dump 因地址/长度边界失败而未入队/未落盘。
-- [ ] 2 个新 vs 变体被 Tint 拒绝（`textureSample* must only be called from uniform control flow`）。
 - [ ] 6 个 cs 零 code（`[sk] unresolved data=0x1b200`）；O_BUFFER 回退实测无效已回退。
-- [ ] 标题仍黑（`non-black 0.0%`）。
+- [ ] 标题仍黑（`non-black 0.0%`）；高负载轮只到 stage 7，需安静窗口在 `compile failed=0` 后复核 stage 12 像素。
 
-**Next goal:** 为未入队的 graphics miss 加 `shaderSeen/queue` 诊断；修 uniform-control-flow WGSL；继续 cs 解析。
+**Next goal:** 安静窗口跑 stage 12 截图；如仍黑，转向未绑定纹理槽与 depth-array 比较采样绑定。
 
-**Evidence:** `/tmp/c3sweep.log`（noProgram=274、`stages(...noc)`、2 条 compile failed）、`/tmp/shdump5.json`、`/tmp/ext-winners.json`、`/tmp/ext-inv`。
+**Evidence:** `/tmp/c3sweep.log`（noProgram=274、`stages(...noc)`、2 条 compile failed）、`/tmp/c3wgf3.log`（compile failed=0、npdiag 干净）、`/tmp/shdump5.json`、`/tmp/ext-winners.json`、`/tmp/ext-inv`。
 
 ---
 
