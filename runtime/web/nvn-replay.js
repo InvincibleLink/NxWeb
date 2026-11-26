@@ -489,6 +489,18 @@ export class NvnReplayer {
     if (!this.missing) this.missing = new Set();
     const p = this.programs.get(prog);
     const man = this.getManifest();
+    /* Bounded diagnosis: why does this program have no pipeline at all? */
+    this.npN = (this.npN || 0) + 1;
+    if (this.npN <= 6) {
+      const base = this.pipelines.get(prog);
+      const st = p && p.stages
+        ? Object.entries(p.stages).map(([s, k]) => s + '=' + String(k).slice(0, 8) +
+            (this.compiled.has(k) ? '(ok)' : '(noc)')).join(',')
+        : 'none';
+      this.push('nvn-replay: noProgram prog=0x' + (prog >>> 0).toString(16) +
+                ' base=' + (base ? (base.error ? 'error' : 'pipe') : 'none') +
+                ' stages=[' + st + ']');
+    }
     if (!p || !p.stages) return;
     for (const [stage, key] of Object.entries(p.stages)) {
       if (!key || this.compiled.has(key) || this.missing.has(key)) continue;
