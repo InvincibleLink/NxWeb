@@ -580,6 +580,14 @@
   - 下一轮方向：miss 抓取改为“从 code 地址向后扫描到下一个 SBF magic”的更大窗口，并对翻译长度做区间尝试；修复 cs 的 code 解析；再跑 stage 6/7 的 `noProgram prog=… stages=[…]` 诊断（`nvn-replay.js`，已提交）定位剩余 program 缺哪一阶段。
   - 环境：2026-11-27 验证轮受主机负载限制（load>200，BOTW 原生版与 Spotlight），浏览器测试暂停，待安静窗口继续。
 
+- **shader ring 顺序与 pipeline 兜底（2026-11-27，已验证）**：
+  - `scanShaderRing` 之前在同一轮扫描内推进 `shaderSeqHigh`，而 ring 槽位按 `seq % cap` 索引、槽位序 ≠ 发布序；低 seq 槽排在高于它的槽之后时会被永久跳过。改为先收集 `seq > 上一轮 high` 的条目、按 seq 排序后处理，最后统一推进 high。
+  - `maybeBuildPipeline` 加在途去重；新增每 2 s 的 `sweepPipelines()` 兜底：两端 key 都已编译但没有 pipeline 的 program 补建（针对此前观察到的 `stages=[vs=…(ok),ps=…(ok)] base=none`）。
+  - 验证：门禁 r3+r4 2 passed；360 s 轮 stage 12→0、`textureSkips=0`、draws 64695。
+  - 仍未解决（已验证现象）：最新一轮 `noProgram` 的 `noc` program 两个 key **都在 manifest 中但从未编译**；`shader-cache: miss` 与 dump 只含 cs，说明这些 graphics key 是 miss 但 `dumpMissedShader` 的地址/长度边界检查失败而未落盘、也未入队 → 下一轮需加 `shaderSeen`/`shaderQueue` 状态诊断。
+  - 2 个新 vs 变体的 WGSL 被 Tint 拒绝：`textureSample* must only be called from uniform control flow`。
+  - 6 个 cs 仍为全零 code（`[sk] unresolved data=0x1b200`；mempool `a+data` 无 SBF magic）；O_BUFFER-relative 回退实测无效，已回退，不作为修复保留。
+
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。
   - 这些 hack（位于 `overrides.c`，由 `nx_experiments_on` 控制）会：清 `scene+0x8c9`、把舞台状态 4..9 强行 +1、把 `d800+0x40` 从 3 写成 6、把 tile gate 写成 0x400。

@@ -315,6 +315,12 @@ function scanShaderRing() {
   const addr = Number(nxModule._nx_nvn_shader_set_addr());
   const cap = Number(nxModule._nx_nvn_shader_set_cap());
   if (!addr || !cap) return;
+  /* Ring slots are indexed by seq % cap, so slot order is not publish order.
+     Collect every entry newer than the previous scan's high-water mark first
+     and process them in seq order; advancing shaderSeqHigh inside the slot
+     loop would skip a lower-seq slot that comes after a higher-seq one. */
+  const fresh = [];
+  let seenHigh = shaderSeqHigh;
   for (let i = 0; i < cap; i++) {
     const off = addr + i * 64;
     const seq = (heap[off + 12] | (heap[off + 13] << 8) |
@@ -333,7 +339,7 @@ function scanShaderRing() {
     const again = (heap[off + 12] | (heap[off + 13] << 8) |
                    (heap[off + 14] << 16) | (heap[off + 15] << 24)) >>> 0;
     if (again !== seq) continue;
-    shaderSeqHigh = seq;
+    if (seq > seenHigh) seenHigh = seq;
     const control = (heap[off + 48] | (heap[off + 49] << 8) | (heap[off + 50] << 16) |
                      (heap[off + 51] << 24)) >>> 0 +
                     (heap[off + 52] | (heap[off + 53] << 8) | (heap[off + 54] << 16) |
@@ -342,21 +348,26 @@ function scanShaderRing() {
                   (heap[off + 59] << 24)) >>> 0 +
                  (heap[off + 60] | (heap[off + 61] << 8) | (heap[off + 62] << 16) |
                   (heap[off + 63] << 24)) * 4294967296;
-    noteShaderKey(key, stage, prog, control, code);
+    fresh.push({ seq, key, stage, prog, control, code });
   }
+  fresh.sort((a, b) => a.seq - b.seq);
+  for (const e of fresh) noteShaderKey(e.key, e.stage, e.prog, e.control, e.code);
+  shaderSeqHigh = seenHigh;
 }
 
 /* C2: once both stages of one program are compiled, link them into a pipeline.
    The offline translation normalises bindings per stage, so createPipeline
    shifts the fragment module's bindings past the vertex ones. */
+const pipelineInFlight = new Set();
 async function maybeBuildPipeline(prog) {
-  if (!gpu || programPipelines.has(prog)) return;
+  if (!gpu || programPipelines.has(prog) || pipelineInFlight.has(prog)) return;
   const p = shaderPrograms.get(prog);
   if (!p) return;
   const vk = p.stages.vs, pk = p.stages.ps;
   if (!vk || !pk) return;
   const vs = shaderCompiled.get(vk), ps = shaderCompiled.get(pk);
   if (!vs || !ps) return;
+  pipelineInFlight.add(prog);
   try {
     const r = await createPipeline(gpu.device,
       { code: vs.code, label: 'vs:' + vk.slice(0, 8) },
@@ -373,6 +384,21 @@ async function maybeBuildPipeline(prog) {
       shaderStats.pipelineErrors.push(s);
       push(s);
     }
+  } finally {
+    pipelineInFlight.delete(prog);
+  }
+}
+
+/* Safety net: if a compile callback missed its program (e.g. the stage-key
+   association arrived after the compile), the program would never get a
+   pipeline and every draw would skip as noProgram.  Sweep periodically. */
+function sweepPipelines() {
+  if (!gpu) return;
+  for (const [prog, p] of shaderPrograms) {
+    if (programPipelines.has(prog) || pipelineInFlight.has(prog)) continue;
+    const vk = p.stages.vs, pk = p.stages.ps;
+    if (vk && pk && shaderCompiled.has(vk) && shaderCompiled.has(pk))
+      maybeBuildPipeline(prog);
   }
 }
 
@@ -808,6 +834,7 @@ try {
     const running = m._nx_boot_done_flag() === 0;
     const status = m.UTF8ToString(m._nx_status());
     const elapsed = Date.now() - started;
+    if (running) sweepPipelines();
     if (running && (Math.floor(elapsed / 1000) === 60 || Math.floor(elapsed / 1000) === 120)) {
       m._nx_guest_bt();
       m._nx_guest_threads();

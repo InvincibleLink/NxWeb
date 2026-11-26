@@ -415,6 +415,26 @@ static void nvn_record_shader_key(Ctx *c, uint64_t prog, int idx, uint64_t contr
         if (d < bestd) { bestd = d; best = cand; }
       }
       if (best) code = best;
+      if (!best) {
+        /* Bounded diagnosis: a pool-relative data pointer that matched no
+           mempool (compute shaders currently end up here and hash zeros).
+           Print the pointer and candidate object bases once per slot. */
+        static unsigned unmatch;
+        if (unmatch++ < 8) {
+          fprintf(stderr, "[sk] unresolved data=%#llx prog=%#llx len=%u stage=%u\n",
+                  (unsigned long long)data, (unsigned long long)prog, len, stage);
+          unsigned shown = 0;
+          for (unsigned k = 0; k < g_obj_count && shown < 8; k++) {
+            NvnObj *p = &g_obj[k];
+            if (!p->a || p->a >= NX_ALIAS_BASE) continue;
+            if (p->kind != O_MEMPOOL && p->kind != O_BUFFER) continue;
+            fprintf(stderr, "[sk]  kind=%u a=%#llx b=%#llx c=%#llx\n",
+                    (unsigned)p->kind, (unsigned long long)p->a,
+                    (unsigned long long)p->b, (unsigned long long)p->c);
+            shown++;
+          }
+        }
+      }
       if (code != data && ocache_n < 64) {
         ocache[ocache_n].data = data;
         ocache[ocache_n].code = code;

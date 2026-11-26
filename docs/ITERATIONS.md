@@ -5,6 +5,29 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C2/C3 — shader ring 顺序、pipeline 兜底与剩余变体
+
+**Date:** 2026-11-27
+**Goal:** 消除 `noProgram` 的剩余来源，验证 13 个新变体。
+
+**Completed:**
+- [x] `scanShaderRing` 按发布序（seq）处理 ring 槽，修复“同轮内 high 提前推进导致低 seq 槽被永久跳过”（槽位序 ≠ 发布序）。
+- [x] pipeline 兜底扫描（每 2 s，含在途去重），针对 `stages=[vs=…(ok),ps=…(ok)] base=none`。
+- [x] 13 个新 vs/ps 变体经扩窗 + 最小长度探测翻译进 manifest（10034→10047）。
+- [x] 门禁 `r3+r4` 2 passed；360 s 轮 stage 12→0 可到达、`textureSkips=0`、draws 64695。
+
+**Not completed:**
+- [ ] 最新 `noc` program 的两个 key 在 manifest 中但从未编译；miss 日志/dump 仅 cs —— 疑似 graphics miss 的 dump 因地址/长度边界失败而未入队/未落盘。
+- [ ] 2 个新 vs 变体被 Tint 拒绝（`textureSample* must only be called from uniform control flow`）。
+- [ ] 6 个 cs 零 code（`[sk] unresolved data=0x1b200`）；O_BUFFER 回退实测无效已回退。
+- [ ] 标题仍黑（`non-black 0.0%`）。
+
+**Next goal:** 为未入队的 graphics miss 加 `shaderSeen/queue` 诊断；修 uniform-control-flow WGSL；继续 cs 解析。
+
+**Evidence:** `/tmp/c3sweep.log`（noProgram=274、`stages(...noc)`、2 条 compile failed）、`/tmp/shdump5.json`、`/tmp/ext-winners.json`、`/tmp/ext-inv`。
+
+---
+
 ## C3 — 深度纹理采样与完整变体实验
 
 **Date:** 2026-11-27
