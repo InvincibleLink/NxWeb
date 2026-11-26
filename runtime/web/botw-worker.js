@@ -258,8 +258,12 @@ function dumpMissedShader(key, stage, control, code) {
   const keyLen = (size >= 0x7cc && size < 0x880) ? size : 0x880;
   const len = rd(ch + 0x704);
   if (!len || len > (16 << 20) || ch + keyLen > heap.length || dh + len > heap.length) return;
-  post('shader_dump', { key, stage, control: bytesB64(heap, ch, keyLen),
-                        code: bytesB64(heap, dh, len) });
+  /* The guest's declared variant can be a prefix of a larger SBF entry
+     (Ryujinx's parser needs the whole entry), so capture a bounded window past
+     the declared length; the key still hashes only control[:key_len]+code[:len]. */
+  const take = Math.min(len + 0x8000, heap.length - dh);
+  post('shader_dump', { key, stage, declared: len, control: bytesB64(heap, ch, keyLen),
+                        code: bytesB64(heap, dh, take) });
 }
 
 function noteShaderKey(key, stage, prog, control, code) {
