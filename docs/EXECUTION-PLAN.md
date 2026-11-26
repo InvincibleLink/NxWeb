@@ -576,6 +576,9 @@
   - 剩余：`noProgram=216`（40 个变体缺译）与 `stage1 old3/4` 未绑定槽。
 
 - **完整变体翻译实验（2026-11-27，收益未证实）**：40 个失败变体中，17 个的 code 是某 inventory 项 code 的前缀；用该 inventory 项的 control+完整 code、以 guest key 命名翻译（manifest 10017→10034）。在高负载轮（只到 stage 11）测得 `noProgram=287`、标题像素未变，收益未证实；23 个无 inventory 前缀对应，需更大窗口的运行时抓取或翻译器支持。
+  - 23 个未匹配变体分类（2026-11-27，已验证）：**13 个 vs/ps 新变体**（code 头为 SBF magic `0x12345678`，inventory 无对应）+ **10 个 cs**，其中 **6 个 cs 的 code 全零**——即 runtime 的 pool-relative code 解析失败（未找到 SBF magic 时回落到低地址）。
+  - 下一轮方向：miss 抓取改为“从 code 地址向后扫描到下一个 SBF magic”的更大窗口，并对翻译长度做区间尝试；修复 cs 的 code 解析；再跑 stage 6/7 的 `noProgram prog=… stages=[…]` 诊断（`nvn-replay.js`，已提交）定位剩余 program 缺哪一阶段。
+  - 环境：2026-11-27 验证轮受主机负载限制（load>200，BOTW 原生版与 Spotlight），浏览器测试暂停，待安静窗口继续。
 
 - **重要发现：`?exp=1` 旧实验 hack 一直在推动装载状态机（2026-11-23 01:35）**：
   - 宽日志过滤（`^\[`）暴露出本轮 `?exp=1` 下实际触发了：`[hack] tb gate 0 -> 0x400`、`[hack4] simulate load complete: d800+0x40 3->6`、`[hack2] force state 4 -> 5`、`[hack3] ... s8c9 1->0`。
