@@ -602,6 +602,8 @@
   - 实测（600 s，`/tmp/c3pres.log`）：两个交换链槽 `0x111cf020/0x111cf100` 都指向 storage **`0x111cc0c0`**、对象尺寸 **0×0**；replay 的 `store` 中**没有**该 storage —— 日志 `[pres] no replayed texture for presented storage 111cc0c0`。即 **guest present 的纹理不是 replay 渲染过的任何目标**。
   - 推论（待验证）：窗口交换链纹理经注册表（id 512/513、fmt 0x3d）建模，但其 guest storage/尺寸与 `O_TEXTURE` 字段不一致（对象 i0/i1=0），或 guest 通过尚未捕获的路径（直接渲染到窗口纹理/拷贝）写入。下一步需对齐窗口纹理身份与 storage，并确认绘制包的 `rtsnap` 是否包含它；否则标题可能被写入一个 replay 从未看到的目标。
   - 本轮其余验证：stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误；`non-black` 仍 0.0%。
+  - **身份不一致（2026-11-27，已验证）**：纹理注册表里窗口纹理 **id 512/513 → guest `0xa064c000`、1280×720、fmt 0x3d**（replay 已上传该纹理，见 `[texd]`）；而窗口 builder 的 textures 数组（对象 `0x111cf020/0x111cf100`）按 `pool->a + t->b` 解析得到 `0x111cd000/0x111ce000`，replay 的 store 中没有这两个 storage。即“窗口 builder 传入的纹理对象”和“引擎实际注册/渲染的窗口纹理”不是同一身份。
+  - 下一步：确认引擎实际渲染/呈现的是哪个纹理（绘制包 `rtsnap` 的 serial 与 512/513 的对应），并解释窗口 builder 纹理对象为何指向另一个 pool；在此之前 present blit 仍回退到最后一个目标组。
 
 
 

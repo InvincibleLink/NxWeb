@@ -664,16 +664,22 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       if (ap + 8 <= nx_mem_size) {
         uint64_t tp = nx_ld64(c, ap);
         NvnObj *t = tp ? nvn_obj(tp, O_TEXTURE, 0) : NULL;
-        if (t && t->a) {
-          g_present_storage = t->a;
-          g_present_w = (uint32_t)(t->i0 > 0 ? t->i0 : 0);
-          g_present_h = (uint32_t)(t->i1 > 0 ? t->i1 : 0);
+        if (t) {
+          /* The texture object stores the pool object in `a` and the offset
+             in `b` (same as tex_desc_words); the engine-set size is often
+             missing, and the window is 1280x720. */
+          NvnObj *pool = t->a ? nvn_obj(t->a, O_MEMPOOL, 0) : NULL;
+          uint64_t storage = (pool && pool->a) ? pool->a + t->b : t->a;
+          uint32_t wd = (uint32_t)(t->i0 > 0 ? t->i0 : 1280);
+          uint32_t ht = (uint32_t)(t->i1 > 0 ? t->i1 : 720);
+          g_present_storage = storage;
+          g_present_w = wd;
+          g_present_h = ht;
           static unsigned pn;
           if (pn++ < 4)
             fprintf(stderr, "[pres] win=%#llx idx=%llu tex=%#llx storage=%#llx %ux%u\n",
                     (unsigned long long)win, (unsigned long long)idx,
-                    (unsigned long long)tp, (unsigned long long)t->a,
-                    g_present_w, g_present_h);
+                    (unsigned long long)tp, (unsigned long long)storage, wd, ht);
         }
       }
     }

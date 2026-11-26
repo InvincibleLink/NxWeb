@@ -13,10 +13,11 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 **Completed:**
 - [x] `nvnWindowPresentTexture`/`nvnQueuePresentTexture` 解析窗口交换链纹理（`O_WINDOW` textures → `O_TEXTURE` storage/尺寸），导出 `nx_nvn_present_storage_{lo,hi}/w/h`；replay 按 storage 优先 blit 该纹理。
 - [x] 实测：两个交换链槽（`0x111cf020/0x111cf100`）都指向 storage `0x111cc0c0`、尺寸 0×0；replay 的 store 无此 storage（`[pres] no replayed texture ...`）⇒ present 的纹理不是 replay 渲染过的目标。
+- [x] 身份对比（`[texreg]` + `[pres]`）：注册表 id 512/513 = `0xa064c000` 1280×720 fmt 0x3d（replay 已上传）；窗口 builder 纹理对象按 `pool->a + t->b` = `0x111cd000/0x111ce000`（store 中无）。两者不是同一身份。
 - [x] 复跑 stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误。
 
 **Not completed:**
-- [ ] 对齐窗口纹理身份：registry（id 512/513）descriptor 的 guest storage/尺寸 vs `O_TEXTURE` 字段（i0/i1=0）；确认 guest 是直接渲染到窗口纹理还是经未捕获的拷贝路径。
+- [ ] 确认引擎实际渲染/呈现的纹理身份（`rtsnap` serial ↔ id 512/513），解释窗口 builder 纹理对象指向另一 pool 的原因。
 - [ ] `non-black` 仍 0.0%。
 
 **Next goal:** 打印 registry 中窗口纹理（id 512/513）的 descriptor 与 `rtsnap` serial 对应关系，修正窗口纹理 storage/尺寸或补齐拷贝路径。

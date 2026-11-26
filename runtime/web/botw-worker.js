@@ -865,6 +865,20 @@ try {
         if (++n >= 6) break;
       }
       if (!n) push('npdiag: no program is missing a pipeline for uncompiled keys');
+      /* Window/swapchain texture identity: what does the texture registry
+         think ids 512/513 (and the plain pool ids) are?  Compare with the
+         presented storage logged by [pres] in the guest log. */
+      if (typeof nxModule._nx_nvn_tex_desc === 'function') {
+        for (const id of [512, 513, 256, 1]) {
+          const ok = nxModule._nx_nvn_tex_desc(id, 0);
+          const addr = Number(nxModule._nx_nvn_tex_scratch()) >>> 0;
+          if (!addr) continue;
+          const u = new Uint32Array(nxModule.HEAPU8.buffer, addr, 24);
+          const g = u[0] + u[1] * 4294967296;
+          push('[texreg] id=' + id + ' ok=' + ok + ' guest=' + g.toString(16) +
+               ' ' + u[6] + 'x' + u[7] + ' fmt=0x' + u[4].toString(16) + ' status=' + u[22]);
+        }
+      }
     }
     if (running && (Math.floor(elapsed / 1000) === 60 || Math.floor(elapsed / 1000) === 120)) {
       m._nx_guest_bt();
