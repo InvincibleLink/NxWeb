@@ -997,6 +997,23 @@ int nx_override(Ctx *c, uint64_t a) {
         for (int i = 0; i < 16 && vt + (uint64_t)(i + 1) * 8 <= nx_mem_size; i++)
           fprintf(stderr, " %#llx", (unsigned long long)nx_ld64(c, vt + (uint64_t)i * 8));
         fputc('\n', stderr);
+        { /* Which vtables reference the Demo102_0 request consumer and its
+             wrappers?  (They are never called in a run.) */
+          uint64_t want[3] = { 0x1e4ca98ull, 0x1e4caa0ull, 0x1e4cab4ull };
+          unsigned found = 0;
+          for (uint64_t a2 = 0x3b00000ull; a2 < 0x3d30000ull && a2 + 8 <= nx_mem_size; a2 += 8) {
+            uint64_t v = nx_ld64(c, a2);
+            int hit = 0;
+            for (int k = 0; k < 3; k++) if (v == want[k]) { hit = 1; break; }
+            if (!hit) continue;
+            if (found++ < 12)
+              fprintf(stderr, "[vtx] slot=%#llx val=%#llx n1=%#llx n2=%#llx\n",
+                      (unsigned long long)a2, (unsigned long long)v,
+                      (unsigned long long)(a2 >= 8 ? nx_ld64(c, a2 - 8) : 0ull),
+                      (unsigned long long)(a2 + 16 <= nx_mem_size ? nx_ld64(c, a2 + 8) : 0ull));
+          }
+          fprintf(stderr, "[vtx] found=%u\n", found);
+        }
       }
     }
     if (a == 0x1e08148ull) {
@@ -1030,6 +1047,18 @@ int nx_override(Ctx *c, uint64_t a) {
       if (idx >= 0 && csm[idx]++ < 4)
         fprintf(stderr, "[csm] i=%d a=%#llx lr=%#llx st=%u tid=%u\n", idx,
                 (unsigned long long)a, (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x1e4cab4ull || a == 0x1e4ca98ull || a == 0x1e4caa0ull) {
+      /* Scene/demo request consumer (reads the persistent [0x3be6330] name
+         pointer) and its two vtable wrappers. */
+      static unsigned sc2;
+      uint64_t req = (0x3be6338ull <= nx_mem_size) ? nx_ld64(c, 0x3be6330ull) : 0;
+      if (sc2++ < 24 || (sc2 & 511) == 0)
+        fprintf(stderr, "[sc2] a=%#llx n=%u lr=%#llx x8=%#llx req=%#llx f348=%u st=%u tid=%u\n",
+                (unsigned long long)a, sc2, (unsigned long long)c->x[30],
+                (unsigned long long)c->x[8], (unsigned long long)req,
+                (unsigned)(0x3c9f349ull <= nx_mem_size ? *(uint8_t *)(nx_mem + 0x3c9f348ull) : 0xffu),
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
     if (a == 0x1def180ull || a == 0x1dff0dcull) {
