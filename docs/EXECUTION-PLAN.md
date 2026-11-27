@@ -604,6 +604,8 @@
   - 本轮其余验证：stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误；`non-black` 仍 0.0%。
   - **身份不一致（2026-11-27，已验证）**：纹理注册表里窗口纹理 **id 512/513 → guest `0xa064c000`、1280×720、fmt 0x3d**（replay 已上传该纹理，见 `[texd]`）；而窗口 builder 的 textures 数组（对象 `0x111cf020/0x111cf100`）按 `pool->a + t->b` 解析得到 `0x111cd000/0x111ce000`，replay 的 store 中没有这两个 storage。即“窗口 builder 传入的纹理对象”和“引擎实际注册/渲染的窗口纹理”不是同一身份。
   - 下一步：确认引擎实际渲染/呈现的是哪个纹理（绘制包 `rtsnap` 的 serial 与 512/513 的对应），并解释窗口 builder 纹理对象为何指向另一个 pool；在此之前 present blit 仍回退到最后一个目标组。
+  - 尝试（2026-11-27，未验证）：按 `O_TEXTURE` 指针查注册表失败（窗口 builder 的对象不是注册快照里的对象），遂增加“窗口池纹理”回退——注册表中唯一的 1280×720 `fmt 0x3d` 纹理即交换链（`0xa064c000`）。随后 600 s 轮停在 stage 11（未触发 present），该回退与 present blit 的效果**尚未验证**；需一轮到达 stage 12 的运行确认 `[pres] storage=0xa064c000` 与画布内容。
+  - 另：stage 11 装载完成（`d40 2→6`）存在时序波动——同一负载下有的轮次 ~300–500 s 完成，有的 600 s 仍停在 2（`/tmp/c3pres4.log`，frames 538k）；标题验证需兼顾这一点。
 
 
 

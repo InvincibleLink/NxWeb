@@ -626,6 +626,47 @@ static uint64_t proc_addr(const NvnProc *p) {
 }
 
 /* Object-visible semantics. Returns 1 when handled. */
+/* Resolve an NVNtexture object to the texture its registry entry snapshotted
+   at pool-registration time.  The object memory is reused by the guest, so
+   the snapshot is the authoritative identity (same reason tex_desc_words
+   snapshots it). */
+static int tex_reg_by_object(uint64_t texobj, uint64_t *storage,
+                             uint32_t *wd, uint32_t *ht) {
+  if (!texobj) return 0;
+  for (uint32_t id = 0; id < NVN_TEX_MAX; id++) {
+    NvnTexReg *r = &g_tex_reg[id];
+    if (r->tex != texobj) continue;
+    NvnObj *pool = r->pool ? nvn_obj(r->pool, O_MEMPOOL, 0) : NULL;
+    uint64_t st = (pool && pool->a) ? pool->a + r->off : 0;
+    if (!st) return 0;
+    if (storage) *storage = st;
+    if (wd) *wd = r->w ? r->w : 1280;
+    if (ht) *ht = r->h ? r->h : 720;
+    return 1;
+  }
+  return 0;
+}
+
+/* The window swapchain pair is the only 1280x720 RGB10A2 (0x3d) texture in
+   the registry; the window-builder texture objects are copies that are not
+   the registered objects, so fall back to this identity on present. */
+static int tex_reg_window(uint64_t *storage, uint32_t *wd, uint32_t *ht) {
+  for (uint32_t id = 0; id < NVN_TEX_MAX; id++) {
+    NvnTexReg *r = &g_tex_reg[id];
+    if (!r->tex || r->fmt != 0x3du) continue;
+    uint32_t w = r->w ? r->w : 1280, h = r->h ? r->h : 720;
+    if (w != 1280 || h != 720) continue;
+    NvnObj *pool = r->pool ? nvn_obj(r->pool, O_MEMPOOL, 0) : NULL;
+    uint64_t st = (pool && pool->a) ? pool->a + r->off : 0;
+    if (!st) continue;
+    if (storage) *storage = st;
+    if (wd) *wd = w;
+    if (ht) *ht = h;
+    return 1;
+  }
+  return 0;
+}
+
 static int nvn_specific(Ctx *c, NvnProc *p) {
   const char *n = p->name;
   uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
@@ -665,13 +706,17 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
         uint64_t tp = nx_ld64(c, ap);
         NvnObj *t = tp ? nvn_obj(tp, O_TEXTURE, 0) : NULL;
         if (t) {
-          /* The texture object stores the pool object in `a` and the offset
-             in `b` (same as tex_desc_words); the engine-set size is often
-             missing, and the window is 1280x720. */
-          NvnObj *pool = t->a ? nvn_obj(t->a, O_MEMPOOL, 0) : NULL;
-          uint64_t storage = (pool && pool->a) ? pool->a + t->b : t->a;
-          uint32_t wd = (uint32_t)(t->i0 > 0 ? t->i0 : 1280);
-          uint32_t ht = (uint32_t)(t->i1 > 0 ? t->i1 : 720);
+          /* Prefer the pool-registration snapshot (the object memory is
+             reused); fall back to the live object's pool+offset. */
+          uint64_t storage = 0;
+          uint32_t wd = 0, ht = 0;
+          if (!tex_reg_by_object(tp, &storage, &wd, &ht) &&
+              !tex_reg_window(&storage, &wd, &ht)) {
+            NvnObj *pool = t->a ? nvn_obj(t->a, O_MEMPOOL, 0) : NULL;
+            storage = (pool && pool->a) ? pool->a + t->b : t->a;
+            wd = (uint32_t)(t->i0 > 0 ? t->i0 : 1280);
+            ht = (uint32_t)(t->i1 > 0 ? t->i1 : 720);
+          }
           g_present_storage = storage;
           g_present_w = wd;
           g_present_h = ht;

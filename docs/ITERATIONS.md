@@ -14,10 +14,12 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 - [x] `nvnWindowPresentTexture`/`nvnQueuePresentTexture` 解析窗口交换链纹理（`O_WINDOW` textures → `O_TEXTURE` storage/尺寸），导出 `nx_nvn_present_storage_{lo,hi}/w/h`；replay 按 storage 优先 blit 该纹理。
 - [x] 实测：两个交换链槽（`0x111cf020/0x111cf100`）都指向 storage `0x111cc0c0`、尺寸 0×0；replay 的 store 无此 storage（`[pres] no replayed texture ...`）⇒ present 的纹理不是 replay 渲染过的目标。
 - [x] 身份对比（`[texreg]` + `[pres]`）：注册表 id 512/513 = `0xa064c000` 1280×720 fmt 0x3d（replay 已上传）；窗口 builder 纹理对象按 `pool->a + t->b` = `0x111cd000/0x111ce000`（store 中无）。两者不是同一身份。
+- [x] 尝试窗口池回退：按对象指针查注册表失败，改用“唯一 1280×720 fmt 0x3d 注册项 = 交换链 `0xa064c000`”。600 s 轮停在 stage 11（无 present），效果**未验证**。
 - [x] 复跑 stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误。
 
 **Not completed:**
-- [ ] 确认引擎实际渲染/呈现的纹理身份（`rtsnap` serial ↔ id 512/513），解释窗口 builder 纹理对象指向另一 pool 的原因。
+- [ ] 到达 stage 12 的运行验证 present blit（`[pres] storage=0xa064c000`、画布内容）。
+- [ ] stage 11 装载完成时序波动（有的轮 600 s 仍 `d40=2`）。
 - [ ] `non-black` 仍 0.0%。
 
 **Next goal:** 打印 registry 中窗口纹理（id 512/513）的 descriptor 与 `rtsnap` serial 对应关系，修正窗口纹理 storage/尺寸或补齐拷贝路径。
