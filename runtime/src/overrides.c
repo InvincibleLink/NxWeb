@@ -1032,14 +1032,40 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)a, (unsigned long long)c->x[30],
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
-    if (a == 0x1df20b0ull) {
-      /* App/sequence update: who drives it, and how often?  The sequence tick
-         (and the -99 scene request) sits below this call. */
-      static unsigned aun;
-      if (aun++ < 24)
-        fprintf(stderr, "[au] lr=%#llx x0=%#llx x1=%#llx st=%u tid=%u\n",
-                (unsigned long long)c->x[30], (unsigned long long)c->x[0],
-                (unsigned long long)c->x[1],
+    if (a == 0x1def180ull || a == 0x1dff0dcull) {
+      /* Sequence wrapper (0x1def180, calls the tick/app step) and flow tick
+         (0x1dff0dc, calls the flow dispatcher) entries: driver identity and
+         how the counts evolve. */
+      static unsigned pn1, pn2;
+      unsigned *p = (a == 0x1def180ull) ? &pn1 : &pn2;
+      if ((*p)++ < 12 || ((*p) & 255) == 0)
+        fprintf(stderr, "[pl] a=%#llx n=%u lr=%#llx x0=%#llx st=%u f328=%#x f330=%#x tid=%u\n",
+                (unsigned long long)a, *p, (unsigned long long)c->x[30],
+                (unsigned long long)c->x[0],
+                (unsigned)nx_ld32(c, 0x3c9f420ull),
+                (unsigned)nx_ld32(c, 0x3c9f328ull), (unsigned)nx_ld32(c, 0x3c9f330ull),
+                nx_host_tid());
+    }
+    if (a == 0x1df2bb0ull) {
+      /* Sequence tick: log every call with the app-object flags the -99 send
+         depends on ([obj+808] must be 0), so the stop is directly visible. */
+      static unsigned tkn;
+      uint64_t o = c->x[0];
+      uint32_t f808 = (o && o + 0x32cull <= nx_mem_size) ? nx_ld32(c, o + 0x328ull) : 0xdeadbeefu;
+      uint32_t f812 = (o && o + 0x330ull <= nx_mem_size) ? nx_ld32(c, o + 0x32cull) : 0xdeadbeefu;
+      if (tkn++ < 128)
+        fprintf(stderr, "[tk] n=%u lr=%#llx x0=%#llx x1=%#llx f808=%#x f812=%#x st=%u tid=%u\n",
+                tkn, (unsigned long long)c->x[30], (unsigned long long)o,
+                (unsigned long long)c->x[1], f808, f812,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x1df2f00ull) {
+      /* App step: who calls it and with what state. */
+      static unsigned apn;
+      if (apn++ < 24)
+        fprintf(stderr, "[ap2] n=%u lr=%#llx x0=%#llx x1=%#llx x2=%#llx st=%u tid=%u\n",
+                apn, (unsigned long long)c->x[30], (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2],
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
     if (a == 0x1e00b70ull || a == 0x1e01124ull) {
