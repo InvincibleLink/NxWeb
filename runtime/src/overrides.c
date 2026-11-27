@@ -1795,6 +1795,18 @@ int nx_override(Ctx *c, uint64_t a) {
               (unsigned long long)c->x[0], (unsigned long long)c->x[1],
               (unsigned long long)c->x[30],
               (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    { /* One-shot scene-manager snapshot at the -99 install: does it hold the
+         Demo102_0 request, and which fields change? */
+      static unsigned mgn;
+      if (!mgn) {
+        mgn = 1;
+        uint64_t mg = nx_ld64(c, 0x3c9ed98ull);
+        fprintf(stderr, "[mg] mgr=%#llx:", (unsigned long long)mg);
+        for (int i = 0; i < 20 && mg && mg + (uint64_t)(i + 1) * 8 <= nx_mem_size; i++)
+          fprintf(stderr, " %#llx", (unsigned long long)nx_ld64(c, mg + (uint64_t)i * 8));
+        fputc('\n', stderr);
+      }
+    }
   } /* TEMP DEBUG */
   if (a == 0x1e200d0ull) nx_sc_calls++; /* TEMP DEBUG */
   { /* TEMP DEBUG: startup-flow / scene / job-manager entry probes.
