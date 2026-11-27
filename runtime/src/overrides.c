@@ -973,6 +973,23 @@ int nx_override(Ctx *c, uint64_t a) {
         fprintf(stderr, "[rq2] exec x0=%#llx lr=%#llx n=%u tid=%u\n",
                 (unsigned long long)c->x[0], (unsigned long long)c->x[30], rq, nx_host_tid());
     }
+    if (a == 0x1e07b90ull) {
+      /* One-shot: the flow dispatcher indexes a relative jump table at
+         0x36112c4 by the flow state.  Dump every target so the state-0
+         handler (the long st=0 stall after the load) can be analysed. */
+      static unsigned jto;
+      if (!jto) {
+        jto = 1;
+        uint64_t base = 0x36112c4ull;
+        fprintf(stderr, "[jto] flow state=%u base=%#llx\n",
+                (unsigned)nx_ld32(c, 0x3c9f420ull), (unsigned long long)base);
+        for (uint32_t s = 0; s <= 12 && base + s * 4 + 4 <= nx_mem_size; s++) {
+          int32_t off = (int32_t)nx_ld32(c, base + s * 4);
+          fprintf(stderr, "[jto]  st=%u off=%d target=%#llx\n", s, off,
+                  (unsigned long long)(base + (int64_t)off));
+        }
+      }
+    }
     if (a == 0x2c4c930ull) {
       /* A17 controlled fix — "state write-back first / re-submission release".
          The scene load task d800 ([scene+0x8d0]) is left at status 3

@@ -2396,6 +2396,27 @@ static void *watchdog_main(void *arg) {
         s12 = 0;
       }
     }
+    { static unsigned s0;
+      /* After the load completes the flow drops to 0 and can sit there for
+         minutes; dump what every thread waits on once to see whether a guest
+         producer (scene/applet) is missing. */
+      if (st == 0 && d40 == 6) {
+        if (++s0 == 20) {
+          fprintf(stderr, "[stall0] st=0 d40=6 for 60s: dumping threads once\n");
+          nx_dump_stack_of("main", g.sp);
+          for (int i = 0; i < MAX_GT; i++) {
+            if (!gthreads[i].used || !gthreads[i].started || gthreads[i].finished) continue;
+            char tag[24];
+            snprintf(tag, sizeof tag, "t%d", i);
+            nx_dump_stack_of(tag, gthreads[i].ctx.sp);
+          }
+          nx_dump_threads();
+          nx_dump_sync_ring();
+        }
+      } else {
+        s0 = 0;
+      }
+    }
   }
   return NULL;
 }

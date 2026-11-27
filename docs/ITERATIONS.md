@@ -19,12 +19,13 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 **Not completed:**
 - [ ] 标题场景内容：present 路径已验证正确（交换链 `0xa064c000`），但该纹理全黑；`st=0` 长驻约 21 min，guest 未向交换链绘制标题内容。
+- [ ] `st=0` 处理器 `0x1e07bf0` 等待 `[scene+0x2a8]`；装载后该字段为 0（序列对象移到 `+0x2a0`），下一序列对象的生产者未定位。
 - [ ] stage 11 装载完成时序波动（有的轮 600 s 仍 `d40=2`）。
 - [ ] `non-black` 仍 0.0%（现采样目标为 rgb10a2 交换链，探针不再输出）。
 
-**Next goal:** 回到 guest 侧：`st=0` 长驻时流程/场景/applet 生产链在等什么；确认标题场景是否真正开始（而非循环黑色序列）。
+**Next goal:** 找为标题序列写 `[scene+0x2a8]` 的生产者（`0x1e205dc`、BootUp 场景管理器、applet 会话），确认标题序列为何未启动。
 
-**Evidence:** `/tmp/c3pres900.log`（`[pres] storage=0xa064c000`、无 miss、stage 12→0、`d40 2→6`、327291 draws、0 错误）、`/tmp/nxweb-pres900.png`（全黑像素）。
+**Evidence:** `/tmp/c3pres900.log`（`[pres] storage=0xa064c000`、无 miss、stage 12→0、`d40 2→6`、327291 draws、0 错误）、`/tmp/nxweb-pres900.png`（全黑像素）、`/tmp/c3stall0.log`（`[stall0]` 线程/同步环）、`/tmp/c3jto.log`（`[jto]` 分发表，st=0→`0x1e07bf0`）。
 
 ---
 
