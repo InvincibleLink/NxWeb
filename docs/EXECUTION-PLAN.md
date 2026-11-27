@@ -623,6 +623,8 @@
   - 推论（待验证）：`+0x2a8` 上的对象是“序列播放器/基类”，其步进桩返回 0；标题是否由该序列的其它虚方法（`vt+0x30` 等）或另一个对象驱动，需要对照 `0x3b6c078` vtable 的其它槽与 st=12 处理器后的分支。
   - **`-99` 场景请求的来源（2026-11-27，已验证）**：`[evt] w0=0xffffff9d w1=0x1 lr=0x1df2da4 st=0 tid=1` —— 事件由序列 tick `fn 0x1df2bb0`（`0x1df2a00..0x1df2e50` 家族，vtable `0x3b6b698`）发出，正是它在 boot 时安装 OpenWorldStage_Custom；该 tick 在 `seqcnt=101` 后停止，与 app 步进 `0x1df2f00`（`appcnt=11`）一致。
   - 下一步（唯一入口）：定位 app 步进/序列 tick 在 boot 序列结束后为何停止（帧循环分支、app 状态机），以及什么应重新启动它进入标题序列。
+  - **applet 会话线索（2026-11-27，静态+已验证）**：app 步进 `0x1df2f00` 的调用方之一是 **applet 更新 `fn 0x1df20b0`**（位于 vtable `0x3b6b638`；`make_dispatch.py` 的 `[av]` 探针正是 applet update 变体），调用链为 applet 更新 → app 步进 → 序列 tick `0x1df2bb0` → `-99` 场景请求 → 安装 OpenWorldStage_Custom。而当前 `appletOE:proxy`/`applet*` 的 IPC 处理是**通用成功桩**（`ipc.c::applet_stub`：每条命令成功并返回假对象；`applet_handler` 建两个代理会话），不实现 applet 场景协议。序列 tick/app 步进在 boot 后停止（`appcnt=11`、`seqcnt=101`）与 applet 更新路径停止一致 ⇒ 标题很可能依赖 applet 会话的实际驱动（计划此前的怀疑得到强化）。
+  - 下一步（新的唯一入口）：核对 `appletOE` 实际收到的命令序列（`[ipc]`/`[dbg]` 已有日志）与游戏期望的 applet 事件，判断 OpenWorldStage 是否本应作为 applet 场景被驱动；据此决定是补齐 applet 会话语义，还是另找序列重启点。
 
 
 
