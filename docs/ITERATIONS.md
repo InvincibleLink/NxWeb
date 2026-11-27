@@ -18,13 +18,13 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 - [x] 复跑 stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误。
 
 **Not completed:**
-- [ ] 到达 stage 12 的运行验证 present blit（`[pres] storage=0xa064c000`、画布内容）。
+- [ ] 标题场景内容：present 路径已验证正确（交换链 `0xa064c000`），但该纹理全黑；`st=0` 长驻约 21 min，guest 未向交换链绘制标题内容。
 - [ ] stage 11 装载完成时序波动（有的轮 600 s 仍 `d40=2`）。
-- [ ] `non-black` 仍 0.0%。
+- [ ] `non-black` 仍 0.0%（现采样目标为 rgb10a2 交换链，探针不再输出）。
 
-**Next goal:** 打印 registry 中窗口纹理（id 512/513）的 descriptor 与 `rtsnap` serial 对应关系，修正窗口纹理 storage/尺寸或补齐拷贝路径。
+**Next goal:** 回到 guest 侧：`st=0` 长驻时流程/场景/applet 生产链在等什么；确认标题场景是否真正开始（而非循环黑色序列）。
 
-**Evidence:** `/tmp/c3pres.log`（`[pres]` storage、0.0%）、`/tmp/nxweb-pres.png`。
+**Evidence:** `/tmp/c3pres900.log`（`[pres] storage=0xa064c000`、无 miss、stage 12→0、`d40 2→6`、327291 draws、0 错误）、`/tmp/nxweb-pres900.png`（全黑像素）。
 
 ---
 
