@@ -990,6 +990,21 @@ int nx_override(Ctx *c, uint64_t a) {
         }
       }
     }
+    if (a == 0x1e08148ull) {
+      /* st=12 handler: drives the installed sequence object [scene+0x2a8]
+         through vt[+0x20].  Record the step function so its internal state
+         machine can be inspected. */
+      static unsigned sqn;
+      uint64_t sc = nx_ld64(c, 0x3c9f320ull);
+      uint64_t sq = (sc && sc + 0x2b0ull <= nx_mem_size) ? nx_ld64(c, sc + 0x2a8ull) : 0;
+      uint64_t vt = (sq && sq + 8 <= nx_mem_size) ? nx_ld64(c, sq) : 0;
+      uint64_t fn = (vt && vt + 0x28 <= nx_mem_size) ? nx_ld64(c, vt + 0x20ull) : 0;
+      uint32_t s8 = (sc && sc + 0x8caull <= nx_mem_size) ? nx_ld32(c, sc + 0x8c9ull) : 0;
+      if (sqn++ < 12)
+        fprintf(stderr, "[sq] seq=%#llx vt=%#llx step=%#llx s8c9=%u tid=%u\n",
+                (unsigned long long)sq, (unsigned long long)vt,
+                (unsigned long long)fn, s8, nx_host_tid());
+    }
     if (a == 0x1e20250ull) {
       /* The sequence installer (writes [scene+0x2a8] at 0x1e205dc).  Log the
          call sites so the boot sequence and the (missing) title-sequence
