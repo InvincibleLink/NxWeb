@@ -2218,8 +2218,13 @@ static void *watchdog_main(void *arg) {
                   (unsigned long long)(0x97821b0ull <= nx_mem_size ? *(uint64_t *)(nx_mem + 0x97821940ull + 0x190ull) : 0ull));
         }
       }
-      fprintf(stderr, "[wd] steps=%llu st=%u d40=%u swb=%lu nx0=%lu s438=%u s8c9=%u f200=%u itm=%#llx itm24=%#x itm2c=%#x ldr=%#llx l9c=%u gate=%u gsm=%#llx gbe0=%#llx gA=%#llx gAvt=%#llx g178=%u smgr=%#llx sm60=%u sm8c9=%#x sm1a59=%#x md=%x,%x,%x,%x,%x,%x,%x,%x w=%x,%x,%x,%x,%x,%x,%x,%x ctx=%x,%x,%x,%x,%x,%x draws=%u presents=%u clears=%u\n",
-              (unsigned long long)nx_steps, st, d40, nx_wb_state_n, nx_excl_null_n, s438, s8c9, f200,
+      fprintf(stderr, "[wd] steps=%llu st=%u d40=%u swb=%lu nx0=%lu s328=%#x s330=%#x req=%#llx f348=%#x s438=%u s8c9=%u f200=%u itm=%#llx itm24=%#x itm2c=%#x ldr=%#llx l9c=%u gate=%u gsm=%#llx gbe0=%#llx gA=%#llx gAvt=%#llx g178=%u smgr=%#llx sm60=%u sm8c9=%#x sm1a59=%#x md=%x,%x,%x,%x,%x,%x,%x,%x w=%x,%x,%x,%x,%x,%x,%x,%x ctx=%x,%x,%x,%x,%x,%x draws=%u presents=%u clears=%u\n",
+              (unsigned long long)nx_steps, st, d40, nx_wb_state_n, nx_excl_null_n,
+              (unsigned)(0x3c9f32cull <= nx_mem_size ? *(volatile uint32_t *)(nx_mem + 0x3c9f328ull) : 0),
+              (unsigned)(0x3c9f334ull <= nx_mem_size ? *(volatile uint32_t *)(nx_mem + 0x3c9f330ull) : 0),
+              (unsigned long long)(0x3be6338ull <= nx_mem_size ? *(volatile uint64_t *)(nx_mem + 0x3be6330ull) : 0),
+              (unsigned)(0x3c9f349ull <= nx_mem_size ? *(volatile uint8_t *)(nx_mem + 0x3c9f348ull) : 0),
+              s438, s8c9, f200,
               (unsigned long long)itm0, itm24, itm2c,
               (unsigned long long)ldr, l9c, gate,
               (unsigned long long)gsm, (unsigned long long)gbe0,
