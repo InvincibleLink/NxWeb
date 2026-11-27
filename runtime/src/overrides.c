@@ -997,14 +997,19 @@ int nx_override(Ctx *c, uint64_t a) {
         for (int i = 0; i < 16 && vt + (uint64_t)(i + 1) * 8 <= nx_mem_size; i++)
           fprintf(stderr, " %#llx", (unsigned long long)nx_ld64(c, vt + (uint64_t)i * 8));
         fputc('\n', stderr);
-        { /* Which vtables reference the Demo102_0 request consumer and its
-             wrappers?  (They are never called in a run.) */
-          uint64_t want[3] = { 0x1e4ca98ull, 0x1e4caa0ull, 0x1e4cab4ull };
+        { /* Which vtables/tables reference the scene -> request-consumer chain?
+             Wider data range: the tiny wrapper entrants may live outside the
+             main vtable window. */
+          uint64_t want[14] = { 0x1e2c4f8ull, 0x1e2c544ull, 0x1e2c570ull,
+                                0x1e2ef3cull, 0x1e2ef48ull, 0x1e2ef50ull,
+                                0x1e33e18ull, 0x1e33e20ull, 0x1e33e28ull,
+                                0x1e4ca30ull, 0x1e4ca80ull,
+                                0x1e4ca98ull, 0x1e4caa0ull, 0x1e4cab4ull };
           unsigned found = 0;
-          for (uint64_t a2 = 0x3b00000ull; a2 < 0x3d30000ull && a2 + 8 <= nx_mem_size; a2 += 8) {
+          for (uint64_t a2 = 0x3800000ull; a2 < 0x3e00000ull && a2 + 8 <= nx_mem_size; a2 += 8) {
             uint64_t v = nx_ld64(c, a2);
             int hit = 0;
-            for (int k = 0; k < 3; k++) if (v == want[k]) { hit = 1; break; }
+            for (int k = 0; k < 14; k++) if (v == want[k]) { hit = 1; break; }
             if (!hit) continue;
             if (found++ < 12)
               fprintf(stderr, "[vtx] slot=%#llx val=%#llx n1=%#llx n2=%#llx\n",
@@ -1059,6 +1064,18 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)a, sc2, (unsigned long long)c->x[30],
                 (unsigned long long)c->x[8], (unsigned long long)req,
                 (unsigned)(0x3c9f349ull <= nx_mem_size ? *(uint8_t *)(nx_mem + 0x3c9f348ull) : 0xffu),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x1e2c570ull || a == 0x1e2ef50ull || a == 0x1e33e28ull ||
+        a == 0x1e4ca30ull || a == 0x1e4ca80ull || a == 0x1e4cab4ull) {
+      /* Scene -> request-consumer chain: the three scene functions call
+         0x1e4ca30 -> 0x1e4ca80 -> wrappers -> 0x1e4cab4 (Demo102_0 start). */
+      static unsigned chn;
+      uint64_t req = (0x3be6338ull <= nx_mem_size) ? nx_ld64(c, 0x3be6330ull) : 0;
+      if (chn++ < 30)
+        fprintf(stderr, "[chn] a=%#llx n=%u lr=%#llx req=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, chn, (unsigned long long)c->x[30],
+                (unsigned long long)req,
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
     if (a == 0x1def180ull || a == 0x1dff0dcull) {
