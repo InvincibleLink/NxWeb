@@ -1014,6 +1014,24 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)sq, (unsigned long long)vt,
                 (unsigned long long)fn, s8, nx_host_tid());
     }
+    { /* Demo102_0 request consumers: per-function budget, so one polling
+         loop cannot hide the others. */
+      static unsigned csm[6];
+      int idx = -1;
+      switch (a) {
+        case 0x1defe80ull: idx = 0; break;
+        case 0x1df07bcull: idx = 1; break;
+        case 0x1e0096cull: idx = 2; break;
+        case 0x1e00b70ull: idx = 3; break;
+        case 0x1e105dcull: idx = 4; break;
+        case 0x1e1d0bcull: idx = 5; break;
+        default: break;
+      }
+      if (idx >= 0 && csm[idx]++ < 4)
+        fprintf(stderr, "[csm] i=%d a=%#llx lr=%#llx st=%u tid=%u\n", idx,
+                (unsigned long long)a, (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
     if (a == 0x1e20250ull) {
       /* The sequence installer (writes [scene+0x2a8] at 0x1e205dc).  Log the
          call sites so the boot sequence and the (missing) title-sequence
