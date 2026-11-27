@@ -988,6 +988,15 @@ int nx_override(Ctx *c, uint64_t a) {
           fprintf(stderr, "[jto]  st=%u off=%d target=%#llx\n", s, off,
                   (unsigned long long)(base + (int64_t)off));
         }
+        /* The sequence class vtable is a static object filled by relocations;
+           dump its slots and the global the st=12 handler consults. */
+        uint64_t vt = 0x3b6c078ull;
+        fprintf(stderr, "[vt] vt=%#llx g2856=%#llx:",
+                (unsigned long long)vt,
+                (unsigned long long)nx_ld64(c, 0x3cc4000ull + 2856ull));
+        for (int i = 0; i < 16 && vt + (uint64_t)(i + 1) * 8 <= nx_mem_size; i++)
+          fprintf(stderr, " %#llx", (unsigned long long)nx_ld64(c, vt + (uint64_t)i * 8));
+        fputc('\n', stderr);
       }
     }
     if (a == 0x1e08148ull) {
@@ -1777,7 +1786,16 @@ int nx_override(Ctx *c, uint64_t a) {
     }
   }
   if (a == 0x2c8b190ull) nx_latch_cb++;  /* TEMP DEBUG */
-  if (a == 0x1e0b330ull) { nx_evt_calls++; nx_evt_w0 = c->x[0]; nx_evt_w1 = c->x[1]; } /* TEMP DEBUG */
+  if (a == 0x1e0b330ull) { nx_evt_calls++; nx_evt_w0 = c->x[0]; nx_evt_w1 = c->x[1];
+    /* Bounded: the scene-request/event handler's call site shows which
+       subsystem produces the -99 request (the boot sequence installer). */
+    static unsigned evn;
+    if (evn++ < 8)
+      fprintf(stderr, "[evt] w0=%#llx w1=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+              (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  } /* TEMP DEBUG */
   if (a == 0x1e200d0ull) nx_sc_calls++; /* TEMP DEBUG */
   { /* TEMP DEBUG: startup-flow / scene / job-manager entry probes.
        nx_override is reached through the dispatcher for every call target, so
