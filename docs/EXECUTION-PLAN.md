@@ -628,6 +628,8 @@
   - **修正（2026-11-27，已验证）**：所有运行中 **没有任何 `appletOE`/`applet` IPC 流量** —— 系统 applet 假设不成立；`0x1df20b0` 是引擎内部对象的 update 方法。
   - **标题 demo 请求（2026-11-27，已验证）**：`-99` 事件前，序列 tick（`0x1df2bb0`）调用场景请求 `0x1e200d0`，参数字符串为 **"Demo102_0"**（`0x36c1041`；另有空串 `0x3711714` 与 vtable `0x3a6e6c0`），随后以 `w1=1` 发 `-99` 给 `0x1e0b330` 安装 OpenWorldStage_Custom。即 boot 时引擎已在请求**标题 demo（Demo102_0）**，与随后装载 Title 资源一致。
   - 下一步：确认 `0x1e200d0` 对 "Demo102_0" 的请求如何被消费（请求对象/场景对象字段），以及标题 demo 的播放为何没有发生（序列在装载完成即结束/回 0）。
+  - **demo 数据未加载（2026-11-27，已验证）**：900 s 运行中 `[fs]` 打开并读取了 `content:/Pack/Title.pack`、`TitleBG.pack`、`TitleBG_USen.pack`（tid 10/12 各一份），但**没有任何 "Demo" 文件被打开**；结合此前“真实场景（Title/Field）的 program 从未创建”，说明 `Demo102_0` 请求只被登记，demo/标题场景的启动与数据加载没有发生。
+  - 下一步：跟踪 `0x1e200d0` 请求对象在 `0x1e0b330` 安装序列前后被写入哪个字段、由谁消费（scene manager/demo player），以及为何 Title 资源已装载却没有创建场景/着色器。
 
 
 
