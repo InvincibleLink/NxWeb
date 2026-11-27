@@ -201,6 +201,25 @@ extern int nx_w_rqn;
 static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
   static int n;
   static int ln;
+  /* A17: who stores the scene-start chain's function pointers?  The trigger
+     lives in a runtime-constructed closure/heap object, so catch the store of
+     the chain entrants themselves. */
+  if (sz == 8) {
+    static const uint64_t want[8] = {
+      0x1e2c4f8ull, 0x1e2c544ull, 0x1e2ef3cull, 0x1e2ef48ull,
+      0x1e33e18ull, 0x1e33e20ull, 0x1e4ca30ull, 0x1e4ca80ull,
+    };
+    for (int k = 0; k < 8; k++) {
+      if (v != want[k]) continue;
+      static unsigned wsv;
+      if (wsv++ < 24)
+        fprintf(stderr, "[wsv] v=%#llx a=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)v, (unsigned long long)a,
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      break;
+    }
+  }
   { /* TEMP DEBUG: lifecycle of the loader job completion event words. */
     static unsigned ev500, evc500;
     if ((a == 0x1496d500ull || a == 0x1496d504ull) && ev500++ < 300)
