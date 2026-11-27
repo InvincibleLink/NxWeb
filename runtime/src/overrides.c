@@ -697,6 +697,37 @@ int nx_override(Ctx *c, uint64_t a) {
                       (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
           }
         }
+        if (n <= 4096) {
+          /* A17: does this bulk copy move any scene-start chain pointer?  The
+             closures are built through these fast paths, bypassing the store
+             hook. */
+          static const uint64_t want[14] = {
+            0x1e2c4f8ull, 0x1e2c544ull, 0x1e2c570ull,
+            0x1e2ef3cull, 0x1e2ef48ull, 0x1e2ef50ull,
+            0x1e33e18ull, 0x1e33e20ull, 0x1e33e28ull,
+            0x1e4ca30ull, 0x1e4ca80ull,
+            0x1e4ca98ull, 0x1e4caa0ull, 0x1e4cab4ull,
+          };
+          static unsigned cpn;
+          uint64_t bases[2] = { dst, (a != 0x44f7a70ull) ? src : 0 };
+          for (int wb = 0; wb < 2; wb++) {
+            uint64_t b = bases[wb];
+            if (!b || b + n > nx_mem_size) continue;
+            for (uint64_t off = 0; off + 8 <= n; off += 8) {
+              uint64_t v = *(volatile uint64_t *)(nx_mem + b + off);
+              int hit = 0;
+              for (int k = 0; k < 14; k++) if (v == want[k]) { hit = 1; break; }
+              if (!hit) continue;
+              if (cpn++ < 24)
+                fprintf(stderr, "[cp] %s=%#llx off=%#llx v=%#llx lr=%#llx st=%u tid=%u\n",
+                        wb ? "src" : "dst", (unsigned long long)b,
+                        (unsigned long long)off, (unsigned long long)v,
+                        (unsigned long long)c->x[30],
+                        (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+              break;
+            }
+          }
+        }
         uint8_t *d = nx_mem + nx_g2p(dst, (size_t)n, c->pc);
         if (a == 0x44f7a70ull) {
           memset(d, (int)(uint8_t)src, (size_t)n);
@@ -1006,8 +1037,8 @@ int nx_override(Ctx *c, uint64_t a) {
                                 0x1e4ca30ull, 0x1e4ca80ull,
                                 0x1e4ca98ull, 0x1e4caa0ull, 0x1e4cab4ull };
           unsigned found = 0;
-          for (uint64_t a2 = 0x3800000ull; a2 < 0x3e00000ull && a2 + 8 <= nx_mem_size; a2 += 8) {
-            uint64_t v = nx_ld64(c, a2);
+          for (uint64_t a2 = 0x1000000ull; a2 + 8 <= 0x3e10000ull && a2 + 8 <= nx_mem_size; a2 += 8) {
+            uint64_t v = *(volatile uint64_t *)(nx_mem + a2);
             int hit = 0;
             for (int k = 0; k < 14; k++) if (v == want[k]) { hit = 1; break; }
             if (!hit) continue;
