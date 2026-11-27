@@ -411,6 +411,20 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
   }
+  /* A17 guest side: the flow state-0 handler 0x1e07bf0 waits for
+     [scene+0x2a8]; after the load the sequence object moves to +0x2a0 and
+     +0x2a8 is cleared.  Log both writers to find the producer. */
+  if (sz == 8 && a >= 0x2a0) {
+    uint64_t sc2 = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
+    if (sc2 && (a == sc2 + 0x2a0ull || a == sc2 + 0x2a8ull)) {
+      static unsigned s2a;
+      if (s2a++ < 40)
+        fprintf(stderr, "[s2a] off=%#llx v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)(a - sc2), (unsigned long long)v,
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
   if (sz == 4 && a >= 0xd0) {
     uint64_t tb = (0x3cc4a48ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3cc4a40ull) : 0;
     if (tb && a == tb + 0xd0ull) {

@@ -990,6 +990,17 @@ int nx_override(Ctx *c, uint64_t a) {
         }
       }
     }
+    if (a == 0x1e20250ull) {
+      /* The sequence installer (writes [scene+0x2a8] at 0x1e205dc).  Log the
+         call sites so the boot sequence and the (missing) title-sequence
+         installation can be told apart. */
+      static unsigned s2c;
+      if (s2c++ < 24)
+        fprintf(stderr, "[s2c] lr=%#llx x0=%#llx x1=%#llx x2=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->x[30], (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
     if (a == 0x2c4c930ull) {
       /* A17 controlled fix — "state write-back first / re-submission release".
          The scene load task d800 ([scene+0x8d0]) is left at status 3
