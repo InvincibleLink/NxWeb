@@ -1032,6 +1032,20 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)a, (unsigned long long)c->x[30],
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
+    if (a == 0x1e00b70ull || a == 0x1e01124ull) {
+      /* Demo102_0 consumer / state-write point: log the flow state word
+         [x24+0x480] and x8 (the value stored there). */
+      static unsigned cst;
+      if (cst++ < 8) {
+        uint64_t x24 = c->x[24];
+        uint32_t v = (x24 && x24 + 0x484ull <= nx_mem_size)
+          ? nx_ld32(c, x24 + 0x480ull) : 0xdeadbeefu;
+        fprintf(stderr, "[cst] a=%#llx x8=%#llx x24=%#llx f480=%#x st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[8],
+                (unsigned long long)x24, v,
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      }
+    }
     if (a == 0x1e20250ull) {
       /* The sequence installer (writes [scene+0x2a8] at 0x1e205dc).  Log the
          call sites so the boot sequence and the (missing) title-sequence
