@@ -1032,6 +1032,16 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)a, (unsigned long long)c->x[30],
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
+    if (a == 0x1df20b0ull) {
+      /* App/sequence update: who drives it, and how often?  The sequence tick
+         (and the -99 scene request) sits below this call. */
+      static unsigned aun;
+      if (aun++ < 24)
+        fprintf(stderr, "[au] lr=%#llx x0=%#llx x1=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->x[30], (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
     if (a == 0x1e00b70ull || a == 0x1e01124ull) {
       /* Demo102_0 consumer / state-write point: log the flow state word
          [x24+0x480] and x8 (the value stored there). */
