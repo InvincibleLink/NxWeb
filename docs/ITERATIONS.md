@@ -5,6 +5,26 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 / A17 — Reflected uniform slots and a reproducible baseline
+
+**Date:** 2026-11-28
+**Goal:** Correct Maxwell constant-buffer slot to NVN uniform-index mapping, validate actual browser uploads, and collect A17 exclusive-store completion evidence without changing guest state semantics.
+
+**Planned validation:** Default three-module incremental build; official r0/r1/r2/gpu/r3/r4 gates; focused uniform-binding regression; one bounded exp23 browser run with logs and screenshot under `/tmp/nxweb-20261128-*`.
+
+**Completed:**
+- [x] Default three-module incremental build and all six official gates (6 passed, 6.0 s).
+- [x] Local reference `totk_xlate/Service.cs::Reflect` confirms Maxwell banks 3..16 map to NVN uniform indices 0..13. Preserve banks as `resources[].cbuf_slot` through binding renumbering; migrate resumed caches and provide `--refresh-reflection` without requiring the inventory/translator. Upgraded 9744 of 10047 local entries.
+- [x] Replay selects uniforms by stage and reflected bank, never by SPIR-V binding. Reserved/unreflected/unbound slots and failed uploads remain counted; at most 32 diagnostic notes. Expose counters in worker snapshots; no C/JS packet ABI change.
+- [x] Two Python regressions pass. Two Chrome regressions pass, including real VS+PS GPU pixel readback `[51,153,255,255]` with sparse banks, deliberately misleading binding indices, per-stage decoys and shifted fragment bindings.
+- [x] Pre-existing diagnostics and configuration deletion identified and preserved outside the milestone staging scope.
+
+**Not completed:** Real-game default 150 s / exp23 300 s validation is running. Title-screen visibility and A17 root cause remain unverified.
+**Next goal:** Inspect actual uniform counters, screenshots and A17 task/stage changes from both bounded runs; keep title acceptance unchecked until visible evidence exists.
+**Evidence:** `/tmp/nxweb-20261128-build.log`, `/tmp/nxweb-20261128-gates-baseline.log`, `/tmp/nxweb-20261128-uniforms.log`; `python3 -m unittest discover -s tests/shader -v`; `tests/browser/uniforms.spec.mjs`. This entry tracks only the current session's changes.
+
+---
+
 ## C3 — 呈现纹理捕获（窗口交换链）
 
 **Date:** 2026-11-27

@@ -4,7 +4,9 @@ Run Nintendo Switch games in a desktop browser through **WebAssembly**, built on
 static-recompilation ideas of [MacNativeGames](https://github.com/InvincibleLink/MacNativeGames) and
 [NX2Apple](https://github.com/LNPANDY/NX2Apple) (both MIT).
 
-> Status: **R3 — wasm loader and first guest execution**. BOTW `nn::init::Start` runs in Chrome and reaches the `sm:` IPC; see
+> Status: **R6 — title-screen bring-up**. BOTW reaches `nnMain`, NVN initialization
+> and WebGPU draw replay in Chrome. Reflected uniform bindings are verified with
+> synthetic pixel readback; the title screen and playable scene remain unverified. See
 > [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/ITERATIONS.md](docs/ITERATIONS.md).
 
 ## How it works
@@ -36,6 +38,14 @@ research project, not affiliated with Nintendo.
 source ./tools/env.sh     # activates emsdk + venv
 npm test                  # R0 go/no-go spikes in headless Chromium
 npm run serve             # COOP/COEP server at http://localhost:8080
+```
+
+After updating an existing shader cache, refresh its constant-buffer reflection
+without retranslating shaders:
+
+```sh
+python3 tools/shader/translate_wgsl.py --refresh-reflection
+npx playwright test tests/browser/uniforms.spec.mjs
 ```
 
 Then open `http://localhost:8080` in VS Code's **Simple Browser**

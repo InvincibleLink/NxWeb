@@ -3,6 +3,15 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 本轮执行 — 2026-11-28（C3 uniform 绑定与 A17 证据）
+- [x] 阅读开发规范、ROADMAP、执行计划与最新迭代；核对当前分支 `wip/a17-diagnostics`。保留会话开始前的全部未提交诊断改动与配置删除，不将其混入本轮提交。
+- [x] 构建/门禁基线：默认三模块增量构建 exit=0；官方 r0/r1/r2/gpu/r3/r4 **6 passed (6.0s)**。构建与门禁日志 `/tmp/nxweb-20261128-build.log`、`/tmp/nxweb-20261128-gates-baseline.log`。未删除或 relift 生成目录。
+- [x] C3 绑定修复：本地参考 `totk_xlate/Service.cs::Reflect` 确认 cbuf 槽 3–16 → NVN 索引 0–13；`translate_wgsl.py` 将 `.res.json` 槽信息合并为资源表 `cbuf_slot`，支持 `--refresh-reflection` 更新旧缓存，续跑也会升级缓存；本地 **9744/10047** 项获得映射。不再用 SPIR-V binding 查 UBO。manifest schema 1 增加可选字段，不改 C/JS draw packet ABI；旧 manifest 需执行上述刷新命令。
+- [x] 合成数据验证：Python 2 项通过（稀疏槽/绑定重编号、无需 inventory/translator 的幂等迁移）；Chrome 2 项通过（VS 槽5→索引2、PS 槽3→索引0、stage 隔离、PS binding shift、保留槽/缺失反射不误用 UBO）。真实 WebGPU 像素读回 **[51,153,255,255]**。日志 `/tmp/nxweb-20261128-uniforms.log`。保留槽、未反射槽、未绑定和上传失败均单独计数，日志最多 32 条。
+- [~] 真实游戏验证：默认 150 s + exp23 300 s 串行，脚本 `zz_c3_uniform_scene.spec.mjs`；收集实际 uniform 上传数、截图、draw/error 与阶段变化。未见标题前不勾选 C3 验收。
+- [~] A17：默认 build 已包含 `[d8x]`，随 exp23 定向轮收集 task 状态 writer、阶段及错误证据；实验结果不等同默认路径通过。
+- [ ] 达到构建、相关门禁与定向验证通过的节点后，更新本节及 ITERATIONS，仅提交本轮明确修改且已验证的内容。
+
 ## 阶段 A — 资源系统 / 接口对象初始化（当前）
 - [x] A1. 反汇编 `main 0x282d1f0`（含 `0x282d314` 调用点），整理其构造的描述符布局与每个字段来源。
 - [x] A2. 对 `0x282d1f0` 做运行时跟踪：入口参数、关键调用后的描述符字段（尤其 `+0x10`、`+0x38`）。

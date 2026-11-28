@@ -667,6 +667,7 @@ function shaderSnapshot() {
              hit: !!r.entry })),
            draws: drawSnapshot(),
            replay: nvnReplay ? { frames: nvnReplay.frames, draws: nvnReplay.draws,
+                                 uniforms: nvnReplay.uniforms,
                                  skipped: nvnReplay.skipped, reasons: nvnReplay.reasons,
                                  pending: nvnReplay.pending.length,
                                  cached: nvnReplay.pipeCache.size,

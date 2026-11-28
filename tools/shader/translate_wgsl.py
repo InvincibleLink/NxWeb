@@ -175,6 +175,36 @@ def to_wgsl(out_dir: Path, keys: list[str], reports: dict[str, dict]) -> dict[st
     return failed
 
 
+def reflect_cbuf_slots(resources: list[dict], reflection: dict) -> list[dict]:
+    """Keep Maxwell banks through SPIR-V binding renumbering.
+
+    The translator assigns bindings independently of Maxwell constant-buffer
+    slots. NVN user uniform index i lives in bank i+3 (banks 0..2 are driver
+    state); binding numbers and a buffer's rank cannot recover that index.
+    """
+    slots = {b["binding"]: b["slot"] for b in reflection.get("cbufs", [])}
+    out = []
+    for resource in resources:
+        r = {k: v for k, v in resource.items() if k != "cbuf_slot"}
+        if r.get("kind") != "sampler" and r.get("old_binding") in slots:
+            r["cbuf_slot"] = slots[r["old_binding"]]
+        out.append(r)
+    return out
+
+
+def refresh_cbuf_slots(manifest: dict, folder: Path) -> int:
+    """Upgrade resumed caches from saved reflection, without retranslation."""
+    changed = 0
+    for entry in manifest.get("shaders", {}).values():
+        path = folder / entry["res"]
+        reflection = json.loads(path.read_text())
+        resources = reflect_cbuf_slots(entry.get("resources", []), reflection)
+        if resources != entry.get("resources", []):
+            entry["resources"] = resources
+            changed += 1
+    return changed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--inventory", type=Path, default=DEFAULT_INVENTORY)
@@ -185,7 +215,17 @@ def main() -> int:
     ap.add_argument("--limit", type=int)
     ap.add_argument("--skip", type=int, default=0, help="skip this many selected keys (chunked/resumed runs)")
     ap.add_argument("--keep-jobs", action="store_true")
+    ap.add_argument("--refresh-reflection", action="store_true",
+                    help="update existing manifest cbuf slots only; no inventory or translator needed")
     args = ap.parse_args()
+
+    if args.refresh_reflection:
+        path = args.out / "manifest.json"
+        manifest = json.loads(path.read_text())
+        changed = refresh_cbuf_slots(manifest, args.out)
+        path.write_text(json.dumps(manifest, indent=1))
+        print(f"refreshed cbuf slots: {changed}/{len(manifest['shaders'])} shaders")
+        return 0
 
     folder = args.inventory if (args.inventory / "inventory.json").is_file() else args.inventory / "botw160.inventory"
     meta, blob = load_inventory(folder)
@@ -202,6 +242,9 @@ def main() -> int:
             old = {}
         if old.get("schema") == 1 and old.get("generator", "").startswith("tools/shader/translate_wgsl.py"):
             manifest["shaders"] = old.get("shaders", {})
+    refreshed = refresh_cbuf_slots(manifest, args.out)
+    if refreshed:
+        manifest_path.write_text(json.dumps(manifest, indent=1))
     done = {k for k, e in manifest["shaders"].items() if (args.out / e["wgsl"]).is_file()}
     resumed = sum(1 for k in keys if k in done)
     keys = [k for k in keys if k not in done]
@@ -248,7 +291,7 @@ def main() -> int:
                                     "cbufs": len(res.get("cbufs", [])),
                                     "sbufs": len(res.get("sbufs", [])),
                                     "samplers": sampler_of,
-                                    "resources": rep.get("resources", [])}
+                                    "resources": reflect_cbuf_slots(rep.get("resources", []), res)}
     manifest_path.write_text(json.dumps(manifest, indent=1))
     if not args.keep_jobs:
         shutil.rmtree(jobs_dir, ignore_errors=True)

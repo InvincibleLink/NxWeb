@@ -69,6 +69,8 @@ export class NvnReplayer {
     this.draws = 0;
     this.skipped = 0;
     this.reasons = {};
+    this.uniforms = { bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
+    this.uniformNotes = new Set();
     this.stats = { last: null };
     this.pipeCache = new Map();        /* layout signature -> pipeline | {error} */
     this.dummies = new Map();
@@ -778,11 +780,13 @@ export class NvnReplayer {
       for (const [oldTex, newSamp] of Object.entries((entry && entry.samplers) || {}))
         samplerOld.set(Number(newSamp), Number(oldTex));
       for (const [b, info] of bindings) {
-        let old = byNew.has(b) ? byNew.get(b).old_binding : undefined;
+        const resource = byNew.get(b);
+        let old = resource ? resource.old_binding : undefined;
         if (info.space === 'sampler' && (old === undefined || old >= 0x7fffffff))
           old = samplerOld.get(b);
         out.push({ binding: b + shift, space: info.space, stage,
                    wgslType: info.wgslType,
+                   cbufSlot: resource && resource.cbuf_slot,
                    old: old === undefined ? -1 : (old >>> 0) });
       }
     };
@@ -839,8 +843,22 @@ export class NvnReplayer {
     const entries = [];
     for (const b of this.planFor(pipe)) {
       if (b.space === 'uniform') {
-        const ub = pkt.ub.find((u) => u.stage === b.stage && u.idx === b.old);
+        // Maxwell c3..c16 are NVN user uniforms 0..13. The original SPIR-V
+        // binding is allocated by the translator and is not an NVN index.
+        const slot = b.cbufSlot;
+        const idx = Number.isInteger(slot) && slot >= 3 && slot <= 16 ? slot - 3 : -1;
+        const ub = idx >= 0 ? pkt.ub.find((u) => u.stage === b.stage && u.idx === idx) : null;
         const guest = ub ? ub.addr : 0;
+        const status = slot === undefined ? 'unreflected' : idx < 0 ? 'reserved' :
+                       guest ? 'bound' : 'unbound';
+        this.uniforms[status]++;
+        const note = b.stage + ':' + b.binding + ':' + slot + ':' + status;
+        if (this.uniformNotes.size < 32 && !this.uniformNotes.has(note)) {
+          this.uniformNotes.add(note);
+          this.push('nvn-replay: uniform stage=' + b.stage + ' binding=' + b.binding +
+                    ' cbuf=' + (slot === undefined ? '?' : slot) + ' index=' + idx +
+                    ' source=' + status + ' guest=0x' + guest.toString(16));
+        }
         const want = ub ? Math.min(Math.max(16, ub.size || 16), 65536) : 256;
         const key = 'u:' + guest + ':' + want;
         let buf = cache.get(key);
@@ -849,6 +867,7 @@ export class NvnReplayer {
                                  GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
         }
         if (!buf) {
+          if (guest) this.uniforms.uploadFailed++;
           buf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM,
                                       mappedAtCreation: true });
           buf.unmap();
