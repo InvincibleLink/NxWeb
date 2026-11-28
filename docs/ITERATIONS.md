@@ -5,6 +5,25 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Actual sampler bindings and immutable attachment views
+
+**Date:** 2026-11-29
+**Goal:** Resolve the real-game 3D-resource/2D-shader mismatch and retain NVN attachment view selection through command recording.
+
+**Completed:**
+- Implement the copyable 16-byte NVN view setters/getters/Compare; correct pool-view field offsets against the pinned reference `view_t`. Record the actual a3/a5 render-target views in existing 24-word snapshots without changing the draw-packet ABI.
+- Preserve texture handle/cbuf/type reflection, decode the c2 combined/separate table slot from the packed handle instead of ranking resource bindings, and upgrade 7628/10047 local cache entries. Keep legacy mapping for manifests without decoded slots. Capture at most eight complete mismatched bindings with program, shader keys and all NVN texture descriptors.
+- Cache sampled views per binding's target/mip/layer/swizzle while sharing the original GPUTexture. Preserve render-target mip count and use selected mip dimensions for viewport/scissor defaults.
+- Default three-module incremental build succeeds. Native copied-view snapshots pass under ASan/UBSan (1 test); shader reflection passes 3 tests. Official six gates plus GPU regressions pass **14/14 (8.4 s)**, including sparse texture slot 5 versus decoy slot 0 and red/green readback from different faces/mips of one cube storage.
+
+**Real-game evidence:** The first 300 s exp23 run (`-slots`) passes strict checks: **4782 draws / 4782 bound uniforms, zero unbound/upload failures/GPU errors, no replay failure reasons or pipeline errors**. It reaches sampled stage 0→4→5 / task 3; this does not cover the later MRT/title path or prove the old mismatch absent there. A 600 s stop-on-error run of the complete view implementation (`-views600`) is in progress.
+
+**Not completed:** Title/Great Plateau/default-path acceptance, A17 completion writer, format reinterpretation and depth/stencil sampling aspect. exp23 changes loader progression and remains diagnostic evidence.
+**Next goal:** Inspect the longer run's actual GPU/state coverage and continue from its first concrete blocker.
+**Evidence:** `/tmp/nxweb-20261129-views-complete-build.log`, `/tmp/nxweb-20261129-view-gates.log`, `/tmp/nxweb-20261129-c3-exp23-slots.{log,json,png}`; `tests/runtime/test_nvn_view.py`, `tests/shader/test_cbuf_reflection.py`, `tests/browser/{texture-slots,texture-view-selection,cube-views}.spec.mjs`.
+
+---
+
 ## C3 / A17 — Reflected uniform slots and a reproducible baseline
 
 **Date:** 2026-11-28

@@ -12,7 +12,7 @@
 // offscreen render targets are ignored, so every batch goes to the canvas.
 
 import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
-import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent } from './nvn-texture.js';
+import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
    24-bit packed formats have no WebGPU equivalent and are omitted; an attribute
@@ -70,6 +70,7 @@ export class NvnReplayer {
     this.skipped = 0;
     this.reasons = {};
     this.pipelineErrors = [];
+    this.bindingDiagnostics = [];
     this.uniforms = { bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
     this.uniformNotes = new Set();
     this.stats = { last: null };
@@ -172,7 +173,7 @@ export class NvnReplayer {
       pkg_block_h: u[13],
       swizzle: [u[14] & 15, (u[14] >>> 4) & 15, (u[14] >>> 8) & 15, (u[14] >>> 12) & 15],
       view: { baseLevel: u[15], levels: u[16], minLayer: u[17], layers: u[18],
-              format: u[19] === 0xffffffff ? -1 : u[19], target: u[20],
+              format: u[19] === 0xffffffff ? -1 : u[19], target: u[20] === 0xffffffff ? null : u[20],
               swizzle: u[21] === 0xffffffff ? null
                 : [u[21] & 15, (u[21] >>> 4) & 15, (u[21] >>> 8) & 15, (u[21] >>> 12) & 15] },
     };
@@ -206,7 +207,7 @@ export class NvnReplayer {
     }
     const key = this.storageKey(desc, fb.wgsl);
     const hit = this.store.get(key);
-    if (hit) return hit;
+    if (hit) return this.sampledView(hit, desc);
     const layout = texLayout(desc);
     const decoded = decodeTexture(desc, layout, this.getModule().HEAPU8, desc.host);
     if (!decoded) {
@@ -231,21 +232,7 @@ export class NvnReplayer {
                   ' nz=' + (tot ? (100 * nz / tot).toFixed(1) : '?') + '%');
       }
       const tex = uploadTexture(device, decoded);
-      const v = desc.view || {};
-      let baseMipLevel = Math.max(0, Math.min(v.baseLevel || 0, decoded.mipLevelCount - 1));
-      let mipLevelCount = v.levels ? Math.min(v.levels, decoded.mipLevelCount - baseMipLevel)
-                                   : decoded.mipLevelCount - baseMipLevel;
-      let baseArrayLayer = v.minLayer || 0;
-      let arrayLayerCount = v.layers || (decoded.depthOrArrayLayers - baseArrayLayer);
-      if (decoded.viewDimension === 'cube' || decoded.viewDimension === 'cube-array') {
-        baseArrayLayer = Math.floor(baseArrayLayer / 6) * 6;
-        arrayLayerCount = Math.max(6, Math.floor(arrayLayerCount / 6) * 6);
-      }
-      const viewDesc = { dimension: decoded.viewDimension, baseMipLevel,
-                         mipLevelCount, baseArrayLayer, arrayLayerCount };
-      const sw = desc.view && desc.view.swizzle ? desc.view.swizzle : decoded.swizzle;
-      if (sw) viewDesc.swizzle = sw;
-      const entry = { tex, view: tex.createView(viewDesc), format: decoded.format,
+      const entry = { tex, view: tex.createView({ dimension: decoded.viewDimension }), format: decoded.format,
                       width: decoded.width, height: decoded.height,
                       refresh: { desc, host: desc.host, size: layout.size } };
       entry.sig = this.storageSig(desc.host, layout.size);
@@ -255,13 +242,36 @@ export class NvnReplayer {
         this.push('nvn-replay: first texture ' + decoded.width + 'x' + decoded.height +
                   ' ' + decoded.format + ' (' + desc.width + 'x' + desc.height +
                   ' fmt 0x' + desc.format.toString(16) + ')');
-      return entry;
+      return this.sampledView(entry, desc);
     } catch (e) {
       this.texSkipped++;
       if (this.texSkipped === 1)
         this.push('nvn-replay: texture upload error: ' + String((e && e.message) || e).slice(0, 200));
       return null;
     }
+  }
+
+  sampledView(entry, desc) {
+    const v = desc.view || {};
+    const extent = textureExtent({ ...desc, target: v.target ?? desc.target });
+    const dimension = extent ? extent.viewDimension : entry.tex.dimension;
+    const baseMipLevel = v.baseLevel || 0;
+    const descriptor = { dimension, baseMipLevel,
+      mipLevelCount: v.levels || entry.tex.mipLevelCount - baseMipLevel };
+    if (dimension !== '3d' && dimension !== '1d') {
+      descriptor.baseArrayLayer = v.minLayer || 0;
+      descriptor.arrayLayerCount = dimension === '2d' ? 1 : dimension === 'cube' ? 6 :
+        v.layers || entry.tex.depthOrArrayLayers - descriptor.baseArrayLayer;
+    }
+    const sw = swizzleString(v.swizzle || desc.swizzle);
+    if (sw) descriptor.swizzle = sw;
+    const key = JSON.stringify(descriptor);
+    if (!entry.sampledViews) entry.sampledViews = new Map();
+    if (!entry.sampledViews.has(key)) {
+      entry.sampledViews.set(key, { ...entry, view: entry.tex.createView(descriptor) });
+      if (entry.sampledViews.size > 64) entry.sampledViews.delete(entry.sampledViews.keys().next().value);
+    }
+    return entry.sampledViews.get(key);
   }
 
   /* Render-target texture: same store, created as an attachment (no upload). */
@@ -301,6 +311,7 @@ export class NvnReplayer {
       if (!extent) { why('target' + desc.target); return null; }
       const tex = device.createTexture({
         size: extent.size, dimension: extent.dimension, format: fb.wgsl,
+        mipLevelCount: Math.max(1, desc.levels || 1),
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
                GPUTextureUsage.COPY_SRC,
       });
@@ -820,6 +831,9 @@ export class NvnReplayer {
         out.push({ binding: b + shift, space: info.space, stage,
                    wgslType: info.wgslType,
                    cbufSlot: resource && resource.cbuf_slot,
+                   textureSlot: resource && resource.texture_slot,
+                   textureHandle: resource && resource.texture_handle,
+                   textureCbufSlot: resource && resource.texture_cbuf_slot,
                    old: old === undefined ? -1 : (old >>> 0) });
       }
     };
@@ -854,6 +868,7 @@ export class NvnReplayer {
      textures interleaved), so the slot is the texture's rank among the stage's
      texture bindings, not its binding number. */
   textureOrdinal(pipe, b) {
+    if (Number.isInteger(b.textureSlot)) return b.textureSlot;
     if (!pipe.texOrd) {
       const map = new Map();
       const per = new Map();
@@ -921,6 +936,19 @@ export class NvnReplayer {
         const ord = this.textureOrdinal(pipe, b);
         const bound = ord >= 0 ? pkt.tex.find((t) => t.stage === b.stage && t.idx === ord) : null;
         if (bound) {
+          const desc = this.textureDesc(bound.handle, bound.serial);
+          const expected = /cube_array/.test(b.wgslType) ? 'cube-array' : /cube/.test(b.wgslType) ? 'cube' :
+                           /3d/.test(b.wgslType) ? '3d' : /2d_array/.test(b.wgslType) ? '2d-array' : '2d';
+          const extent = desc && textureExtent(desc);
+          if (extent && extent.viewDimension !== expected && this.bindingDiagnostics.length < 8) {
+            const note = { program: pkt.prog, vs: pipe.vs, ps: pipe.ps, binding: b, ordinal: ord,
+              bound, desc, all: pkt.tex.map((t) => ({ ...t, desc: this.textureDesc(t.handle, t.serial) })) };
+            const id = pipe.vs + ':' + pipe.ps + ':' + b.binding;
+            if (!this.bindingDiagnostics.some((x) => x.id === id)) {
+              this.bindingDiagnostics.push({ id, ...note });
+              this.push('[tex-binding] ' + JSON.stringify(note));
+            }
+          }
           const t = this.textureFor(device, bound.handle, bound.serial);
           if (t) view = t.view;
         } else {
@@ -1050,7 +1078,12 @@ export class NvnReplayer {
           }
           const pass = enc.beginRenderPass({ colorAttachments: colors,
                                              depthStencilAttachment: depth || undefined });
-          const t0 = this.targetTexture(device, g.items[0].p.rtsnap.find((x) => x));
+          const firstSerial = g.items[0].p.rtsnap.find((x) => x);
+          const baseTarget = this.targetTexture(device, firstSerial);
+          const targetDesc = this.textureDesc(0, firstSerial);
+          const level = targetDesc?.view?.baseLevel || 0;
+          const t0 = { ...baseTarget, width: Math.max(1, baseTarget.width >> level),
+                       height: Math.max(1, baseTarget.height >> level) };
           pass.setViewport(0, 0, t0.width, t0.height, 0, 1);
           for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0);
           pass.end();

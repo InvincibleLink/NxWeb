@@ -5,14 +5,16 @@ import fs from 'node:fs';
 // acceptance. exp23 changes guest state progression and is kept explicit.
 const filter = process.env.NXWEB_SCENE_FILTER;
 const suffix = process.env.NXWEB_EVIDENCE_SUFFIX || '';
+const prefix = process.env.NXWEB_EVIDENCE_PREFIX || '/tmp/nxweb-20261128-c3';
 const stopOnError = process.env.NXWEB_SCENE_STOP_ON_ERROR === '1';
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
-  .filter(([name]) => !filter || name === filter)) {
+  .filter(([name]) => !filter || name === filter)
+  .map(([name, duration, exp]) => [name, Number(process.env.NXWEB_SCENE_DURATION_MS) || duration, exp])) {
   test(`C3 reflected uniforms in BOTW (${name})`, async ({ page }) => {
     test.setTimeout(duration + 90000);
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
-    const stem = `/tmp/nxweb-20261128-c3-${name}${suffix}`;
+    const stem = `${prefix}-${name}${suffix}`;
     await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}`);
     await page.waitForFunction((early) => window.__botwDone === true || (early &&
       ((window.__nxShaders?.replay?.gpuErrors?.count || 0) > 0 ||

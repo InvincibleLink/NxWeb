@@ -16,9 +16,10 @@ test('cube render targets and sampling share the same layered storage', async ({
         depth: array ? 12 : 1, levels: 1, samples: 1, format: 0x25,
         view: { baseLevel: 0, minLayer: array ? 9 : 3 } };
       const replay = new NvnReplayer({ getGpu: () => ({ device }) });
-      replay.textureDesc = () => desc;
+      replay.textureDesc = (_handle, serial) => serial === 2
+        ? { ...desc, view: { baseLevel: 0, minLayer: 0, layers: array ? 12 : 6 } } : desc;
       const entry = replay.targetTexture(device, 1);
-      const sampled = replay.textureFor(device, 1, 1);
+      const sampled = replay.textureFor(device, 1, 2);
       const encoder = device.createCommandEncoder();
       encoder.beginRenderPass({ colorAttachments: [{ view: replay.attachmentView(entry, 1),
         loadOp: 'clear', storeOp: 'store', clearValue: { r: 0.25, g: 0.5, b: 1, a: 1 } }] }).end();
@@ -43,7 +44,7 @@ test('cube render targets and sampling share the same layered storage', async ({
       encoder.copyTextureToBuffer({ texture: target }, { buffer, bytesPerRow: 256 }, [4,4]);
       device.queue.submit([encoder.finish()]);
       await buffer.mapAsync(GPUMapMode.READ);
-      results.push({ layers: entry.tex.depthOrArrayLayers, shared: sampled === entry,
+      results.push({ layers: entry.tex.depthOrArrayLayers, shared: sampled.tex === entry.tex,
         pixel: [...new Uint8Array(buffer.getMappedRange(), 0, 4)] });
       buffer.unmap(); buffer.destroy(); target.destroy(); entry.tex.destroy();
     }

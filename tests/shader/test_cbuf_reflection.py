@@ -15,6 +15,17 @@ spec.loader.exec_module(shader)
 
 
 class CbufReflectionTests(unittest.TestCase):
+    def test_texture_slots_are_driver_word_offsets_not_binding_ranks(self):
+        self.assertEqual(shader.texture_slot((0x20 + 8 * 5) // 4, 2), 5)
+        self.assertEqual(shader.texture_slot(0x30000000 | ((0x168 + 8 * 7) // 4), 2), 7)
+        self.assertIsNone(shader.texture_slot((0x20 + 8 * 5) // 4, 3))
+        self.assertIsNone(shader.texture_slot(1, 2))
+        r = shader.reflect_cbuf_slots([{"binding": 1, "old_binding": 8, "kind": "image"}],
+          {"textures": [{"binding": 8, "handle": (0x20 + 8 * 5) // 4,
+                         "cbuf_slot": 2, "type": 1}]})[0]
+        self.assertEqual(r["texture_slot"], 5)
+        self.assertEqual(r["binding"], 1)
+
     def test_sparse_banks_survive_binding_renumbering(self):
         resources = [
             {"binding": 0, "old_binding": 0, "kind": "other"},  # support buffer

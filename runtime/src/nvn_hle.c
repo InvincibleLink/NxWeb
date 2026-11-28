@@ -9,6 +9,7 @@
 // piece is always visible.
 #include "cpu.h"
 #include "sha256.h"
+#include "nvn_view.h"
 
 #define NVN_ENTRY_BASE   0x0F000000ull
 #define NVN_ENTRY_STRIDE 0x10ull
@@ -117,6 +118,7 @@ static uint32_t g_tex_small_logged;
 static uint32_t g_tex_storage_logged;
 static uint32_t tex_snap_intern(uint32_t id);        /* defined with the exports */
 static uint32_t tex_snap_intern_ptr(uint64_t tp);    /* texture object pointer */
+static uint32_t tex_snap_intern_view(Ctx *c, uint64_t tp, uint64_t view);
 
 /* Sampler pool state. Combined texture handles carry the sampler id in bits
    20..31, and separate sampler handles are id<<20, so a draw only ever names
@@ -1163,6 +1165,44 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   if (name_is(n, "nvnDeviceGetSeparateSamplerHandle")) {
     c->x[0] = ((uint64_t)a1 & 0xFFFu) << 20; return 1;
   }
+  if (name_is(n, "nvnTextureViewSetDefaults") || name_is(n, "nvnTextureViewSetLevels") ||
+      name_is(n, "nvnTextureViewSetLayers") || name_is(n, "nvnTextureViewSetFormat") ||
+      name_is(n, "nvnTextureViewSetTarget") || name_is(n, "nvnTextureViewSetSwizzle") ||
+      name_is(n, "nvnTextureViewSetDepthStencilMode") ||
+      name_is(n, "nvnTextureViewGetLevels") || name_is(n, "nvnTextureViewGetLayers") ||
+      name_is(n, "nvnTextureViewGetFormat") || name_is(n, "nvnTextureViewGetTarget") ||
+      name_is(n, "nvnTextureViewGetSwizzle") || name_is(n, "nvnTextureViewGetDepthStencilMode") ||
+      name_is(n, "nvnTextureViewCompare")) {
+    uint8_t *v = nx_mem + nx_g2p(a0, 16, c->pc);
+    if (name_is(n, "nvnTextureViewSetDefaults")) memset(v, 0, 16);
+    else if (name_is(n, "nvnTextureViewSetLevels")) nx_nvn_view_levels(v, (unsigned)a1, (unsigned)a2);
+    else if (name_is(n, "nvnTextureViewSetLayers")) nx_nvn_view_layers(v, (unsigned)a1, (unsigned)a2);
+    else if (name_is(n, "nvnTextureViewSetFormat")) { v[0] |= 4; nx_nvn_view_u16(v, 4, (uint16_t)a1); }
+    else if (name_is(n, "nvnTextureViewSetTarget")) { v[0] |= 8; v[1] = (uint8_t)a1; }
+    else if (name_is(n, "nvnTextureViewSetDepthStencilMode")) {
+      v[0] = (v[0] & 0x3fu) | 32u | (((uint8_t)a1 & 3u) << 6);
+    }
+    else if (name_is(n, "nvnTextureViewSetSwizzle")) {
+      v[0] |= 16; v[10] = (uint8_t)a1; v[11] = (uint8_t)a2; v[12] = (uint8_t)a3; v[13] = (uint8_t)a4;
+    } else if (name_is(n, "nvnTextureViewCompare")) {
+      c->x[0] = nx_nvn_view_equal(v, nx_mem + nx_g2p(a1, 16, c->pc)); return 1;
+    } else if (name_is(n, "nvnTextureViewGetFormat") || name_is(n, "nvnTextureViewGetTarget") ||
+               name_is(n, "nvnTextureViewGetDepthStencilMode")) {
+      int format = name_is(n, "nvnTextureViewGetFormat");
+      int target = name_is(n, "nvnTextureViewGetTarget");
+      if (a1) nx_st32(c, a1, format ? nx_nvn_view_read16(v, 4) : target ? v[1] : v[0] >> 6);
+      c->x[0] = (v[0] & (format ? 4 : target ? 8 : 32)) != 0; return 1;
+    } else if (name_is(n, "nvnTextureViewGetSwizzle")) {
+      for (unsigned i = 0; i < 4; i++) if (c->x[1 + i]) nx_st32(c, c->x[1 + i], v[10 + i]);
+      c->x[0] = (v[0] & 16) != 0; return 1;
+    } else {
+      int levels = name_is(n, "nvnTextureViewGetLevels");
+      if (a1) nx_st32(c, a1, levels ? v[2] : nx_nvn_view_read16(v, 6));
+      if (a2) nx_st32(c, a2, levels ? v[3] : nx_nvn_view_read16(v, 8));
+      c->x[0] = (v[0] & (levels ? 1 : 2)) != 0; return 1;
+    }
+    c->x[0] = 0; return 1;
+  }
   if (name_is(n, "nvnTextureBuilderSetDefaults")) {
     NvnObj *o = nvn_obj(a0, O_TEXB, 1);
     if (o) {
@@ -1222,19 +1262,10 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       NvnTexReg *r = &g_tex_reg[id];
       memset(r, 0, sizeof *r);
       r->tex = tp;
-      r->v_format = r->v_swizzle = 0xffffffffu;
-      if (vv) {
-        uint64_t p = nx_g2p(vv, 16, c->pc);
-        if (p + 16 <= nx_mem_size) {
-          const uint8_t *v = nx_mem + p;
-          uint8_t bits = v[0];
-          if (bits & 1)  { r->v_base_level = v[1]; r->v_levels = v[2]; }
-          if (bits & 2)  { memcpy(&r->v_min_layer, v + 4, 2); memcpy(&r->v_layers, v + 6, 2); }
-          if (bits & 4)  { memcpy(&r->v_format, v + 8, 2); }
-          if (bits & 8)  { r->v_target = v[3]; }
-          if (bits & 16) { r->v_swizzle = (uint32_t)v[12] | (uint32_t)v[13] << 4 | (uint32_t)v[14] << 8 | (uint32_t)v[15] << 12; }
-        }
-      }
+      uint32_t vw[24] = {0};
+      nx_nvn_view_words(vv ? nx_mem + nx_g2p(vv, 16, c->pc) : NULL, vw);
+      r->v_base_level = vw[15]; r->v_levels = vw[16]; r->v_min_layer = vw[17]; r->v_layers = vw[18];
+      r->v_format = vw[19]; r->v_target = vw[20]; r->v_swizzle = vw[21];
       {   /* Snapshot the descriptor now: the object may be reused later. */
         NvnTexState *ts = tex_state(c, tp, 0);
         if (ts && ts->magic == NX_TXT_MAGIC) {
@@ -1604,7 +1635,8 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   }
   if (name_is(n, "nvnCommandBufferSetRenderTargets")) {
     /* (cb, n, const NVNtexture *const *color, views, const NVNtexture *depth,
-       depth view). Only the texture pointers matter to the replay. */
+       depth view). Preserve each view at recording time, including when all
+       MRT attachments are faces/mips of the same texture object. */
     NvnCbState *s = cb_state(a0);
     uint64_t n = a1;
     s->ncolor = n < NVN_RT_COLOR ? (uint32_t)n : NVN_RT_COLOR;
@@ -1613,10 +1645,11 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       if (a2 && a2 + i * 8 + 8 <= nx_mem_size)
         memcpy(&h, nx_mem + nx_g2p(a2 + i * 8, 8, c->pc), 8);
       s->color[i] = h;
-      s->rtsnap[i] = h ? tex_snap_intern_ptr(h) : 0;
+      uint64_t view = a3 ? nx_ld64(c, a3 + i * 8) : 0;
+      s->rtsnap[i] = h ? tex_snap_intern_view(c, h, view) : 0;
     }
     s->depth = a4;
-    s->depthsnap = a4 ? tex_snap_intern_ptr(a4) : 0;
+    s->depthsnap = a4 ? tex_snap_intern_view(c, a4, a5) : 0;
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnCommandBufferClearColor") || name_is(n, "nvnCommandBufferClearColori") ||
@@ -1954,6 +1987,7 @@ static uint32_t tex_snap_intern(uint32_t id) {
    and window textures are named by pointer, not by pool id). */
 static int tex_desc_ptr_words(uint64_t tp, uint32_t *w) {
   memset(w, 0, 24 * sizeof *w);
+  nx_nvn_view_words(NULL, w);
   uint32_t fmt = 0, tgt = 0, wd = 0, ht = 0, dp = 0, lv = 0, sm = 0, fl = 0, st = 0, pk = 0, sw = 0;
   uint64_t poolg = 0, off = 0, storage = 0, gpa;
   NvnTexState *s = NULL;
@@ -1992,6 +2026,13 @@ static int tex_desc_ptr_words(uint64_t tp, uint32_t *w) {
 static uint32_t tex_snap_intern_ptr(uint64_t tp) {
   uint32_t w[24];
   if (!tex_desc_ptr_words(tp, w) || w[22] != 1) return 0;
+  return snap_intern_words(w);
+}
+
+static uint32_t tex_snap_intern_view(Ctx *c, uint64_t tp, uint64_t view) {
+  uint32_t w[24];
+  if (!tex_desc_ptr_words(tp, w) || w[22] != 1) return 0;
+  nx_nvn_view_words(view ? nx_mem + nx_g2p(view, 16, c->pc) : NULL, w);
   return snap_intern_words(w);
 }
 

@@ -183,13 +183,39 @@ def reflect_cbuf_slots(resources: list[dict], reflection: dict) -> list[dict]:
     state); binding numbers and a buffer's rank cannot recover that index.
     """
     slots = {b["binding"]: b["slot"] for b in reflection.get("cbufs", [])}
+    textures = {t["binding"]: t for t in reflection.get("textures", [])}
     out = []
     for resource in resources:
-        r = {k: v for k, v in resource.items() if k != "cbuf_slot"}
+        r = {k: v for k, v in resource.items() if k not in
+             {"cbuf_slot", "texture_slot", "texture_handle", "texture_cbuf_slot", "texture_type"}}
         if r.get("kind") != "sampler" and r.get("old_binding") in slots:
             r["cbuf_slot"] = slots[r["old_binding"]]
+        if r.get("kind") != "sampler" and r.get("old_binding") in textures:
+            t = textures[r["old_binding"]]
+            r["texture_handle"] = t["handle"]
+            r["texture_cbuf_slot"] = t["cbuf_slot"]
+            r["texture_type"] = t["type"]
+            slot = texture_slot(t["handle"], t["cbuf_slot"])
+            if slot is not None:
+                r["texture_slot"] = slot
         out.append(r)
     return out
+
+
+def texture_slot(handle: int, cbuf_slot: int) -> int | None:
+    """Decode the reference translator's TexSlot, not resource binding order.
+
+    TextureHandle packs a 14-bit word offset in its low bits. NVN c2's
+    combined table starts at byte 0x20, separate textures at 0x168.
+    """
+    if cbuf_slot >= 0 and (cbuf_slot & 0xffff) != 2:
+        return None
+    offset = (handle & 0x3fff) * 4
+    if 0x168 <= offset < 0x568 and (offset - 0x168) % 8 == 0:
+        return (offset - 0x168) // 8
+    if 0x20 <= offset < 0x120 and (offset - 0x20) % 8 == 0:
+        return (offset - 0x20) // 8
+    return None
 
 
 def refresh_cbuf_slots(manifest: dict, folder: Path) -> int:

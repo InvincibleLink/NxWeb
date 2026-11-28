@@ -3,6 +3,15 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（真实纹理绑定与附件视图）
+
+- [x] 实现 NVNtextureView 的16字节 setters/getters/Compare，按本地参考 `view_t` 修正 pool view 解码的字段偏移；原 SetLevels/SetLayers 等此前落入空桩。SetRenderTargets 把 a3/a5 真实 view 合入24-word快照，不改 draw packet ABI；默认三模块增量构建 exit=0，日志 `/tmp/nxweb-20261129-views-complete-build.log`。
+- [x] 反射保留 texture handle/cbuf_slot/type，从 handle 低14位 word offset 解码 NVN c2 的 combined/separate table 槽号，优先使用真实槽而非资源 binding 排名；本地缓存 **7628/10047** 项更新。旧 manifest 保留兼容路径；未知 handle 未臆造槽号。新增最多8个完整维度不匹配 draw 证据，经 worker snapshot 导出。
+- [x] 采样 view 按每次绑定的 target/level/layer/swizzle 单独缓存，与附件 view 共享同一 GPUTexture；保留 render-target mip 数，viewport 使用所选 mip 尺寸。原生 ASan/UBSan view快照测试 **1 passed**，shader反射 **3 passed**；官方六项加新增/既有 GPU 回归共 **14 passed (8.4s)**，日志 `/tmp/nxweb-20261129-view-gates.log`。真实像素验证稀疏槽5不误取槽0，以及同一 cube 存储不同面/mip 写入后分别采样红/绿；C快照验证6个面不互相覆盖。
+- [x] exp23 300 s 完整轮（`-slots`）严格检查通过：**draws=4782,bound=4782,unbound=0,uploadFailed=0,gpuErrors=0,reasons={},pipelineErrors=[]**；采样阶段0→4→5、task3。证据 `/tmp/nxweb-20261129-c3-exp23-slots.{log,json,png}`。本轮只覆盖加载早段，尚不能证明后段 MRT/标题路径已修复，exp23 不算默认启动验收。
+- [~] 最新完整 view 实现正在串行跑 exp23 **600 s** 遇错留证轮（后缀 `-views600`）；用实际绑定证据决定后续槽/视图/翻译类型修复，不靠改声明或占位资源绕过验证。
+- [ ] 本节点提交后继续核对600 s GPU与状态机证据；标题、大高原、A17 writer及默认路径验收仍未完成。view格式重解释和depth/stencil采样aspect尚未实现，按真实错误推进。
+
 ## 本轮执行 — 2026-11-28（C3 uniform 绑定与 A17 证据）
 
 - [x] 阅读开发规范、ROADMAP、执行计划与最新迭代；核对当前分支 `wip/a17-diagnostics`。保留会话开始前的全部未提交诊断改动与配置删除，不将其混入本轮提交。

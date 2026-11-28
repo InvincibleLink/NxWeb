@@ -11,6 +11,20 @@
 Vendored files will be copied under `third_party/<name>/` with their `LICENSE` and an
 `UPSTREAM.md` recording URL, commit, copied paths and local patches.
 
+## NVN view and texture-slot adaptations (2026-11-29)
+
+- `runtime/include/nvn_view.h` and the view HLE in `runtime/src/nvn_hle.c`
+  follow the compact 16-byte `view_t` layout and accessors in the pinned
+  nxnative engine's `dm/gfx/nvn/{nvn_obj.h,hle_nvn.c}`. Local additions convert
+  copied guest views into immutable descriptor snapshots and compare selected
+  fields without depending on reserved bytes.
+- Texture reflection slot decoding follows `TexSlot` in MacNativeGames
+  `games/totk/tools/totk_xlate/Program.cs`, inspected at
+  `f6260809f6dd8babe7d713be775301031152dc9f`: the low 14-bit texture word
+  offset addresses NVN c2's combined (0x20) or separate (0x168) table.
+  Local code preserves the decoded slot through binding renumbering and keeps
+  legacy manifests readable. No game-derived files are copied into source.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |

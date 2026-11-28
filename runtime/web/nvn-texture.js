@@ -420,7 +420,7 @@ export function textureExtent(desc) {
            dimension: vd.dimension, viewDimension: vd.view };
 }
 
-function swizzleString(sw) {
+export function swizzleString(sw) {
   const map = ['0', '1', 'r', 'g', 'b', 'a'];
   if (!sw) return null;
   const s = sw.map((x) => map[x] || 'r').join('');
