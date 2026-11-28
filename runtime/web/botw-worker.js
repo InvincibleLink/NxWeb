@@ -657,6 +657,7 @@ function shaderSnapshot() {
                                  gpuErrors,
                                  pipelineErrors: nvnReplay.pipelineErrors,
                                  bindingDiagnostics: nvnReplay.bindingDiagnostics,
+                                 feedbackDiagnostics: nvnReplay.feedbackDiagnostics,
                                  textureViewFits: nvnReplay.textureViewFits,
                                  skipped: nvnReplay.skipped, reasons: nvnReplay.reasons,
                                  pending: nvnReplay.pending.length,

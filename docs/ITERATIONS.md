@@ -5,6 +5,23 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## R2 / C3 — Scalar SIMD conversion corrupts display dimensions
+
+**Date:** 2026-11-29
+**Goal:** Repair the measured CPU translation error producing zero-size window textures, then validate actual descriptors and rendering.
+
+**Completed:** Default-path 150 s strict evidence passes (1787 draws, 3574 support bindings, 1787 guest uniforms, zero unreflected/upload/GPU errors), still stage 4 / task 3 and no title. Bounded HLE logs show zero dimensions supplied by guest at `0x22593c0`, `0x2289e2c/40`; no dimension fallback was enlarged. Static tracing reaches the 1280x720 initializer at `0x1e56444..5c`, integer bits loaded through S registers at `0x1e550e8`, and scalar `scvtf` at `0x1e55100/104`. The old emitter converts the source's interpreted float value to int64, producing zero, instead of converting the integer bits to float. The same source-width bug affects UCVTF; scalar SIMD-destination FCVT also incorrectly writes floating values instead of integer bits.
+
+**Implementation / validation:** Correct S/D integer source bits and width, fixed-point scaling, scalar result clearing and saturating rounded integer results (including GPR destinations). Assembly fixtures compare against Unicorn: **1132/1132**; existing FP **20/20** and integer/memory **19/19**. These verify result bits under default FPCR, not complete FPCR/FPSR behavior. Native fixture-only host identity/probe storage repairs missing test link dependencies. Three-module relift/build succeeds (136/136 parts, revision `432362f493b79c72`); full-vector differential recheck and browser validation follow. Content-addressed revision caches keep every previous generated directory and prevent stale generator output reuse without destructive cache deletion.
+
+**Dynamic verification:** Full 128-bit SIMD results still pass 1132/1132. The new wasm passes **17 browser tests (8.1 s)**. Default-path 150 s with explicit nonzero tracked-target assertions passes: 1771 draws, 3542 support bindings, 1771 guest uniforms, zero unreflected/upload/GPU failures and `initHistory.bad=[]`. Tracked seq494/495 now initialize at 1920x1080 / 854x480, then seq513/514 at 1280x720 / 854x480. These varying loading/UI targets must not be equated with the two swapchain textures; present identity remains a separate question. Stage remains 4 / task 3 and the screenshot is not a title. Evidence: `/tmp/nxweb-20261129-c3-default-scalar.{log,json,png}` and `/tmp/nxweb-20261129-scalar-gates.log`.
+
+**Not completed:** Title and A17 completion; C GetStorageSize/Alignment still disagree with the JS block-linear/mip/format footprint. Bounded same-storage read/attachment diagnostics now include shader reference counts, without changing draws or resources. The previous GPU-only `-support600` run fails at 297.6 s / stage 7, task 2: 5706 draws, 11412 support bindings, 6285 guest uniforms, zero unreflected/upload/pipeline failures, two GPU errors for one 32³ R8 texture read/written within a render pass. Cube errors are absent in that coverage; no 600 s stability claim. BC4 attachment skips remain open.
+**Next goal:** Finish the isolated full build, run browser gates, then compare actual window sizes/storage/pixels before investigating the next resource-usage conflict.
+**Evidence:** `/tmp/nxweb-20261129-c3-default-dims.{log,json,png}`, `/tmp/nxweb-20261129-{fp-convert,fp-existing,arith-existing,scalar-build}.log`, `/tmp/nxweb-20261129-c3-exp23-support600.{log,json,png}`.
+
+---
+
 ## C3 — Actual sampler bindings and immutable attachment views
 
 **Date:** 2026-11-29

@@ -72,6 +72,7 @@ export class NvnReplayer {
     this.reasons = {};
     this.pipelineErrors = [];
     this.bindingDiagnostics = [];
+    this.feedbackDiagnostics = [];
     this.textureViewFits = 0;
     this.uniforms = { support: 0, bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
     this.uniformNotes = new Set();
@@ -845,7 +846,7 @@ export class NvnReplayer {
         if (info.space === 'sampler' && (old === undefined || old >= 0x7fffffff))
           old = samplerOld.get(b);
         out.push({ binding: b + shift, space: info.space, stage,
-                   wgslType: info.wgslType,
+                   wgslType: info.wgslType, name: info.name,
                    supportLayout: info.name === 'support_buffer'
                      ? supportBufferLayout(this.compiled?.get(key)?.code || '', info.wgslType) : null,
                    cbufSlot: resource && resource.cbuf_slot,
@@ -906,6 +907,9 @@ export class NvnReplayer {
   bindGroup(device, pipe, pkt, cache) {
     const gpu = this.getGpu();
     const entries = [];
+    const attachments = this.feedbackDiagnostics.length < 8
+      ? [...(pkt.rtsnap || []), pkt.depthsnap].filter(Boolean)
+          .map((serial) => ({ serial, desc: this.textureDesc(0, serial) })).filter((a) => a.desc) : [];
     for (const b of this.planFor(pipe)) {
       if (b.space === 'uniform') {
         if (b.supportLayout) {
@@ -972,6 +976,18 @@ export class NvnReplayer {
           const t = this.textureFor(device, bound.handle, bound.serial, expected);
           const extent = desc && textureExtent({ ...desc, target: desc.view?.target ?? desc.target });
           const actual = t?.viewDimension || extent?.viewDimension;
+          const aliases = desc && attachments.filter((a) => a.desc.guest === desc.guest);
+          if (aliases?.length && this.feedbackDiagnostics.length < 8) {
+            const id = pipe.vs + ':' + pipe.ps + ':' + b.binding + ':' + desc.guest;
+            if (!this.feedbackDiagnostics.some((x) => x.id === id)) {
+              const code = this.compiled?.get(b.stage ? pipe.ps : pipe.vs)?.code || '';
+              const references = b.name ? (code.match(new RegExp('\\b' + b.name + '\\b', 'g')) || []).length : null;
+              const note = { id, program: pkt.prog, frame: pkt.frame, binding: b, references,
+                bound, read: desc, attachments: aliases };
+              this.feedbackDiagnostics.push(note);
+              this.push('[tex-feedback] ' + JSON.stringify(note));
+            }
+          }
           if (actual && actual !== expected && this.bindingDiagnostics.length < 8) {
             const note = { program: pkt.prog, vs: pipe.vs, ps: pipe.ps, binding: b, ordinal: ord,
               bound, desc, all: pkt.tex.map((t) => ({ ...t, desc: this.textureDesc(t.handle, t.serial) })) };

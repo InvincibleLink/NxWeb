@@ -3,6 +3,18 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（零尺寸根因：标量FP转换）
+
+- [x] 最新默认150 s（`-dims`）严格检查通过：**1787 draws,3574 support,1787 bound,unreflected=0,uploadFailed=0,gpuErrors=0**；stage4/task3，无标题。尺寸日志确认零值已由guest传入：SetSize2D lr=`0x22593c0`，SetWidth/Height lr=`0x2289e2c/0x2289e40`，RGB10A2窗口初始化lr=`0x2296e48/0x2289b9c`。证据 `/tmp/nxweb-20261129-c3-default-dims.{log,json,png}`。
+- [x] 静态闭环找到CPU翻译根因：`0x1e56444..0x1e5645c` 写入1280×720整数位；`0x1e550e8`以S寄存器载入，`0x1e55100/104`执行`scvtf s8,s1 / s9,s0`。旧生成C却为`(float)((int64_t)c->v[1].fs[0])`，把整数位解释为极小float后转成0。`ucvtf`同类路径及SIMD目的FCVT也混淆数值/位表示；不能靠display尺寸回退修复。
+- [x] 修正scalar SCVTF/UCVTF读取S/D整数位与32/64位宽、固定小数位缩放；FCVT按各舍入模式输出整数位并饱和NaN/溢出，清除scalar结果上方位；GPR目的同用有界转换。新增汇编fixture与Unicorn寄存器结果差分 **1132/1132**；既有FP **20/20**、整数/内存 **19/19**。默认FPCR下验证结果位，尚不声称FPCR动态舍入或FPSR异常标志完整实现。日志 `/tmp/nxweb-20261129-{fp-convert,fp-existing,arith-existing}.log`。
+- [x] 三模块完整relift、136个parts/extras编译与链接均已完成，exit=0，日志 `/tmp/nxweb-20261129-scalar-build.log`。构建脚本按lifter/probes内容hash使用 `build/lift/revisions/<hash>/<module>` 和对应独立objects；旧共享生成目录全部保留，避免人工删目录及误用旧C。本轮revision `432362f493b79c72`，`bash -n`通过，开发规范的旧删目录要求已同步为独立revision缓存；native fixtures补齐单线程host/probe链接支持，不改变production语义。
+- [x] 完整128位SIMD差分1132/1132、既有FP20/20与整数19/19通过；新wasm官方六项+GPU回归 **17 passed (8.1s)**，日志 `/tmp/nxweb-20261129-scalar-gates.log`。默认150 s带非零尺寸断言 **通过**：1771 draws、3542 support、1771 bound、unreflected/upload/GPU错误均0，`initHistory.bad=[]`。追踪目标seq494/495从0×0恢复1920×1080/854×480，后续seq513/514为1280×720/854×480，所有初始化有效。证据 `/tmp/nxweb-20261129-c3-default-scalar.{log,json,png}`；默认仍stage4/task3，截图仍不是标题，不勾G3。
+- [x] **身份边界修正**：历史`tgt`地址0x9efe118/150是加载/UI路径追踪目标，当前出现不同尺寸与重建，不能把它们直接等同交换链两张纹理；即使非零尺寸已经动态验证，同pool/offset也不能据此认定二者需要独立存储。真实present身份继续单独核对。
+- [~] 后续32³ R8读写冲突取证已加：最多8组`[tex-feedback]`记录真实texture绑定、同guest存储附件、mip/layer及shader变量引用次数，经snapshot导出；默认轮未触发，不改变资源/绘制。下一步在修复后的后段packet上判断实际反馈与未使用binding，不盲目复制/替换资源。
+- [ ] 下一C3布局缺口：零尺寸修复后，仍需统一C GetStorageSize/Alignment与JS texLayout的分块/mip/format footprint；当前C一律w*h*d*4、alignment4096，不能支撑真实分配/别名边界。先核对首帧分配，再按布局公式修复并加跨语言回归。
+- [ ] 最新GPU后段轮 `-support600` 在297.6 s、stage7/task2失败：5706 draws、11412 support、6285 bound、unreflected=0、upload/pipeline失败0；cube类错误未出现，新增32³ R8同pass读写使用冲突（2条含级联）。须在CPU修复后的真实packet上核对subresource/同步需求；BC4附件跳过仍待核对。证据 `/tmp/nxweb-20261129-c3-exp23-support600.{log,json,png}`。
+
 ## 继续执行 — 2026-11-29（真实纹理绑定与附件视图）
 
 - [x] 实现 NVNtextureView 的16字节 setters/getters/Compare，按本地参考 `view_t` 修正 pool view 解码的字段偏移；原 SetLevels/SetLayers 等此前落入空桩。SetRenderTargets 把 a3/a5 真实 view 合入24-word快照，不改 draw packet ABI；默认三模块增量构建 exit=0，日志 `/tmp/nxweb-20261129-views-complete-build.log`。
@@ -15,7 +27,7 @@
 - [x] `-fit600` 约5.0分钟再次在stage7/task2遇错：**6894 draws,8653 bound,textureViewFits=2,39 GPU errors**。此前cube-array根因不再出现；唯一根因是cube view用于2D binding，`bindingDiagnostics=[]`说明不是guest draw绑定。静态定位最后目标fallback blit直接取canonical cube view；已改为该附件实际面/mip的2D view，不改绘制/guest状态。`renderTarget` 跳过63次，根因`fmt49`（BC4）另记待核对，不能忽略。
 - [~] 新增 `support_buffer` 专用host数据：本地203个WGSL读取support字段，部分除以render scale；原unreflected路径全零导致除零。严格识别生成WGSL的8字段schema，按紧凑scalar数组布局（scale offset84、stride4、73项）填1，其余保持默认0；不套用MSL的192/16偏移，不借用guest UBO，未知schema继续显式计为unreflected。VS/PS读取首/中/末scale真实像素 **[64,128,255,255]** 回归通过；独立cube-array测试同过（2 passed,1.3s），本次尺寸诊断三模块增量构建 exit=0；官方六项+GPU回归16项通过，新fallback-present fixture补齐模块heap接口后单项通过（runtime未修改），合计17项。fallback真实像素同为 **[64,128,255,255]**，且单一GPU存储/一个blit/无replay错误；日志 `/tmp/nxweb-20261129-{dims-build,support-gates,present-test}.log`。
 
-- [~] 尺寸取证已构建，默认路径150 s轮（`-dims`）运行中：`[nvn-size]` 最多16次零值SetSize2D/SetWidth/SetHeight及12次零尺寸Initialize，记录builder/texture VA、尺寸、pool/offset与lr/tid，不改guest值。现有300 s日志仅61个首次override，未见`0x4321c80`，不能断言默认分辨率空桩是本轮根因；另查到vi的GetDisplay(Logical)Resolution为`0x43aaf90/0x43aaf10`，尚无实际调用证据。
+- [~] 尺寸取证已构建，默认路径150 s轮（`-dims`）已完成：`[nvn-size]` 最多16次零值SetSize2D/SetWidth/SetHeight及12次零尺寸Initialize，记录builder/texture VA、尺寸、pool/offset与lr/tid，不改guest值。现有300 s日志仅61个首次override，未见`0x4321c80`，不能断言默认分辨率空桩是本轮根因；另查到vi的GetDisplay(Logical)Resolution为`0x43aaf90/0x43aaf10`，尚无实际调用证据。
 - [ ] 通过完整门禁后运行带尺寸日志的600 s严格轮，继续核对GPU与状态机证据；标题、大高原、A17 writer及默认路径验收仍未完成。view格式重解释和depth/stencil采样aspect尚未实现，按真实错误推进。
 
 ## 本轮执行 — 2026-11-28（C3 uniform 绑定与 A17 证据）

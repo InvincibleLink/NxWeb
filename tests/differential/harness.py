@@ -53,9 +53,9 @@ int main(int argc, char **argv) {
       uint32_t s0; uint64_t d0;
       memcpy(&s0, &c.v[0].fs[0], 4);
       memcpy(&d0, &c.v[0].fd[0], 8);
-      printf("x0=%#llx x1=%#llx v0s=%#x v0d=%#llx\n",
+      printf("x0=%#llx x1=%#llx v0s=%#x v0d=%#llx v0hi=%#llx\n",
              (unsigned long long)c.x[0], (unsigned long long)c.x[1],
-             s0, (unsigned long long)d0);
+             s0, (unsigned long long)d0, (unsigned long long)c.v[0].d[1]);
       printf("mem=");
       for (int k = 0; k < 0x20; k++) printf("%02x", nx_mem[0x1000 + k]);
       printf("\n");
@@ -77,6 +77,7 @@ class CaseResult:
     v0s: int
     v0d: int
     mem: bytes
+    v0hi: int = 0
 
 
 class Harness:
@@ -98,7 +99,8 @@ class Harness:
         runner_c = BUILD / f"{name}_runner.c"
         runner_c.write_text(src)
         self._run([CC, "-O1", "-I", ROOT / "runtime/include", self.lifted,
-                   ROOT / "runtime/src/mem.c", runner_c, "-o", self.runner])
+                   ROOT / "runtime/src/mem.c", ROOT / "tests/differential/host_support.c",
+                   runner_c, "-o", self.runner])
 
     @staticmethod
     def _run(cmd):
@@ -118,7 +120,8 @@ class Harness:
         regs = dict(x.split("=") for x in out[0].split())
         mem = bytes.fromhex(out[1].split("=")[1])
         return CaseResult(fn, args, int(regs["x0"], 16), int(regs["x1"], 16),
-                          int(regs["v0s"], 16), int(regs["v0d"], 16), mem)
+                          int(regs["v0s"], 16), int(regs["v0d"], 16), mem,
+                          int(regs["v0hi"], 16))
 
     def report(self, cases: list[tuple[bool, str]]):
         failed = [c for c in cases if not c[0]]

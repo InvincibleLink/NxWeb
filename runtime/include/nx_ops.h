@@ -2,6 +2,7 @@
 #pragma once
 
 #include "cpu.h"
+#include "nx_fp.h"
 
 /* Count of exclusive stores directed at the null page (VA < NX_NULL_PAGE).
    See nx_excl_store: the null page follows the documented read-0 /

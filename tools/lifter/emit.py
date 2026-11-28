@@ -1733,29 +1733,37 @@ class Emitter:
 
         if mn in ("scvtf", "ucvtf"):
             dst, src = ops[0], ops[1]
-            dn = ins.reg_name(dst.reg)
-            bits = self.bits_of(ins, src)
+            dn, sn = ins.reg_name(dst.reg), ins.reg_name(src.reg)
+            # Scalar SIMD sources contain integer bits, not an FP value.
+            bits = 32 if sn[0] in ("s", "w") else 64
+            raw = (f"c->v[{int(sn[1:])}].{'s' if bits == 32 else 'd'}[0]"
+                   if sn[0] in ("s", "d") else self.rv(ins, src))
             ty = ("int%d_t" if mn == "scvtf" else "uint%d_t") % bits
-            self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0]=='s' else 'fd'}[0] = ({'float' if dn[0]=='s' else 'double'})(({ty}){self.rv(ins, src)});")
+            value = f"({'float' if dn[0] == 's' else 'double'})(({ty}){raw})"
+            if len(ops) > 2:
+                value = f"__builtin_ldexp{'f' if dn[0] == 's' else ''}({value}, -{ops[2].imm})"
+            self.w("c->nx_t = (V128){0};")
+            self.w(f"c->nx_t.{'fs' if dn[0] == 's' else 'fd'}[0] = {value};")
+            self.w(f"c->v[{int(dn[1:])}] = c->nx_t;")
             return
 
         if mn in ("fcvtzs", "fcvtzu", "fcvtms", "fcvtmu", "fcvtps", "fcvtpu",
                   "fcvtas", "fcvtau", "fcvtns", "fcvtnu"):
             dst, src = ops[0], ops[1]
-            bits = self.bits_of(ins, dst)
-            fn = {"fcvtzs": "__builtin_trunc", "fcvtzu": "__builtin_trunc",
-                  "fcvtms": "__builtin_floor", "fcvtmu": "__builtin_floor",
-                  "fcvtps": "__builtin_ceil", "fcvtpu": "__builtin_ceil",
-                  "fcvtas": "__builtin_round", "fcvtau": "__builtin_round",
-                  "fcvtns": "__builtin_rint", "fcvtnu": "__builtin_rint"}[mn]
-            dn = ins.reg_name(dst.reg) or ""
-            if dn[:1] in ("s", "d"):
-                # FP -> FP integral rounding conversion (fcvtzs s0, s1)
-                self.w(f"c->v[{int(dn[1:])}].{'fs' if dn[0] == 's' else 'fd'}[0] = "
-                       f"({'float' if dn[0] == 's' else 'double'}){fn}({self.rv(ins, src)});")
-                return
-            ty = "int%d_t" % bits if mn[-1] == "s" else "uint%d_t" % bits
-            self.wr(ins, dst, f"({ty}){fn}({self.rv(ins, src)})", bits)
+            dn = ins.reg_name(dst.reg)
+            bits = 32 if dn[0] in ("s", "w") else 64
+            mode = {"z": 0, "m": 1, "p": 2, "a": 3, "n": 4}[mn[4]]
+            value = self.rv(ins, src)
+            if len(ops) > 2:
+                value = f"__builtin_ldexp({value}, {ops[2].imm})"
+            result = f"nx_fp_to_int({value}, {bits}, {int(mn[-1] == 's')}, {mode})"
+            if dn[0] in ("s", "d"):
+                # FCVT writes an integer bit pattern to SIMD, not a rounded FP.
+                self.w("c->nx_t = (V128){0};")
+                self.w(f"c->nx_t.{'s' if bits == 32 else 'd'}[0] = {result};")
+                self.w(f"c->v[{int(dn[1:])}] = c->nx_t;")
+            else:
+                self.wr(ins, dst, result, bits)
             return
 
         if mn in ("frinta", "frintn", "frintp", "frintm", "frintz", "frintx"):

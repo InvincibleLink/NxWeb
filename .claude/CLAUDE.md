@@ -47,8 +47,8 @@ tools/build-botw-wasm.sh main
 
 生成物失效规则（最容易踩的坑）：
 
-- 改 `tools/lifter/**` 或 `tools/lifter/probes.json` 后，必须删除 `build/lift/<module>`（必要时全部）再构建；否则 manifest 认为 part 仍有效，旧生成代码会继续被编译。
-- 改 `runtime/include/nx_ops.h`、`runtime/include/cpu.h` 或 `runtime/src/**` 时**不需要** relift；构建脚本会因头文件更新而重编全部 part。只有生成逻辑/探针规格变了才 relift。
+- 改 `tools/lifter/**` 或 `tools/lifter/probes.json` 后，必须运行完整构建验证新生成代码；默认脚本按 lifter/probes 内容哈希使用 `build/lift/revisions/<hash>/<module>` 与对应独立 objects，保留旧缓存，无需删除共享目录。以构建日志打印的 revision 定位当前生成 C，不能把旧 `build/lift/<module>` 当作当前产物。
+- 改 `runtime/include/nx_ops.h`、`runtime/include/nx_fp.h`、`runtime/include/cpu.h` 时**不需要** relift；构建脚本会因头文件更新重编 part。`runtime/src/**` 在链接时重新编译，无需 relift。只有生成逻辑/探针规格变了才 relift。
 - `build/lift/**`、`build/obj/**`、`build/wasm/**` 全是生成物：禁止手改，禁止作为证据提交。
 - `build/lift/main.new` 之类的实验目录不是正式产物；合入前确认来源并清理。
 

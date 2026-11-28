@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the BOTW wasm runtime. Usage: tools/build-botw-wasm.sh [modules...]
-# Default: all three modules. Lifted C is cached under build/lift/<module>/.
+# Default: all three modules. Lifted C/objects use a lifter content revision.
 # Parts are compiled to objects in parallel, then linked once.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,20 +22,34 @@ ln -f data/botw160/native-reference/build-game-data-botw160/runtime-tables.bin \
 .venv/bin/python tools/extract_pack_overlay.py
 python3 tools/make_romfs_index.py
 
+# Isolate generated parts/objects by lifter identity. A generator change must
+# never silently reuse old C, or require deleting another session's cache.
+LIFT_REV=$(python3 - <<'PY'
+from pathlib import Path
+import hashlib
+digest = hashlib.sha256()
+for path in sorted(Path('tools/lifter').glob('*.py')) + [Path('tools/lifter/probes.json')]:
+    digest.update(str(path).encode()); digest.update(path.read_bytes())
+print(digest.hexdigest()[:16])
+PY
+)
+LIFT_ROOT="build/lift/revisions/$LIFT_REV"
+mkdir -p "$LIFT_ROOT"
+echo "lifter revision $LIFT_REV (prior caches preserved)"
 MANIFESTS=()
 for m in "${MODULES[@]}"; do
-  if [ ! -f "build/lift/$m/manifest.json" ]; then
+  if [ ! -f "$LIFT_ROOT/$m/manifest.json" ]; then
     echo "lifting $m ..."
-    .venv/bin/python tools/lifter/lift_nso.py --module "$m" --out-dir "build/lift/$m" --chunk-size 1000
+    .venv/bin/python tools/lifter/lift_nso.py --module "$m" --out-dir "$LIFT_ROOT/$m" --chunk-size 1000
   fi
-  MANIFESTS+=(--manifest "build/lift/$m/manifest.json")
+  MANIFESTS+=(--manifest "$LIFT_ROOT/$m/manifest.json")
 done
 
-.venv/bin/python tools/lifter/make_dispatch.py "${MANIFESTS[@]}" --out build/lift/dispatch.c
+.venv/bin/python tools/lifter/make_dispatch.py "${MANIFESTS[@]}" --out "$LIFT_ROOT/dispatch.c"
 
 PARTS=()
 for m in "${MODULES[@]}"; do
-  for p in build/lift/"$m"/part_*.c build/lift/"$m"/extras.c; do [ -f "$p" ] && PARTS+=("$p"); done
+  for p in "$LIFT_ROOT/$m"/part_*.c "$LIFT_ROOT/$m"/extras.c; do [ -f "$p" ] && PARTS+=("$p"); done
 done
 # Objects are derived from the current parts, so removed parts cannot linger.
 OBJS=()
@@ -43,7 +57,7 @@ STALE=()
 for p in "${PARTS[@]}"; do
   o="build/obj/${p#build/lift/}"; o="${o%.c}.o"
   OBJS+=("$o")
-  if [ ! -f "$o" ] || [ "$p" -nt "$o" ] || [ runtime/include/cpu.h -nt "$o" ] || [ runtime/include/nx_ops.h -nt "$o" ]; then
+  if [ ! -f "$o" ] || [ "$p" -nt "$o" ] || [ runtime/include/cpu.h -nt "$o" ] || [ runtime/include/nx_ops.h -nt "$o" ] || [ runtime/include/nx_fp.h -nt "$o" ]; then
     STALE+=("$p")
   fi
 done
@@ -52,11 +66,11 @@ if [ ${#STALE[@]} -gt 0 ]; then
   printf '%s\n' "${STALE[@]}" | xargs -P "$JOBS" -I{} bash -c '
     p="$1"; o="build/obj/${p#build/lift/}"; o="${o%.c}.o"; mkdir -p "$(dirname "$o")"
     emcc -I runtime/include '"$OPT"' -g0 -msimd128 -mtail-call -pthread -sSHARED_MEMORY=1 -c "$p" -o "$o"
-  ' _ {} 2>&1 | tee build/lift/emcc.log
+  ' _ {} 2>&1 | tee "$LIFT_ROOT/emcc.log"
 fi
 
 echo "linking ..."
-emcc "${OBJS[@]}" build/lift/dispatch.c \
+emcc "${OBJS[@]}" "$LIFT_ROOT/dispatch.c" \
   runtime/src/mem.c runtime/src/loader.c runtime/src/ipc.c runtime/src/overrides.c runtime/src/romfs.c runtime/src/fs_hle.c runtime/src/vi_hle.c runtime/src/hid_hle.c runtime/src/nvn_hle.c runtime/src/account_hle.c runtime/src/main_wasm.c runtime/src/sha256.c \
   -I runtime/include "$OPT" -g0 -msimd128 -mtail-call -pthread \
   -sSHARED_MEMORY=1 \

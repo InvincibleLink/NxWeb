@@ -75,6 +75,7 @@ def main() -> int:
 
     runner = BUILD / "arith_runner"
     run([CC, "-O1", "-I", ROOT / "runtime/include", lifted, ROOT / "runtime/src/mem.c",
+         ROOT / "tests/differential/host_support.c",
          runner_c, "-o", runner])
 
     def call(name, args):
