@@ -71,6 +71,7 @@ export class NvnReplayer {
     this.reasons = {};
     this.pipelineErrors = [];
     this.bindingDiagnostics = [];
+    this.textureViewFits = 0;
     this.uniforms = { bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
     this.uniformNotes = new Set();
     this.stats = { last: null };
@@ -193,7 +194,7 @@ export class NvnReplayer {
     return null;
   }
 
-  textureFor(device, handle, serial) {
+  textureFor(device, handle, serial, dimension) {
     const desc = this.textureDesc(handle, serial);
     if (!desc) { this.texSkipped++; return null; }
     const fb = formatBinding(desc.format);
@@ -207,7 +208,7 @@ export class NvnReplayer {
     }
     const key = this.storageKey(desc, fb.wgsl);
     const hit = this.store.get(key);
-    if (hit) return this.sampledView(hit, desc);
+    if (hit) return this.sampledView(hit, desc, dimension);
     const layout = texLayout(desc);
     const decoded = decodeTexture(desc, layout, this.getModule().HEAPU8, desc.host);
     if (!decoded) {
@@ -242,7 +243,7 @@ export class NvnReplayer {
         this.push('nvn-replay: first texture ' + decoded.width + 'x' + decoded.height +
                   ' ' + decoded.format + ' (' + desc.width + 'x' + desc.height +
                   ' fmt 0x' + desc.format.toString(16) + ')');
-      return this.sampledView(entry, desc);
+      return this.sampledView(entry, desc, dimension);
     } catch (e) {
       this.texSkipped++;
       if (this.texSkipped === 1)
@@ -251,10 +252,23 @@ export class NvnReplayer {
     }
   }
 
-  sampledView(entry, desc) {
+  sampledView(entry, desc, requestedDimension) {
     const v = desc.view || {};
     const extent = textureExtent({ ...desc, target: v.target ?? desc.target });
-    const dimension = extent ? extent.viewDimension : entry.tex.dimension;
+    const native = extent ? extent.viewDimension : entry.tex.dimension;
+    let dimension = native;
+    // Maxwell's sampling instruction carries its own dimension. A cube is
+    // six 2D layers: the same storage can be read as one cube-array element,
+    // or a non-array 2D instruction reads the first selected layer. Only fit
+    // compatible 2D-family views; a 3D/2D mismatch remains visible to validation.
+    const family = ['2d', '2d-array', 'cube', 'cube-array'];
+    const baseLayer = v.minLayer || 0;
+    const layers = v.layers || entry.tex.depthOrArrayLayers - baseLayer;
+    if (requestedDimension && family.includes(native) && family.includes(requestedDimension) &&
+        entry.tex.dimension === '2d' &&
+        (!requestedDimension.startsWith('cube') ||
+         (entry.tex.width === entry.tex.height && layers >= 6 && layers % 6 === 0)))
+      dimension = requestedDimension;
     const baseMipLevel = v.baseLevel || 0;
     const descriptor = { dimension, baseMipLevel,
       mipLevelCount: v.levels || entry.tex.mipLevelCount - baseMipLevel };
@@ -268,7 +282,8 @@ export class NvnReplayer {
     const key = JSON.stringify(descriptor);
     if (!entry.sampledViews) entry.sampledViews = new Map();
     if (!entry.sampledViews.has(key)) {
-      entry.sampledViews.set(key, { ...entry, view: entry.tex.createView(descriptor) });
+      entry.sampledViews.set(key, { ...entry, view: entry.tex.createView(descriptor), viewDimension: dimension });
+      if (dimension !== native) this.textureViewFits++;
       if (entry.sampledViews.size > 64) entry.sampledViews.delete(entry.sampledViews.keys().next().value);
     }
     return entry.sampledViews.get(key);
@@ -863,10 +878,9 @@ export class NvnReplayer {
     return d;
   }
 
-  /* The guest binds textures by per-stage slot (0,1,2...), while the shader's
-     original bindings number every resource in one sequence (uniforms and
-     textures interleaved), so the slot is the texture's rank among the stage's
-     texture bindings, not its binding number. */
+  /* Reflected driver-table offsets identify NVN per-stage slots independently
+     of resource binding order. Ranking is only for legacy manifests that do
+     not yet carry a decoded texture_slot. */
   textureOrdinal(pipe, b) {
     if (Number.isInteger(b.textureSlot)) return b.textureSlot;
     if (!pipe.texOrd) {
@@ -938,9 +952,12 @@ export class NvnReplayer {
         if (bound) {
           const desc = this.textureDesc(bound.handle, bound.serial);
           const expected = /cube_array/.test(b.wgslType) ? 'cube-array' : /cube/.test(b.wgslType) ? 'cube' :
-                           /3d/.test(b.wgslType) ? '3d' : /2d_array/.test(b.wgslType) ? '2d-array' : '2d';
-          const extent = desc && textureExtent(desc);
-          if (extent && extent.viewDimension !== expected && this.bindingDiagnostics.length < 8) {
+                           /3d/.test(b.wgslType) ? '3d' : /2d_array/.test(b.wgslType) ? '2d-array' :
+                           /1d/.test(b.wgslType) ? '1d' : '2d';
+          const t = this.textureFor(device, bound.handle, bound.serial, expected);
+          const extent = desc && textureExtent({ ...desc, target: desc.view?.target ?? desc.target });
+          const actual = t?.viewDimension || extent?.viewDimension;
+          if (actual && actual !== expected && this.bindingDiagnostics.length < 8) {
             const note = { program: pkt.prog, vs: pipe.vs, ps: pipe.ps, binding: b, ordinal: ord,
               bound, desc, all: pkt.tex.map((t) => ({ ...t, desc: this.textureDesc(t.handle, t.serial) })) };
             const id = pipe.vs + ':' + pipe.ps + ':' + b.binding;
@@ -949,7 +966,6 @@ export class NvnReplayer {
               this.push('[tex-binding] ' + JSON.stringify(note));
             }
           }
-          const t = this.textureFor(device, bound.handle, bound.serial);
           if (t) view = t.view;
         } else {
           this.texUnbound = (this.texUnbound || 0) + 1;

@@ -9,8 +9,9 @@
 - [x] 反射保留 texture handle/cbuf_slot/type，从 handle 低14位 word offset 解码 NVN c2 的 combined/separate table 槽号，优先使用真实槽而非资源 binding 排名；本地缓存 **7628/10047** 项更新。旧 manifest 保留兼容路径；未知 handle 未臆造槽号。新增最多8个完整维度不匹配 draw 证据，经 worker snapshot 导出。
 - [x] 采样 view 按每次绑定的 target/level/layer/swizzle 单独缓存，与附件 view 共享同一 GPUTexture；保留 render-target mip 数，viewport 使用所选 mip 尺寸。原生 ASan/UBSan view快照测试 **1 passed**，shader反射 **3 passed**；官方六项加新增/既有 GPU 回归共 **14 passed (8.4s)**，日志 `/tmp/nxweb-20261129-view-gates.log`。真实像素验证稀疏槽5不误取槽0，以及同一 cube 存储不同面/mip 写入后分别采样红/绿；C快照验证6个面不互相覆盖。
 - [x] exp23 300 s 完整轮（`-slots`）严格检查通过：**draws=4782,bound=4782,unbound=0,uploadFailed=0,gpuErrors=0,reasons={},pipelineErrors=[]**；采样阶段0→4→5、task3。证据 `/tmp/nxweb-20261129-c3-exp23-slots.{log,json,png}`。本轮只覆盖加载早段，尚不能证明后段 MRT/标题路径已修复，exp23 不算默认启动验收。
-- [~] 最新完整 view 实现正在串行跑 exp23 **600 s** 遇错留证轮（后缀 `-views600`）；用实际绑定证据决定后续槽/视图/翻译类型修复，不靠改声明或占位资源绕过验证。
-- [ ] 本节点提交后继续核对600 s GPU与状态机证据；标题、大高原、A17 writer及默认路径验收仍未完成。view格式重解释和depth/stencil采样aspect尚未实现，按真实错误推进。
+- [x] `e37cde2` 提交本轮已验证的 view/反射修复；原有未提交诊断内容保留。600 s上限轮（`-views600`）约5.2分钟在stage7/task2遇错结束，**6516 draws,7890 bound,301 GPU errors**，无upload/pipeline失败。完整证据确定 PS反射 `type=261,handle=8,cbuf_slot=-1,texture_slot=0` 对应cube-array指令，实际槽0为64² RG11B10 cube6层；`tex_queried=[]`，这一处不是缺少离线QuerySamplerType答案导致。另有同cube绑定2D的错误。证据 `/tmp/nxweb-20261129-c3-exp23-views600.{log,json,png}`；本轮未通过，不计600秒稳定性。
+- [~] 按本地参考 `nvn_mtl.m::tex_fit`，实现兼容2D存储的采样指令view：单cube→单元素cube-array，非array2D指令→首选层；保留真实mip/layer/swizzle，仍共用原GPUTexture。3D/2D不兼容不转换，不改shader/不代入占位图。新增同cube的2D/cube-array双指令实际像素读回 **[255,0,0,255,0,255,0,255]**，同时断言3D仍不被变成2D。官方六项+既有回归14项通过；新fixture补齐getModule接口后单项通过（source未再修改），合计15项。日志 `/tmp/nxweb-20261129-fit-{gates,test}.log`。`-fit600` 后段轮正在串行运行。
+- [ ] 兼容view修复后继续核对600 s GPU与状态机证据；标题、大高原、A17 writer及默认路径验收仍未完成。view格式重解释和depth/stencil采样aspect尚未实现，按真实错误推进。
 
 ## 本轮执行 — 2026-11-28（C3 uniform 绑定与 A17 证据）
 

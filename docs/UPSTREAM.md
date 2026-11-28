@@ -17,7 +17,10 @@ Vendored files will be copied under `third_party/<name>/` with their `LICENSE` a
   follow the compact 16-byte `view_t` layout and accessors in the pinned
   nxnative engine's `dm/gfx/nvn/{nvn_obj.h,hle_nvn.c}`. Local additions convert
   copied guest views into immutable descriptor snapshots and compare selected
-  fields without depending on reserved bytes.
+  fields without depending on reserved bytes. Compatible 2D-family sampling
+  views follow `nvn_mtl.m::tex_fit`: Maxwell sampling instructions carry their
+  dimension independently; a single cube is a one-element cube array, and
+  non-array 2D instructions read the first selected layer. 3D/2D is not bridged.
 - Texture reflection slot decoding follows `TexSlot` in MacNativeGames
   `games/totk/tools/totk_xlate/Program.cs`, inspected at
   `f6260809f6dd8babe7d713be775301031152dc9f`: the low 14-bit texture word
