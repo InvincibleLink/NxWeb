@@ -12,6 +12,7 @@
 // offscreen render targets are ignored, so every batch goes to the canvas.
 
 import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
+import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
 import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
@@ -72,7 +73,7 @@ export class NvnReplayer {
     this.pipelineErrors = [];
     this.bindingDiagnostics = [];
     this.textureViewFits = 0;
-    this.uniforms = { bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
+    this.uniforms = { support: 0, bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
     this.uniformNotes = new Set();
     this.stats = { last: null };
     this.pipeCache = new Map();        /* layout signature -> pipeline | {error} */
@@ -845,6 +846,8 @@ export class NvnReplayer {
           old = samplerOld.get(b);
         out.push({ binding: b + shift, space: info.space, stage,
                    wgslType: info.wgslType,
+                   supportLayout: info.name === 'support_buffer'
+                     ? supportBufferLayout(this.compiled?.get(key)?.code || '', info.wgslType) : null,
                    cbufSlot: resource && resource.cbuf_slot,
                    textureSlot: resource && resource.texture_slot,
                    textureHandle: resource && resource.texture_handle,
@@ -905,6 +908,18 @@ export class NvnReplayer {
     const entries = [];
     for (const b of this.planFor(pipe)) {
       if (b.space === 'uniform') {
+        if (b.supportLayout) {
+          this.uniforms.support++;
+          const key = 'support:' + JSON.stringify(b.supportLayout);
+          let buf = cache.get(key);
+          if (!buf) {
+            buf = device.createBuffer({ size: 65536, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true });
+            fillSupportBuffer(buf.getMappedRange(), b.supportLayout);
+            buf.unmap(); cache.set(key, buf);
+          }
+          entries.push({ binding: b.binding, resource: { buffer: buf } });
+          continue;
+        }
         // Maxwell c3..c16 are NVN user uniforms 0..13. The original SPIR-V
         // binding is allocated by the translator and is not an NVN index.
         const slot = b.cbufSlot;
@@ -1098,7 +1113,10 @@ export class NvnReplayer {
           const baseTarget = this.targetTexture(device, firstSerial);
           const targetDesc = this.textureDesc(0, firstSerial);
           const level = targetDesc?.view?.baseLevel || 0;
-          const t0 = { ...baseTarget, width: Math.max(1, baseTarget.width >> level),
+          // The fallback canvas blit reads the selected attachment face/mip,
+          // never the texture's native cube/array sampling view.
+          const selected = this.sampledView(baseTarget, targetDesc, '2d');
+          const t0 = { ...selected, width: Math.max(1, baseTarget.width >> level),
                        height: Math.max(1, baseTarget.height >> level) };
           pass.setViewport(0, 0, t0.width, t0.height, 0, 1);
           for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0);

@@ -11,7 +11,12 @@
 - [x] exp23 300 s 完整轮（`-slots`）严格检查通过：**draws=4782,bound=4782,unbound=0,uploadFailed=0,gpuErrors=0,reasons={},pipelineErrors=[]**；采样阶段0→4→5、task3。证据 `/tmp/nxweb-20261129-c3-exp23-slots.{log,json,png}`。本轮只覆盖加载早段，尚不能证明后段 MRT/标题路径已修复，exp23 不算默认启动验收。
 - [x] `e37cde2` 提交本轮已验证的 view/反射修复；原有未提交诊断内容保留。600 s上限轮（`-views600`）约5.2分钟在stage7/task2遇错结束，**6516 draws,7890 bound,301 GPU errors**，无upload/pipeline失败。完整证据确定 PS反射 `type=261,handle=8,cbuf_slot=-1,texture_slot=0` 对应cube-array指令，实际槽0为64² RG11B10 cube6层；`tex_queried=[]`，这一处不是缺少离线QuerySamplerType答案导致。另有同cube绑定2D的错误。证据 `/tmp/nxweb-20261129-c3-exp23-views600.{log,json,png}`；本轮未通过，不计600秒稳定性。
 - [~] 按本地参考 `nvn_mtl.m::tex_fit`，实现兼容2D存储的采样指令view：单cube→单元素cube-array，非array2D指令→首选层；保留真实mip/layer/swizzle，仍共用原GPUTexture。3D/2D不兼容不转换，不改shader/不代入占位图。新增同cube的2D/cube-array双指令实际像素读回 **[255,0,0,255,0,255,0,255]**，同时断言3D仍不被变成2D。官方六项+既有回归14项通过；新fixture补齐getModule接口后单项通过（source未再修改），合计15项。日志 `/tmp/nxweb-20261129-fit-{gates,test}.log`。`-fit600` 后段轮正在串行运行。
-- [ ] 兼容view修复后继续核对600 s GPU与状态机证据；标题、大高原、A17 writer及默认路径验收仍未完成。view格式重解释和depth/stencil采样aspect尚未实现，按真实错误推进。
+- [x] 兼容view提交 `e470350`，文档、reference PIN与真实失败边界同步保留；构建/浏览器未与长轮并行。
+- [x] `-fit600` 约5.0分钟再次在stage7/task2遇错：**6894 draws,8653 bound,textureViewFits=2,39 GPU errors**。此前cube-array根因不再出现；唯一根因是cube view用于2D binding，`bindingDiagnostics=[]`说明不是guest draw绑定。静态定位最后目标fallback blit直接取canonical cube view；已改为该附件实际面/mip的2D view，不改绘制/guest状态。`renderTarget` 跳过63次，根因`fmt49`（BC4）另记待核对，不能忽略。
+- [~] 新增 `support_buffer` 专用host数据：本地203个WGSL读取support字段，部分除以render scale；原unreflected路径全零导致除零。严格识别生成WGSL的8字段schema，按紧凑scalar数组布局（scale offset84、stride4、73项）填1，其余保持默认0；不套用MSL的192/16偏移，不借用guest UBO，未知schema继续显式计为unreflected。VS/PS读取首/中/末scale真实像素 **[64,128,255,255]** 回归通过；独立cube-array测试同过（2 passed,1.3s），本次尺寸诊断三模块增量构建 exit=0；官方六项+GPU回归16项通过，新fallback-present fixture补齐模块heap接口后单项通过（runtime未修改），合计17项。fallback真实像素同为 **[64,128,255,255]**，且单一GPU存储/一个blit/无replay错误；日志 `/tmp/nxweb-20261129-{dims-build,support-gates,present-test}.log`。
+
+- [~] 尺寸取证已构建，默认路径150 s轮（`-dims`）运行中：`[nvn-size]` 最多16次零值SetSize2D/SetWidth/SetHeight及12次零尺寸Initialize，记录builder/texture VA、尺寸、pool/offset与lr/tid，不改guest值。现有300 s日志仅61个首次override，未见`0x4321c80`，不能断言默认分辨率空桩是本轮根因；另查到vi的GetDisplay(Logical)Resolution为`0x43aaf90/0x43aaf10`，尚无实际调用证据。
+- [ ] 通过完整门禁后运行带尺寸日志的600 s严格轮，继续核对GPU与状态机证据；标题、大高原、A17 writer及默认路径验收仍未完成。view格式重解释和depth/stencil采样aspect尚未实现，按真实错误推进。
 
 ## 本轮执行 — 2026-11-28（C3 uniform 绑定与 A17 证据）
 

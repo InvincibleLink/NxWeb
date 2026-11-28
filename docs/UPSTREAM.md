@@ -28,6 +28,14 @@ Vendored files will be copied under `third_party/<name>/` with their `LICENSE` a
   Local code preserves the decoded slot through binding renumbering and keeps
   legacy manifests readable. No game-derived files are copied into source.
 
+## Translated shader support data (2026-11-29)
+
+`runtime/web/gpu-support.js` follows the unit render-scale values in the pinned
+engine's `nvn_mtl.m::support_buf`. It recognizes the generated WGSL schema and
+uses its compact scalar-array layout (offset 84, stride 4, 73 floats), not the
+native MSL layout (offset 192, stride 16). Unknown schemas keep the replay's
+explicit unreflected-uniform accounting. Guest constant banks are separate.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |

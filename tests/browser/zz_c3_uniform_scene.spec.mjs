@@ -12,16 +12,18 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
   .map(([name, duration, exp]) => [name, Number(process.env.NXWEB_SCENE_DURATION_MS) || duration, exp])) {
   test(`C3 reflected uniforms in BOTW (${name})`, async ({ page }) => {
     test.setTimeout(duration + 90000);
+    const started = Date.now();
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
     const stem = `${prefix}-${name}${suffix}`;
     await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}`);
     await page.waitForFunction((early) => window.__botwDone === true || (early &&
       ((window.__nxShaders?.replay?.gpuErrors?.count || 0) > 0 ||
-       (window.__nxShaders?.replay?.reasons?.pipelineError || 0) > 0)), stopOnError,
+       ['pipelineError', 'bindGroup', 'frameError'].some((reason) =>
+         (window.__nxShaders?.replay?.reasons?.[reason] || 0) > 0))), stopOnError,
                                { timeout: duration + 60000 });
-    const result = await page.evaluate(() => window.__botw ||
-      { logs: window.__nxLogs, shaders: window.__nxShaders });
+    const result = await page.evaluate(() => ({ ...(window.__botw ||
+      { logs: window.__nxLogs, shaders: window.__nxShaders }), nvnFirstFrame: window.__nxNvn }));
     const logs = (result.logs || []).join('\n');
     fs.writeFileSync(stem + '.log', logs + '\n');
     await page.locator('#screen').screenshot({ path: stem + '.png' });
@@ -29,7 +31,8 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     const transitions = [...logs.matchAll(/\[wd\].*?steps=(\d+) st=(\d+) d40=(\d+)/g)]
       .map((m) => ({ steps: Number(m[1]), stage: Number(m[2]), task: Number(m[3]) }))
       .filter((x, i, list) => !i || x.stage !== list[i - 1].stage || x.task !== list[i - 1].task);
-    const summary = { experiment, duration, error: result.error, errors, replay, transitions,
+    const summary = { experiment, duration, elapsedMs: Date.now() - started,
+      error: result.error, errors, replay, transitions, nvnFirstFrame: result.nvnFirstFrame,
       exclusiveWrites: logs.split('\n').filter((l) => l.includes('[d8x]')),
       uniformNotes: logs.split('\n').filter((l) => l.includes('nvn-replay: uniform')) };
     fs.writeFileSync(stem + '.json', JSON.stringify(summary, null, 2));

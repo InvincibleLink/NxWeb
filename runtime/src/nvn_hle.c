@@ -1322,6 +1322,13 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnTextureBuilderSetSize2D")) {
+    if (!a1 || !a2) {
+      static unsigned zero_sizes;
+      if (zero_sizes++ < 16)
+        fprintf(stderr, "[nvn-size] SetSize2D builder_va=%#llx w=%u h=%u lr=%#llx tid=%u\n",
+                (unsigned long long)a0, (unsigned)a1, (unsigned)a2,
+                (unsigned long long)c->x[30], nx_host_tid());
+    }
     NvnObj *o = nvn_obj(a0, O_TEXB, 1); if (o) { o->i0 = (int32_t)a1; o->i1 = (int32_t)a2; o->i2 = 1; }
     NvnTexState *st = tex_state(c, a0, 1); if (st) { st->width = (uint32_t)a1; st->height = (uint32_t)a2; st->depth = 1; }
     c->x[0] = 0; return 1;
@@ -1335,6 +1342,12 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       name_is(n, "nvnTextureBuilderSetDepth") || name_is(n, "nvnTextureBuilderSetLevels") ||
       name_is(n, "nvnTextureBuilderSetSamples") || name_is(n, "nvnTextureBuilderSetFormat") ||
       name_is(n, "nvnTextureBuilderSetTarget")) {
+    if (!a1 && (name_is(n, "nvnTextureBuilderSetWidth") || name_is(n, "nvnTextureBuilderSetHeight"))) {
+      static unsigned zero_dimensions;
+      if (zero_dimensions++ < 16)
+        fprintf(stderr, "[nvn-size] %s builder_va=%#llx value=0 lr=%#llx tid=%u\n",
+                n, (unsigned long long)a0, (unsigned long long)c->x[30], nx_host_tid());
+    }
     NvnObj *o = nvn_obj(a0, O_TEXB, 1);
     NvnTexState *st = tex_state(c, a0, 1);
     if (o) {
@@ -1397,8 +1410,15 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
         o->e = (uint64_t)ts_swz(bs) | ((uint64_t)bs->stride << 32);
         o->a = bs->pool; o->b = bs->off;
       }
-      if (!bs->format || !bs->width || !bs->height) g_tex_init_nodims++;
-      else g_tex_init_ok++;
+      if (!bs->format || !bs->width || !bs->height) {
+        g_tex_init_nodims++;
+        static unsigned zero_inits;
+        if (zero_inits++ < 12)
+          fprintf(stderr, "[nvn-size] Initialize tex_va=%#llx builder_va=%#llx fmt=%#x w=%u h=%u pool_va=%#x off=%#x lr=%#llx tid=%u\n",
+                  (unsigned long long)a0, (unsigned long long)a1, bs->format,
+                  bs->width, bs->height, bs->pool, bs->off,
+                  (unsigned long long)c->x[30], nx_host_tid());
+      } else g_tex_init_ok++;
       {
         uint32_t li = __atomic_fetch_add(&g_init_log_seq, 1, __ATOMIC_RELAXED);
         NvnInitLog *L = &g_init_log[li % NVN_INIT_LOG];
