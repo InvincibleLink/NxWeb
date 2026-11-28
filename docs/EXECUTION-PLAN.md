@@ -4,13 +4,33 @@
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
 ## 本轮执行 — 2026-11-28（C3 uniform 绑定与 A17 证据）
+
 - [x] 阅读开发规范、ROADMAP、执行计划与最新迭代；核对当前分支 `wip/a17-diagnostics`。保留会话开始前的全部未提交诊断改动与配置删除，不将其混入本轮提交。
 - [x] 构建/门禁基线：默认三模块增量构建 exit=0；官方 r0/r1/r2/gpu/r3/r4 **6 passed (6.0s)**。构建与门禁日志 `/tmp/nxweb-20261128-build.log`、`/tmp/nxweb-20261128-gates-baseline.log`。未删除或 relift 生成目录。
 - [x] C3 绑定修复：本地参考 `totk_xlate/Service.cs::Reflect` 确认 cbuf 槽 3–16 → NVN 索引 0–13；`translate_wgsl.py` 将 `.res.json` 槽信息合并为资源表 `cbuf_slot`，支持 `--refresh-reflection` 更新旧缓存，续跑也会升级缓存；本地 **9744/10047** 项获得映射。不再用 SPIR-V binding 查 UBO。manifest schema 1 增加可选字段，不改 C/JS draw packet ABI；旧 manifest 需执行上述刷新命令。
 - [x] 合成数据验证：Python 2 项通过（稀疏槽/绑定重编号、无需 inventory/translator 的幂等迁移）；Chrome 2 项通过（VS 槽5→索引2、PS 槽3→索引0、stage 隔离、PS binding shift、保留槽/缺失反射不误用 UBO）。真实 WebGPU 像素读回 **[51,153,255,255]**。日志 `/tmp/nxweb-20261128-uniforms.log`。保留槽、未反射槽、未绑定和上传失败均单独计数，日志最多 32 条。
-- [~] 真实游戏验证：默认 150 s + exp23 300 s 串行，脚本 `zz_c3_uniform_scene.spec.mjs`；收集实际 uniform 上传数、截图、draw/error 与阶段变化。未见标题前不勾选 C3 验收。
-- [~] A17：默认 build 已包含 `[d8x]`，随 exp23 定向轮收集 task 状态 writer、阶段及错误证据；实验结果不等同默认路径通过。
-- [ ] 达到构建、相关门禁与定向验证通过的节点后，更新本节及 ITERATIONS，仅提交本轮明确修改且已验证的内容。
+- [x] 默认启动 150 s：`bound=2536,unbound=0,uploadFailed=0,draws=2536,skipped=0`；明确日志 `stage=0 binding=1 cbuf=3 index=0 guest=0xa066e000`。阶段停在 `st=4,d40=3`，与已记录的默认门一致。截图顶部出现彩色条纹，内部阈值>8像素 **7.885%**（旧黑屏截图 0.00046%，差异不是边框造成）；仍不是标题。证据 `/tmp/nxweb-20261128-c3-default.{log,json,png}` 与 `.png.metrics.json`。
+- [x] exp23 300 s 第一轮取证完成：`draws=32247,bound=53995,unbound=0,uploadFailed=0`；stage `11→12→0`、d40 `2→6` 再次出现，`[d8x]` 仍 0 命中，不能据此确定 writer/根因。截图仍为条纹（8.141% 非黑），不是标题。日志 `/tmp/nxweb-20261128-c3-exp23.{log,json,png}`。
+- [x] **GPU 验证盲区确认，修正旧的“无 GPU 错误”结论**：新增 `uncapturederror` 总计数及最多 8 条不同完整消息，通过 replay snapshot 导出；上述 exp23 实际记录 **54440** 次验证错误，首类为 `Color target has no corresponding fragment stage output but writeMask ... is not zero`。原定向测试虽 2 passed，但只说明原有 JS/上传断言通过，不能作为 GPU 绘制健康证据。默认 150 s 轮开始于观测器加入前，亦不声称 GPU 无错误。
+- [x] C3 管线修复与合成验证：按 WGSL fragment 返回值/返回结构体的 `@location` 设置各颜色 attachment 的 writeMask，未输出的槽置 0，保留深度绘制；使用 `createRenderPipelineAsync`，验证拒绝在缓存/提交前变为显式错误，避免缓存 invalid pipeline。Chrome 深度-only、稀疏 MRT 真实像素读回及非法格式必须 reject 的回归 **1 passed (1.3s)**；其余官方六项+uniform 两项同构建 **8 passed**。日志 `/tmp/nxweb-20261128-fragment.log`、`/tmp/nxweb-20261128-pipeline-gates.log`。
+- [x] exp23 第二轮严格断言按预期暴露失败，证据 `*-exp23-pipeline.*` 保留：提前验证拒绝旧的“默认顶点布局占位管线”，旧 readiness gate 因依赖它导致 `draws=0`；另有 **10** 条 GPU 错误（32³ 的 CPU texel write 被创建成 2D、fragment 18/19 张纹理超过未申请的默认16限制）。阶段仍达 `12→0,d40=6`，说明此轮状态推进不证明渲染正确。
+- [x] 上述问题已实现并通过合成/官方验证：shader 配对只登记 keys，真实 GPU 管线在 draw packet 带上实际顶点/附件状态时创建；修正顶点参数解析提前停在 `@location(...)` 右括号的问题；支持 vertex_index-only 绘制；CPU texel write 按 target/depth 创建 3D/array/cube 资源；requestDevice 申请 adapter 实际支持的纹理/采样器数量。新增 3D 第4层 GPU 像素读回，uniform 测试改为直接验证“无占位管线的 shader 配对→真实 draw 管线→像素”。最终 **10 passed (6.1s)**，日志 `/tmp/nxweb-20261128-final-gates.log`。
+- [x] exp23 第三轮严格检查仍失败（后缀 `-validated`）：真实 `draws=8782,bound=9391,uploadFailed=0` 已恢复；但 `gpuErrors=3822,pipelineError=25108`，明确为未启用 texture component swizzle、RG11B10 renderable 可选特性，以及 3D 附件缺少 depthSlice。不能以异常下降或绘制恢复判通过。shader snapshot 的历史 `pipelines` 计数兼容保留为已就绪的 shader 配对数；真实 GPU 管线/错误使用 replay cached/reasons/gpuErrors 判断。
+- [x] 可选特性与 3D 附件修复：提取 `requestGameDevice` 申请 adapter 实际支持的 BC/filterable HDR/RG11B10 renderable/component swizzle 与纹理/采样器数量；3D 附件按 view.minLayer 指定 depthSlice。新增 RG11B10 清屏→bgra swizzle→RGBA8 像素读回 **[64,128,255,255]**，以及 3D CPU 写入→指定切片清屏→读回验证。官方六项与新增五项 Chrome 回归共 **11 passed (6.3s)**，日志 `/tmp/nxweb-20261128-feature-gates.log`。
+- [x] exp23 第四轮仍未过严格检查（后缀 `-features`）：`draws=32103,bound=53457,uploadFailed=0`；stage `12→0,d40=6`。恢复的绘制继续暴露 BC4 纹理被赋予非法 `RENDER_ATTACHMENT` usage（`gpuErrors=21916,pipelineError=457`），截图仍不能验收。此次错误数量不能与第三轮的不同绘制覆盖范围直接比较。
+- [x] 压缩纹理修复：BC/RGB9E5 上传及 CPU texel write 资源保留采样/复制用途，移除不可支持的附件用途；保留总 GPU 错误数，另存最多8个非级联根因与管线验证错误，防止重复 Invalid Texture/mip 错误挤掉根因。BC4 上传及官方/新增 Chrome 测试 **11 passed (6.2s)**，日志 `/tmp/nxweb-20261128-bc-gates.log`。
+- [x] 第五轮提前失败留证（后缀 `-bc`）：`draws=6422,bound=7707,uploadFailed=0`，采样最后 `st=7,d40=2`，因 `gpuErrors=1198,pipelineError=25` 提前结束，不算完整300 s。明确发现附件 view 包含6个 mip、BC 小 mip 拷贝未按4×4块对齐、6路 RG11B10 MRT 超过未申请的默认32字节/样本预算，以及 cube/cube-array 绑定误复用2D view。
+- [x] 附件/小 mip/MRT 修复：采样 view 保留多 mip；附件独立创建单 mip/单 layer view，3D 通过 depthSlice 选层；BC1–7 上传使用4×4物理拷贝范围（保留1×1/2×2逻辑 mip），申请 adapter 支持的 maxColorAttachmentBytesPerSample。合成回归覆盖3级 BC4 mip、6路 RG11B10 MRT、多 mip 3D采样资源的附件切片。r4 偶发在 NVN 标志先到而线程消息尚未送达时过早取样，改为同时等待原有 devInt1/pthread/mapMemory 三标志，原超时不变；最终官方六项+新增五项 **11 passed (6.2s)**，日志 `/tmp/nxweb-20261128-checkpoint-final.log`。
+- [x] 第六轮（后缀 `-views`）再次提前失败：`draws=6260,gpuErrors=1038,pipelineErrors=[]`。主要剩余为 cube/cube-array 误用2D view、MRT 附件互相覆盖同一 subresource，以及 uniform 绑定256字节小于 shader 声明的65536字节。此前小 mip/附件 mip/MRT预算错误未再出现在本轮根因列表，尚不外推到全部场景。
+- [x] cube 层数与 uniform 大小修复验证：`targetTexture` 原来固定 `[width,height,1]` 和默认2D view，忽略 NVN target/depth；改用 `textureExtent` 创建6/12层 cube/cube-array，附件使用独立2D单面 view。GPU 回归验证“清屏 cube 第3面/cube-array第9层→同一存储采样→像素 [64,128,255,255]”，没有复制或替换底层存储。短 UBO 只复制原绑定范围，GPU 分配补足64KiB，其余清零；保留 reserved/unreflected 计数，未实现驱动常量的数据来源仍是待办。uniform 回归改为4096 vec4声明/16字节实际绑定，并读取最后一项证明补零且无越界读 guest。官方六项+新增六项 **12 passed (6.1s)**，日志 `/tmp/nxweb-20261128-milestone-gates.log`。
+- [x] 第七轮当前源码验证已留证，严格断言**未通过**（后缀 `-cube`）：`draws=5159,bound=5190,unbound=0,uploadFailed=0,pipelineErrors=[]`；首次错误为 R8 32³ 资源的3D view 绑定到声明2D的PS binding1，随后2条级联错误，总计3条，脚本提前结束于采样 `st=5,d40=3`。不能把不同终止点的错误数量下降视为修复全部场景。截图仍黑；证据 `/tmp/nxweb-20261128-c3-exp23-cube.{log,json,png}`，断言日志 `/tmp/nxweb-20261128-scene-cube.log`。
+- [ ] 下一采样根因（优先）：同时记录目标 draw 的 program/shader key、PS binding1、全部 NVN stage/index/handle/serial 与描述符 target/depth/view，核对 `.res.json` 的 texture handle/cbuf_slot 与 `textureOrdinal` 当前按 old binding 排序的推导，并核验离线翻译 tex 查询答案（当前 `ANSWERS.tex` 为空）。运行时需要的3D资源与预编译shader的2D声明不匹配；究竟是槽映射、view 选择还是翻译查询类型尚未定案，不强制改维度/代入占位资源。
+- [ ] 下一运行时根因（静态已确认，动态影响待验证）：`nvnCommandBufferSetRenderTargets` 只保存 a2 中的 texture 指针，忽略 a3 颜色 views 与 a5 depth view，`tex_snap_intern_ptr` 因而不能区分同一 cube 的各面/各 mip；对应第六轮 MRT subresource 冲突。下一步在不改变现有 draw packet ABI 的前提下，将真实 view 的 level/layer/format/target 合并到纹理快照，并验证6路同存储分层附件及采样视图；禁止按 attachment 序号臆造层号。
+- [ ] C3 下一处缺口（有证据的假设，待验证）：窗口纹理 Initialize 历史 seq494/495 的 `format=0x3d,width=height=0,pool/off` 完全相同；导出端用 1280×720 回退，两个 handle 都解析到 `0xa064c000`。该范围将包含后续 `0xa066e000` uniform 和 `0xa0684040` 顶点数据，疑似将其它缓冲解码成像素，不能把彩色条纹当作正确场景。核对 builder 尺寸来源/副本、`GetStorageSize`（当前仍从 host mirror 计算 w*h*d*4）、pool 的真实大小与 offset，然后统一 C/JS 纹理 footprint；禁止继续扩大尺寸回退。
+  - 静态候选（未证实因果）：SDK `0x4321c80` 的 `GetDefaultDisplayResolution(int*,int*)` 当前映射为 `ret0`，不写宽高输出；本地 NX2Apple `dm/host/hle_oe.c` 实现会按 operation mode 写 1920×1080 或1280×720。须先用有界入口/返回探针确认实际调用、输出指针及其到 builder SetWidth/Height 的数据流，不能仅凭零尺寸就判定它是根因。
+- [x] A17 本轮取证已执行：默认 build 已包含 `[d8x]`，多轮 exp23 记录 stage12→0/d40=6，`[d8x]` 仍0命中，实际完成 writer 未定位。继续按普通 store watcher 缓存/委托返回链追查；实验结果不等同默认路径通过或稳定根因修复。
+- [x] 第一里程碑 `ac98d7e`：反射 uniform 映射 + 缓存升级 + 合成回归 + 文档；构建/官方门禁通过，只提交本轮改动，保留原有诊断工作树。
+- [x] 第二里程碑范围已完成：提交通过12项门禁/合成GPU回归的管线、设备特性、上传/附件/层数/UBO大小修复，以及严格诊断与负面证据文档；**不宣称完整场景测试通过，不勾选 C3/R6/G3**。原有未提交 C/探针/配置改动保留，当前真实游戏验证基于该保留工作树。
 
 ## 阶段 A — 资源系统 / 接口对象初始化（当前）
 - [x] A1. 反汇编 `main 0x282d1f0`（含 `0x282d314` 调用点），整理其构造的描述符布局与每个字段来源。

@@ -1,8 +1,8 @@
 // Runs the wasm game in a Web Worker so synchronous Range reads (XHR) and
 // Atomics.wait are legal, and the page stays responsive. The guest boots on its
 // own thread so this worker can report progress while it runs.
-import { createPipeline } from './gpu-shader.js';
 import { NvnReplayer } from './nvn-replay.js';
+import { requestGameDevice } from './gpu-device.js';
 /* How long the guest may run before the worker reports `done`. The page
    forwards its query string to this worker, so `botw.html?limit=600000` turns
    a soak run into a ten-minute one; the default suits the short bring-up
@@ -32,6 +32,7 @@ const PACE = _paceParam === '1' || _paceParam === '2';
 const PACE_LOADAWARE = _paceParam === '1';
 let gpuFailed = false;
 let nvnReplay = null;         /* NvnReplayer: captured NVN draws -> WebGPU */
+const gpuErrors = { count: 0, messages: [], causes: [] };
 
 let gpuStarting = false;
 async function setupGpu() {
@@ -44,14 +45,17 @@ async function setupGpu() {
     if (!navigator.gpu) { throw new Error('navigator.gpu unavailable'); }
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) throw new Error('no WebGPU adapter');
-    /* BC1/3/4/5/6H/7 textures are uploaded in their compressed form. */
-    const requiredFeatures = [];
-    if (adapter.features.has('texture-compression-bc'))
-      requiredFeatures.push('texture-compression-bc');
-    /* HDR targets are RGBA32F; filtering them needs this optional feature. */
-    if (adapter.features.has('float32-filterable'))
-      requiredFeatures.push('float32-filterable');
-    const device = await adapter.requestDevice({ requiredFeatures });
+    const device = await requestGameDevice(adapter);
+    device.addEventListener('uncapturederror', (event) => {
+      gpuErrors.count++;
+      const message = String(event.error?.message || event.error);
+      if (!message.startsWith('[Invalid ') && gpuErrors.causes.length < 8 &&
+          !gpuErrors.causes.includes(message)) gpuErrors.causes.push(message);
+      if (gpuErrors.messages.length < 8 && !gpuErrors.messages.includes(message)) {
+        gpuErrors.messages.push(message);
+        push('webgpu: uncaptured error: ' + message);
+      }
+    });
     device.lost.then((info) => push('webgpu device lost: ' + info.message));
     const ctx = screenCanvas.getContext('webgpu');
     const format = navigator.gpu.getPreferredCanvasFormat();
@@ -201,7 +205,7 @@ const shaderSeen = new Map();       /* key hex -> record (first sighting) */
 const shaderPrograms = new Map();   /* prog handle -> {vs, ps, ...} keys */
 const keyPrograms = new Map();      /* shader key -> Set(prog) that use it */
 const shaderCompiled = new Map();   /* key hex -> { module, code, stage } */
-const programPipelines = new Map(); /* prog -> { pipeline, vs, ps } */
+const programPipelines = new Map(); /* prog -> { vs, ps }; draw state builds actual pipelines */
 const shaderQueue = [];
 const shaderStats = { keys: 0, hits: 0, misses: 0, compiled: 0,
                       compileFailed: 0, queued: 0, pipelines: 0,
@@ -355,38 +359,20 @@ function scanShaderRing() {
   shaderSeqHigh = seenHigh;
 }
 
-/* C2: once both stages of one program are compiled, link them into a pipeline.
-   The offline translation normalises bindings per stage, so createPipeline
-   shifts the fragment module's bindings past the vertex ones. */
-const pipelineInFlight = new Set();
-async function maybeBuildPipeline(prog) {
-  if (!gpu || programPipelines.has(prog) || pipelineInFlight.has(prog)) return;
+/* Register compiled stage pairs. Vertex layout, attachments, samples and
+   blending only become known in a draw packet; NvnReplayer validates the real
+   pipeline there. A speculative default-layout pipeline is not a readiness
+   test and must never gate drawing. */
+function maybeBuildPipeline(prog) {
+  if (!gpu || programPipelines.has(prog)) return;
   const p = shaderPrograms.get(prog);
   if (!p) return;
   const vk = p.stages.vs, pk = p.stages.ps;
   if (!vk || !pk) return;
   const vs = shaderCompiled.get(vk), ps = shaderCompiled.get(pk);
   if (!vs || !ps) return;
-  pipelineInFlight.add(prog);
-  try {
-    const r = await createPipeline(gpu.device,
-      { code: vs.code, label: 'vs:' + vk.slice(0, 8) },
-      { code: ps.code, label: 'ps:' + pk.slice(0, 8) },
-      { format: gpu.format, topology: 'triangle-list' });
-    programPipelines.set(prog, { ...r, vs: vk, ps: pk });
-    shaderStats.pipelines++;
-  } catch (e) {
-    programPipelines.set(prog, { error: String((e && e.message) || e) });
-    shaderStats.pipelineFailed++;
-    if (shaderStats.pipelineErrors.length < 8) {
-      const s = 'shader-cache: pipeline failed vs=' + vk.slice(0, 8) +
-                ' ps=' + pk.slice(0, 8) + ': ' + ((e && e.message) || e);
-      shaderStats.pipelineErrors.push(s);
-      push(s);
-    }
-  } finally {
-    pipelineInFlight.delete(prog);
-  }
+  programPipelines.set(prog, { vs: vk, ps: pk });
+  shaderStats.pipelines++; // compatibility counter: ready stage pairs, not GPU validation
 }
 
 /* Safety net: if a compile callback missed its program (e.g. the stage-key
@@ -395,7 +381,7 @@ async function maybeBuildPipeline(prog) {
 function sweepPipelines() {
   if (!gpu) return;
   for (const [prog, p] of shaderPrograms) {
-    if (programPipelines.has(prog) || pipelineInFlight.has(prog)) continue;
+    if (programPipelines.has(prog)) continue;
     const vk = p.stages.vs, pk = p.stages.ps;
     if (vk && pk && shaderCompiled.has(vk) && shaderCompiled.has(pk))
       maybeBuildPipeline(prog);
@@ -668,6 +654,8 @@ function shaderSnapshot() {
            draws: drawSnapshot(),
            replay: nvnReplay ? { frames: nvnReplay.frames, draws: nvnReplay.draws,
                                  uniforms: nvnReplay.uniforms,
+                                 gpuErrors,
+                                 pipelineErrors: nvnReplay.pipelineErrors,
                                  skipped: nvnReplay.skipped, reasons: nvnReplay.reasons,
                                  pending: nvnReplay.pending.length,
                                  cached: nvnReplay.pipeCache.size,

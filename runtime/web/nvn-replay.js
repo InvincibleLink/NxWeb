@@ -12,7 +12,7 @@
 // offscreen render targets are ignored, so every batch goes to the canvas.
 
 import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
-import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat } from './nvn-texture.js';
+import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
    24-bit packed formats have no WebGPU equivalent and are omitted; an attribute
@@ -58,7 +58,7 @@ export class NvnReplayer {
     this.getGpu = opts.getGpu;
     this.getManifest = opts.getManifest;
     this.programs = opts.programs;     /* prog -> { stages } */
-    this.pipelines = opts.pipelines;   /* prog -> createPipeline result + vs/ps */
+    this.pipelines = opts.pipelines;   /* prog -> compiled vs/ps keys */
     this.compiled = opts.compiled;     /* key -> { code, stage } */
     this.push = opts.push || (() => {});
     this.pending = [];
@@ -69,6 +69,7 @@ export class NvnReplayer {
     this.draws = 0;
     this.skipped = 0;
     this.reasons = {};
+    this.pipelineErrors = [];
     this.uniforms = { bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
     this.uniformNotes = new Set();
     this.stats = { last: null };
@@ -114,14 +115,14 @@ export class NvnReplayer {
     return host < m.HEAPU8.length ? host : -1;
   }
 
-  guestBuffer(device, guest, len, usage) {
+  guestBuffer(device, guest, len, usage, minSize = 0) {
     const m = this.getModule();
     const host = this.hostOffset(guest);
     if (host < 0) return null;
     const heap = m.HEAPU8;
     len = Math.min(len >>> 0, heap.length - host);
     if (!len) return null;
-    const size = Math.max(4, align4(len));
+    const size = Math.max(4, align4(len), minSize);
     const buf = device.createBuffer({ size, usage, mappedAtCreation: true });
     new Uint8Array(buf.getMappedRange()).set(heap.subarray(host, host + len));
     buf.unmap();
@@ -264,6 +265,23 @@ export class NvnReplayer {
   }
 
   /* Render-target texture: same store, created as an attachment (no upload). */
+  attachmentView(entry, serial) {
+    const desc = this.textureDesc(0, serial);
+    const v = (desc && desc.view) || {};
+    const level = v.baseLevel || 0, layer = v.minLayer || 0;
+    const volume = entry.tex.dimension === '3d';
+    const key = level + ':' + (volume ? 0 : layer);
+    if (!entry.attachments) entry.attachments = new Map();
+    let view = entry.attachments.get(key);
+    if (!view) {
+      const descriptor = { dimension: volume ? '3d' : '2d', baseMipLevel: level, mipLevelCount: 1 };
+      if (!volume) { descriptor.baseArrayLayer = layer; descriptor.arrayLayerCount = 1; }
+      view = entry.tex.createView(descriptor);
+      entry.attachments.set(key, view);
+    }
+    return view;
+  }
+
   targetTexture(device, serial) {
     const why = (k) => { this.rtWhy = this.rtWhy || {}; this.rtWhy[k] = (this.rtWhy[k] || 0) + 1;
                          this.rtFail = (this.rtFail || 0) + 1; };
@@ -279,12 +297,14 @@ export class NvnReplayer {
     const hit = this.store.get(key);
     if (hit) return hit;
     try {
+      const extent = textureExtent(desc);
+      if (!extent) { why('target' + desc.target); return null; }
       const tex = device.createTexture({
-        size: [desc.width, desc.height, 1], format: fb.wgsl,
+        size: extent.size, dimension: extent.dimension, format: fb.wgsl,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
                GPUTextureUsage.COPY_SRC,
       });
-      const entry = { tex, view: tex.createView(), format: fb.wgsl,
+      const entry = { tex, view: tex.createView({ dimension: extent.viewDimension }), format: fb.wgsl,
                       width: desc.width, height: desc.height, rt: true };
       if (msaa > 1) {
         try {
@@ -454,12 +474,22 @@ export class NvnReplayer {
       let e = this.store.get(key);
       if (!e) {
         try {
+          const extent = textureExtent({ target: w[5], width: dW, height: dH, depth: w[8] });
+          if (!extent) {
+            this.skip('textureWriteTarget');
+            if (this.reasons.textureWriteTarget === 1)
+              this.push('nvn-replay: unsupported texture write target=' + w[5]);
+            continue;
+          }
           const tex = device.createTexture({
-            size: [dW, dH, 1], format: fb.wgsl, mipLevelCount: levels,
+            size: extent.size, dimension: extent.dimension,
+            format: fb.wgsl, mipLevelCount: levels,
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-                   GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+                   (fb.block || fb.wgsl === 'rgb9e5ufloat' ? 0 : GPUTextureUsage.RENDER_ATTACHMENT) |
+                   GPUTextureUsage.COPY_SRC,
           });
-          e = { tex, view: tex.createView(), format: fb.wgsl, width: dW, height: dH };
+          e = { tex, view: tex.createView({ dimension: extent.viewDimension }),
+                format: fb.wgsl, width: dW, height: dH };
           this.store.set(key, e);
           this.texWritten = (this.texWritten || 0) + 1;
           if (this.texWritten === 1)
@@ -598,7 +628,7 @@ export class NvnReplayer {
         attrs.push({ shaderLocation: loc, offset: c.offset, format: c.format,
                      bytes: c.bytes, stream: c.stream });
     }
-    if (!attrs.length) return null;
+    if (!attrs.length) return []; // vertex_index-only shaders need no vertex buffers
 
     const streams = new Map();
     for (const a of attrs) {
@@ -651,7 +681,7 @@ export class NvnReplayer {
 
   async pipelineFor(pkt, budget) {
     const base = this.pipelines.get(pkt.prog);
-    if (!base || !base.pipeline) {
+    if (!base || !base.vs || !base.ps) {
       if (this.frames > 300) this.lateNoProg = (this.lateNoProg || 0) + 1;
       this.noteMissing(pkt.prog);
       this.skip('noProgram');
@@ -697,9 +727,12 @@ export class NvnReplayer {
         }
       } catch (e) {
         cached = { error: String((e && e.message) || e) };
+        if (this.pipelineErrors.length < 8 && !this.pipelineErrors.includes(cached.error)) {
+          this.pipelineErrors.push(cached.error);
+          this.push('nvn-replay: pipeline error: ' + cached.error.slice(0, 1000));
+        }
         this.pipeCache.set(sig, cached);
         this.skip('pipelineError');
-        if (this.skipped === 1) this.push('nvn-replay: pipeline error: ' + cached.error.slice(0, 300));
       }
     }
     if (cached.error) { this.skip('pipelineError'); return null; }
@@ -864,11 +897,14 @@ export class NvnReplayer {
         let buf = cache.get(key);
         if (!buf && guest) {
           buf = this.guestBuffer(device, guest, want,
-                                 GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+                                 GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 65536);
         }
         if (!buf) {
           if (guest) this.uniforms.uploadFailed++;
-          buf = device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM,
+          // Translated cbufs declare 4096 vec4s even for a short NVN range.
+          // Allocate their full WebGPU binding size, but copy only the bound
+          // guest range. Reserved/unreflected data remains counted above.
+          buf = device.createBuffer({ size: 65536, usage: GPUBufferUsage.UNIFORM,
                                       mappedAtCreation: true });
           buf.unmap();
         }
@@ -989,11 +1025,15 @@ export class NvnReplayer {
             const k = 'c' + serial;
             const first = !touched.has(k);
             touched.add(k);
-            const att = { view: t.msaa ? t.msaaView : t.view,
+            const att = { view: t.msaa ? t.msaaView : this.attachmentView(t, serial),
                           storeOp: t.msaa ? 'discard' : 'store',
                           loadOp: first ? 'clear' : 'load',
                           clearValue: { r: clear[0], g: clear[1], b: clear[2], a: 1 } };
-            if (t.msaa) att.resolveTarget = t.view;
+            if (t.msaa) att.resolveTarget = this.attachmentView(t, serial);
+            if (t.tex.dimension === '3d') {
+              const desc = this.textureDesc(0, serial);
+              att.depthSlice = (desc && desc.view && desc.view.minLayer) || 0;
+            }
             colors.push(att);
           }
           if (!ok || !colors.length) { this.skip('renderTarget'); continue; }

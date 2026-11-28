@@ -89,6 +89,15 @@ function vertexFormat(type) {
 
 const LOC_PARAM = /@location\((\d+)\)\s*\w+\s*:\s*([A-Za-z0-9_<>]+)/g;
 
+function parameterEnd(code, open) {
+  let end = open + 1, depth = 1;
+  for (; end < code.length && depth; end++) {
+    if (code[end] === '(') depth++;
+    if (code[end] === ')') depth--;
+  }
+  return end;
+}
+
 /** Vertex buffer layouts (one tightly packed stream per shader location). */
 export function parseVertexLayout(code) {
   const at = code.indexOf('@vertex');
@@ -96,9 +105,10 @@ export function parseVertexLayout(code) {
   const open = code.indexOf('fn ', at);
   if (open < 0) return null;
   const paren = code.indexOf('(', open);
-  const close = code.indexOf(')', paren);
-  if (paren < 0 || close < 0) return null;
-  const sig = code.slice(paren + 1, close);
+  if (paren < 0) return null;
+  // Attributes contain parentheses too: the first ')' ends @location(...),
+  // not the entry's parameter list.
+  const sig = code.slice(paren + 1, parameterEnd(code, paren) - 1);
   const attrs = [];
   let offset = 0;
   LOC_PARAM.lastIndex = 0;
@@ -134,6 +144,31 @@ export function maxBinding(bindings) {
   let max = -1;
   for (const b of bindings.keys()) if (b > max) max = b;
   return max;
+}
+
+/** Color locations returned by the fragment entry (empty for depth-only). */
+export function parseFragmentOutputs(code) {
+  const outputs = new Set();
+  const at = code.indexOf('@fragment');
+  const fn = at < 0 ? -1 : code.indexOf('fn ', at);
+  const open = fn < 0 ? -1 : code.indexOf('(', fn);
+  if (open < 0) return outputs;
+  const end = parameterEnd(code, open);
+  const body = code.indexOf('{', end);
+  const signature = code.slice(end, body);
+  const arrow = signature.indexOf('->');
+  if (arrow < 0) return outputs;
+  const result = signature.slice(arrow + 2).trim();
+  const direct = /@location\((\d+)\)/.exec(result);
+  if (direct) outputs.add(Number(direct[1]));
+  else {
+    const type = result.replace(/@\w+(?:\([^)]*\))?\s*/g, '').trim();
+    if (!/^\w+$/.test(type)) return outputs;
+    const struct = new RegExp('\\bstruct\\s+' + type + '\\s*\\{([\\s\\S]*?)\\}').exec(code);
+    if (struct)
+      for (const m of struct[1].matchAll(/@location\((\d+)\)/g)) outputs.add(Number(m[1]));
+  }
+  return outputs;
 }
 
 /**
@@ -173,10 +208,13 @@ export async function createPipeline(device, vs, ps, state = {}) {
 
   const ncol = Math.max(1, Math.min(state.colorCount || 1, 8));
   const bl = state.blend;
+  const colorOutputs = parseFragmentOutputs(psCode);
   const targets = [];
   for (let i = 0; i < ncol; i++) {
-    const t = { format };
-    if (bl && (bl.en & (1 << i))) {
+    // A depth-only or sparse-MRT fragment shader may leave an attachment
+    // unwritten. WebGPU requires its write mask to be zero in that case.
+    const t = { format, writeMask: colorOutputs.has(i) ? GPUColorWrite.ALL : 0 };
+    if (colorOutputs.has(i) && bl && (bl.en & (1 << i))) {
       t.blend = {
         color: { srcFactor: bl.src, dstFactor: bl.dst, operation: bl.op },
         alpha: { srcFactor: bl.srcA, dstFactor: bl.dstA, operation: bl.opA },
@@ -199,6 +237,8 @@ export async function createPipeline(device, vs, ps, state = {}) {
       depthCompare: state.depth.compare || 'less',
     };
   }
-  const pipeline = device.createRenderPipeline(descriptor);
+  // Synchronous creation can return an invalid pipeline and report the error
+  // later, after it has entered the cache. Reject before caching/submission.
+  const pipeline = await device.createRenderPipelineAsync(descriptor);
   return { pipeline, bgl, vsBindings, psBindings, shift, psCode, vertexBuffers };
 }

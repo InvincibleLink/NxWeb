@@ -411,6 +411,15 @@ function viewDimension(desc) {
   }
 }
 
+/* Creation shape shared by CPU texture writes and decoded uploads. */
+export function textureExtent(desc) {
+  const vd = viewDimension(desc);
+  if (!vd) return null;
+  const sh = shape(desc);
+  return { size: [sh.w, sh.h, sh.dpl === 3 || sh.layered ? sh.z : 1],
+           dimension: vd.dimension, viewDimension: vd.view };
+}
+
 function swizzleString(sw) {
   const map = ['0', '1', 'r', 'g', 'b', 'a'];
   if (!sw) return null;
@@ -480,6 +489,9 @@ export function decodeTexture(desc, layout, heap, hostBase) {
 
 /* Upload a decoded texture. Returns the GPUTexture. */
 export function uploadTexture(device, decoded, existing) {
+  // Compressed textures and RGB9E5 are sampled/copy resources, never color
+  // attachments. Adding RENDER_ATTACHMENT makes their GPUTexture invalid.
+  const renderable = !decoded.format.startsWith('bc') && decoded.format !== 'rgb9e5ufloat';
   const tex = existing || device.createTexture({
     size: [decoded.width, decoded.height, decoded.depthOrArrayLayers],
     dimension: decoded.dimension,
@@ -488,9 +500,10 @@ export function uploadTexture(device, decoded, existing) {
     /* Attachment and copy-src too: a texture sampled in one frame is often a
        render target in another, and both paths must share one GPUTexture. */
     usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-           GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+           (renderable ? GPUTextureUsage.RENDER_ATTACHMENT : 0) | GPUTextureUsage.COPY_SRC,
   });
   const is3d = decoded.dimension === '3d';
+  const compressed = decoded.format.startsWith('bc');
   for (let level = 0; level < decoded.levels.length; level++) {
     const L = decoded.levels[level];
     for (let i = 0; i < L.planes.length; i++) {
@@ -498,7 +511,9 @@ export function uploadTexture(device, decoded, existing) {
         { texture: tex, mipLevel: level, origin: [0, 0, is3d ? 0 : i] },
         L.planes[i],
         { bytesPerRow: L.bytesPerRow, rowsPerImage: L.rows || L.height },
-        { width: L.width, height: L.height, depthOrArrayLayers: L.depth });
+        { width: compressed ? Math.ceil(L.width / 4) * 4 : L.width,
+          height: compressed ? Math.ceil(L.height / 4) * 4 : L.height,
+          depthOrArrayLayers: L.depth });
     }
   }
   return tex;

@@ -6,25 +6,21 @@ test('NVN reflected uniform slots reach vertex and fragment shaders', async ({ p
   await page.goto('/health');
   const r = await page.evaluate(async () => {
     const { NvnReplayer } = await import('/runtime/web/nvn-replay.js');
-    const { createPipeline } = await import('/runtime/web/gpu-shader.js');
     const adapter = await navigator.gpu.requestAdapter();
     const device = await adapter.requestDevice();
     const errors = [];
     device.addEventListener('uncapturederror', (e) => errors.push(e.error.message));
     const vs = `
-      struct U { data: vec4<f32> }
+      struct U { data: array<vec4<f32>,4096> }
       @group(0) @binding(5) var<uniform> transform: U;
       @vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
         let points = array<vec2<f32>, 3>(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
-        return vec4(points[i] * transform.data.xy, 0., 1.);
+        return vec4(points[i] * transform.data[0].xy, transform.data[4095].x, 1.);
       }`;
     const ps = `
-      struct U { data: vec4<f32> }
+      struct U { data: array<vec4<f32>,4096> }
       @group(0) @binding(1) var<uniform> tint: U;
-      @fragment fn main() -> @location(0) vec4<f32> { return tint.data; }`;
-    const pipe = { ...await createPipeline(device, { code: vs }, { code: ps },
-                                           { format: 'rgba8unorm', vertexBuffers: [] }),
-                   vs: 'vertex', ps: 'fragment' };
+      @fragment fn main() -> @location(0) vec4<f32> { return tint.data[0]; }`;
     const heap = new Uint8Array(256);
     new Float32Array(heap.buffer, 64, 4).set([1, 1, 0, 0]);
     new Float32Array(heap.buffer, 192, 4).set([0.2, 0.6, 1, 1]);
@@ -33,15 +29,18 @@ test('NVN reflected uniform slots reach vertex and fragment shaders', async ({ p
       fragment: { resources: [{ binding: 1, old_binding: 4, cbuf_slot: 3 }] },
     }};
     const replay = new NvnReplayer({
-      getManifest: () => manifest, getGpu: () => ({ device }),
+      getManifest: () => manifest, getGpu: () => ({ device, format: 'rgba8unorm' }),
+      pipelines: new Map([[99, { vs: 'vertex', ps: 'fragment' }]]),
+      compiled: new Map([['vertex', { code: vs }], ['fragment', { code: ps }]]),
       getModule: () => ({ HEAPU8: heap, _nx_nvn_g2p: (lo) => lo, _nx_nvn_mem_addr: () => 0 }),
     });
-    const pkt = { ub: [
+    const pkt = { prog: 99, prim: 4, va: [], vs: [], ub: [
       { stage: 0, idx: 2, addr: 64, size: 16 },
       { stage: 0, idx: 9, addr: 128, size: 16 }, // old-binding decoy
       { stage: 0, idx: 0, addr: 128, size: 16 }, // wrong-stage decoy
       { stage: 1, idx: 0, addr: 192, size: 16 },
     ]};
+    const pipe = await replay.pipelineFor(pkt, { left: 1 });
     const cache = new Map();
     const bg = replay.bindGroup(device, pipe, pkt, cache);
     const target = device.createTexture({ size: [4, 4], format: 'rgba8unorm',

@@ -12,7 +12,8 @@ test('R4: BOTW reaches NVN init and runs guest threads', async ({ page }) => {
   // The guest keeps running (game frame loop), so wait for the milestone
   // itself instead of the worker's 150 s timeout.  Accept either the page-side
   // marker (when the worker forwards it) or the worker's completion flag.
-  await page.waitForFunction(() => (window.__nxm && window.__nxm.devInt1 === true) ||
+  await page.waitForFunction(() => (window.__nxm && window.__nxm.devInt1 === true &&
+                                   window.__nxm.pthread === true && window.__nxm.mapMemory === true) ||
                                    window.__botwDone === true, null, { timeout: 100_000 });
   const r = await page.evaluate(() => window.__botw || {});
   const pageLogs = await page.evaluate(() => (window.__nxLogs || []).join('\n'));
