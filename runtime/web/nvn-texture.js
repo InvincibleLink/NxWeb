@@ -188,6 +188,7 @@ export function texLayout(desc) {
   const fmt = fmtInfo(desc.format);
   const sh = shape(desc);
   const [sx, sy] = samplesXY(desc.samples || 1);
+  sh.w *= sx; // MSAA samples occupy physical texels in both axes.
   const levels = Math.max(1, Math.min(desc.levels || 1, 16));
   const out = { bpb: fmt.bpb, bw: fmt.bw, bh: fmt.bh, dpl: sh.dpl,
                 layered: sh.layered, w: sh.w, h: sh.h * sy, z: sh.z,

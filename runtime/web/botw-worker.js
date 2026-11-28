@@ -581,8 +581,8 @@ function texRegHistory() {
   return { count, small: [...small.entries()].slice(0, 12), probe: texProbe() };
 }
 
-/* Initialize history: entries whose builder lacked format/dims, plus any
-   RGB10A2 initializations (the swapchain format). */
+/* Initialize history: invalid descriptors, early allocations, RGB10A2 targets
+   and historical loading/UI target copies. These are not swapchain identities. */
 function initHistory() {
   const m = nxModule;
   if (!m || typeof m._nx_nvn_init_log_addr !== 'function') return null;
@@ -593,17 +593,18 @@ function initHistory() {
   if (!addr || !count || !size) return { count };
   const n = Math.min(count, cap);
   const u = new Uint32Array(m.HEAPU8.buffer, addr, (cap * size) / 4);
-  const bad = [], win = [], tgt = [];
+  const bad = [], win = [], tgt = [], first = [];
   for (let i = 0; i < n; i++) {
     const o = (((count - n + i) % cap) * size) / 4;
     const e = { seq: u[o], st: u[o + 1], fmt: u[o + 2], w: u[o + 3], h: u[o + 4],
                 d: u[o + 5], tgt: u[o + 6], lv: u[o + 7],
                 pool: u[o + 8], off: u[o + 10], tex: u[o + 12], builder: u[o + 14] };
+    if (e.seq < 8) first.push(e);
     if (e.st !== 1) { if (bad.length < 8) bad.push(e); }
     else if (e.fmt === 0x3d) { if (win.length < 8) win.push(e); }
     if ((e.tex === 0x9efe118 || e.tex === 0x9efe150) && tgt.length < 8) tgt.push(e);
   }
-  return { count, bad, win, tgt };
+  return { count, bad, win, tgt, first };
 }
 
 /* Registry state for the ids the loading screens bind (0x200 = the first

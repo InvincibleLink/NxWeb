@@ -36,6 +36,15 @@ uses its compact scalar-array layout (offset 84, stride 4, 73 floats), not the
 native MSL layout (offset 192, stride 16). Unknown schemas keep the replay's
 explicit unreflected-uniform accounting. Guest constant banks are separate.
 
+## Texture allocation footprint (2026-11-29)
+
+`runtime/include/nvn_layout.h` follows the common non-sparse GOB/mip/layer
+layout already used by `runtime/web/nvn-texture.js` and the pinned engine's
+`nvn_tex.c`. Builder/texture queries read copied guest state. The JS footprint
+now includes physical MSAA sample width as well as height. Sparse 64 KiB tile
+padding and CPU MSAA sample resolving remain incomplete. Provenance and
+MIT/zlib notices are retained in `third_party/nvn-layout/`.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |

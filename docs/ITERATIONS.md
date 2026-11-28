@@ -5,6 +5,22 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Allocation and replay must use the same texture footprint
+
+**Date:** 2026-11-29
+**Goal:** Remove the measured block-linear allocation/decoder range disagreement after the scalar conversion repair (`2a4484e`).
+
+**Completed:** The real first-frame trace initializes two non-linear 1920x1080 RGBA8 targets (flags 1), allocates 16,588,800 bytes and places the second at 8,294,400. The existing JS block-linear footprint needs 8,847,360 per target, overlapping the next range by 552,960 bytes. This proves inconsistent storage ranges, not the sole cause of the black screen. Replace C's fixed pixel-times-four queries with format/block/GOB/mip/layer/linear/packaged/minimal calculations from copyable guest state. Include physical MSAA sample width in JS sizing. Preserve MIT/zlib provenance and bounded unsupported-format/sparse diagnostics.
+
+**Validation:** **233 C/JS descriptor footprints agree** under native ASan/UBSan, including the two real target dimensions, all format IDs, 1D/3D/array/cube, mips, BC/ASTC, linear, packaged/minimal and 2/4/8x samples. Together with copied-view regression: 2 tests pass (4.2 s). Incremental three-module build succeeds without relift; **17 browser gates/regressions pass (8.3 s)**. Snapshot retains the first eight initializations to distinguish early window allocations from later UI copies.
+**Real-game result:** Default 150 s passes: 1904 draws, 3808 support bindings, 1904 guest uniforms, zero unreflected/upload/GPU failures and no replay reasons, stage 4 / task 3. Both actual early RGBA8 window textures initialize at 1920x1080; offsets are 0 and 8,847,360, pool length 17,694,720, now matching the physical footprint. No invalid initialization remains. Screenshot is black, not a title. Evidence: `/tmp/nxweb-20261129-c3-default-layout.{log,json,png}`.
+
+**Not completed:** Sparse tile padding, CPU MSAA resolve, title/A17 and the later 3D read/write conflict. A new present identity defect is proven: the same window texture changes from its actual 0x111cd000 / 1920x1080 to unrelated RGB10A2 loading/UI storage after registration; the format/size fallback must be removed. The `-layout600` later-stage run is active.
+**Next goal:** Browser gates, default 150 s allocation verification, then strict later-stage evidence.
+**Evidence:** `/tmp/nxweb-20261129-layout-{native,build,gates}.log`; `tests/runtime/test_nvn_layout.py`; `third_party/nvn-layout/UPSTREAM.md`.
+
+---
+
 ## R2 / C3 — Scalar SIMD conversion corrupts display dimensions
 
 **Date:** 2026-11-29

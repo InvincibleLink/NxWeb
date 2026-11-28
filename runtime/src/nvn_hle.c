@@ -10,6 +10,7 @@
 #include "cpu.h"
 #include "sha256.h"
 #include "nvn_view.h"
+#include "nvn_layout.h"
 
 #define NVN_ENTRY_BASE   0x0F000000ull
 #define NVN_ENTRY_STRIDE 0x10ull
@@ -546,6 +547,40 @@ static NvnTexState *tex_state(Ctx *c, uint64_t guest, int create) {
     ts_set_levels(s, 1); ts_set_samples(s, 1); ts_set_swz(s, 0x5432);
   }
   return s;
+}
+
+static NxNvnLayout tex_storage_layout(Ctx *c, uint64_t guest, int kind) {
+  NvnTexState *s = tex_state(c, guest, 0);
+  NvnObj *o = s ? NULL : nvn_obj(guest, kind, 0);
+  NxNvnLayoutDesc d = {0};
+  if (s) {
+    d = (NxNvnLayoutDesc){s->format, ts_target(s), s->width, s->height, s->depth,
+      ts_levels(s), ts_samples(s), s->flags, s->stride, ts_pkg(s)};
+  } else if (o) {
+    d = (NxNvnLayoutDesc){(uint32_t)o->d, (uint32_t)o->i4, (uint32_t)o->i0,
+      (uint32_t)o->i1, (uint32_t)o->i2, (uint32_t)o->i3, (uint32_t)o->i5,
+      (uint32_t)o->i6, (uint32_t)(o->e >> 32), (uint32_t)o->i7};
+  }
+  NxNvnLayout layout = nx_nvn_layout(d);
+  static unsigned logged;
+  if (logged++ < 12)
+    fprintf(stderr, "[nvn-layout] object_va=%#llx kind=%d fmt=%#x %ux%ux%u target=%u levels=%u size=%#llx align=%u lr=%#llx tid=%u\n",
+            (unsigned long long)guest, kind, d.format, d.width, d.height, d.depth,
+            d.target, d.levels, (unsigned long long)layout.size, layout.align,
+            (unsigned long long)c->x[30], nx_host_tid());
+  if ((d.flags & 0x20) && !(d.flags & 0x50) && d.target != 10) {
+    static unsigned sparse;
+    if (sparse++ < 8)
+      fprintf(stderr, "[nvn-layout] sparse tile padding not implemented object_va=%#llx lr=%#llx\n",
+              (unsigned long long)guest, (unsigned long long)c->x[30]);
+  }
+  if (!layout.bpb) {
+    static unsigned unknown;
+    if (unknown++ < 8)
+      fprintf(stderr, "[nvn-layout] unsupported format=%#x object_va=%#llx lr=%#llx\n",
+              d.format, (unsigned long long)guest, (unsigned long long)c->x[30]);
+  }
+  return layout;
 }
 
 static uint64_t guest_str_at(Ctx *c, uint64_t a, char *buf, size_t cap) {
@@ -1371,12 +1406,11 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnTextureBuilderGetStorageSize")) {
-    NvnObj *o = nvn_obj(a0, O_TEXB, 0);
-    uint64_t px = o ? (uint64_t)(o->i0 > 0 ? o->i0 : 1) * (uint64_t)(o->i1 > 0 ? o->i1 : 1) *
-                           (uint64_t)(o->i2 > 0 ? o->i2 : 1) : 1;
-    c->x[0] = px * 4; return 1;
+    c->x[0] = tex_storage_layout(c, a0, O_TEXB).size; return 1;
   }
-  if (name_is(n, "nvnTextureBuilderGetStorageAlignment")) { c->x[0] = 0x1000; return 1; }
+  if (name_is(n, "nvnTextureBuilderGetStorageAlignment")) {
+    c->x[0] = tex_storage_layout(c, a0, O_TEXB).align; return 1;
+  }
   if (name_is(n, "nvnTextureInitialize")) {
     NvnObj *b = nvn_obj(a1, O_TEXB, 0), *o = nvn_obj(a0, O_TEXTURE, 1);
     if (o) { if (b) *o = *b, o->kind = O_TEXTURE, o->key = a0; else memset(o, 0, sizeof *o), o->key = a0, o->kind = O_TEXTURE; }
@@ -1440,10 +1474,7 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   if (name_is(n, "nvnTextureGetHeight")) { NvnTexState *s = tex_state(c, a0, 0); NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = s ? s->height : (o ? (uint64_t)(uint32_t)o->i1 : 0); return 1; }
   if (name_is(n, "nvnTextureGetDepth")) { NvnTexState *s = tex_state(c, a0, 0); NvnObj *o = nvn_obj(a0, O_TEXTURE, 0); c->x[0] = s ? s->depth : (o ? (uint64_t)(uint32_t)o->i2 : 0); return 1; }
   if (name_is(n, "nvnTextureGetStorageSize")) {
-    NvnObj *o = nvn_obj(a0, O_TEXTURE, 0);
-    uint64_t px = o ? (uint64_t)(o->i0 > 0 ? o->i0 : 1) * (uint64_t)(o->i1 > 0 ? o->i1 : 1) *
-                           (uint64_t)(o->i2 > 0 ? o->i2 : 1) : 1;
-    c->x[0] = px * 4; return 1;
+    c->x[0] = tex_storage_layout(c, a0, O_TEXTURE).size; return 1;
   }
   if (name_is(n, "nvnWindowBuilderSetNativeWindow")) {
     NvnObj *o = nvn_obj(a0, O_WINB, 1); if (o) o->a = a1; c->x[0] = 0; return 1;

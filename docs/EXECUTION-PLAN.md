@@ -3,6 +3,15 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（纹理分配与解码footprint统一）
+
+- [x] CPU根因修复节点提交 `2a4484e`，保留所有原有未提交诊断；默认真实纹理无零尺寸，后续继续核对分配。首帧记录确认两张1920×1080 RGBA8目标`flags=1`（非linear），第二张offset=8,294,400、pool总长16,588,800；JS分块footprint每张需要8,847,360，第一张越入第二张的存储范围 **552,960 bytes**。这是分配/解码范围不一致的证据，尚不等同黑屏的唯一根因。
+- [x] 实现C公共footprint：按format/block、target、mip、layer、packaged/minimal与linear stride计算StorageSize/Alignment；builder和texture均从可复制guest state读取。同步JS的MSAA物理宽度（原来只计物理高度）。未知format与未实现sparse tile padding有界日志，不借尺寸回退掩盖。保留MIT/zlib来源说明，未提交游戏数据。
+- [x] 跨语言回归 **233组descriptor一致**，包含实际1920×1080 / 1280×720占用8,847,360 / 3,932,160字节、全format编号、1D/3D/cube/array/mip、BC/ASTC、linear/packaged/minimal和2/4/8x采样；C用ASan/UBSan。与既有view测试合计 **2 tests passed (4.2s)**，日志 `/tmp/nxweb-20261129-layout-native.log`。不声称sparse tile与CPU多采样解码已实现。
+- [x] 默认三模块增量构建 exit=0（沿用revision432362f493b79c72、无需relift），官方/17项GPU回归 **17 passed (8.3s)**；日志 `/tmp/nxweb-20261129-layout-{build,gates}.log`。snapshot新增首8次Initialize记录，避免把加载/UI目标误当交换链。
+- [x] 默认150 s实测通过（`-layout`）：**1904 draws,3808 support,1904 bound,unreflected/upload/GPU错误0,reasons={}**，stage4/task3。两张实际window RGBA8 Initialize均1920×1080、offset0与8,847,360，pool总长**17,694,720**，与新footprint一致且不再重叠；`bad=[]`。证据 `/tmp/nxweb-20261129-c3-default-layout.{log,json,png}`。截图黑，未到标题。
+- [~] `-layout600` 后段严格轮运行中。另由本轮`[pres]`确认新的独立身份错误：同一window tex首次present解析0x111cd000/1920×1080，后来无纹理重建却被RGB10A2启发式改指0xa136ae00/1280×720；这是加载/UI源，不能视为交换链。下一节点移除按format/size猜测present，记录窗口创建时的实际纹理快照并加decoy回归。
+
 ## 继续执行 — 2026-11-29（零尺寸根因：标量FP转换）
 
 - [x] 最新默认150 s（`-dims`）严格检查通过：**1787 draws,3574 support,1787 bound,unreflected=0,uploadFailed=0,gpuErrors=0**；stage4/task3，无标题。尺寸日志确认零值已由guest传入：SetSize2D lr=`0x22593c0`，SetWidth/Height lr=`0x2289e2c/0x2289e40`，RGB10A2窗口初始化lr=`0x2296e48/0x2289b9c`。证据 `/tmp/nxweb-20261129-c3-default-dims.{log,json,png}`。
