@@ -3,6 +3,19 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（BFXIL位域与默认加载任务）
+
+- [x] 复核最新默认`-window-submit`日志：标题job tid36已通过unit就绪轮询（`[tx]`/`[tx2]`各1次），之后持续活跃于runtime VA `0x29ec620..0x29ec9c0`及其调用者`0x29eae34`，`wait=0`；此前“仍卡在LightEvent等待”的推断不适用于当前构建。
+- [x] 静态确认`BFXIL`翻译错误：真实`bfxil w13,w12,#9,#23`应保留浮点指数并把源bits9..31放到目标bits0..22；当前emitter却用`0xfffffe00`同时清/写目标bits9..31，破坏指数。该路径正在生成随机采样数据；其与加载任务不返回的因果关系**待实测**，不强改guest task状态。
+- [x] 独立Unicorn差分先复现旧源码：**1632/2501通过、869失败**，涵盖32/64位BFXIL/BFI边界、重叠/零寄存器及float mantissa构造，日志 `/tmp/nxweb-20261129-bitfield-red.log`。修正BFXIL写入mask为低width位，BFI仍保留偏移mask；新源码 **2501/2501全部通过**（`/tmp/nxweb-20261129-bitfield-green.log`）。
+- [x] 静态进一步收敛：调用者`0x29eae34..0x29eaeb0`检查样本是否重复，拒绝分支`0x29eaea0`先减后加w21，计数不增长并重试；随机数据失真可使此循环不收敛。与本轮长期活跃PC吻合，默认加载能否解除仍待新wasm实测。
+- [x] 既有CPU回归同过：整数/内存19/19、浮点20/20、标量转换1132/1132；证据 `/tmp/nxweb-20261129-bitfield-{arith,fp,convert}.log`。
+- [x] 完整三模块relift/构建exit=0、136/136分片重编，独立revision `d5aa58438ca5d552`，旧revision缓存保留；日志 `/tmp/nxweb-20261129-bitfield-build.log`。实际random路径新生成C已核对使用低23位mask `0x7fffff`。
+- [x] 当前新wasm官方六项+GPU回归 **18 passed (8.2s)**，日志 `/tmp/nxweb-20261129-bitfield-gates.log`。
+- [x] 新wasm默认真实复验（`-bitfield`）确认旧随机采样活锁已解除：tid36后段不再停在`0x29ec620..0x29ec9c0`，转入`0x2ad0328`/`0x227fbe8`及资源等待，`[cp]`0条；但**严格检查失败**，126.499 s因新增GPU错误提前终止，1261 draws、2522 support、1261 bound，默认仍stage4/task3，未到标题。BC3目标128×128×1收到64×64×16写入；pipeline/upload计数0不代表该异步writeTexture合法。证据 `/tmp/nxweb-20261129-c3-default-bitfield.{log,json,png}`、`/tmp/nxweb-20261129-bitfield-scene.log`。新增可选加载断言`NXWEB_SCENE_REQUIRE_LOAD_PROGRESS=1`要求stage>4且exp=0，本轮未通过。
+- [x] BFXIL修复作为独立CPU里程碑提交，差分/全量构建/18项门禁通过，保留真实启动失败边界与全部原有诊断。
+- [~] 下一节点：纹理WriteTexels仅记录可复用对象指针，延后drain时读到别的descriptor；同时view level/layer偏移仍是旧布局、ring先发布count后写payload。先加对象重用与有界区域诊断/回归，核对真实写入身份，不靠缩小region或跳过上传掩盖。
+
 ## 继续执行 — 2026-11-29 上午（真实窗口present与Acquire结果）
 
 - [x] 权限恢复后重测：本地监听成功，独立Chrome启动 **1 passed (829ms)**，日志 `/tmp/nxweb-offline-restored.log`；此前环境阻塞解除。

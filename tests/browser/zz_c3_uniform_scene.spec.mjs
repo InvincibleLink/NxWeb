@@ -10,6 +10,7 @@ const stopOnError = process.env.NXWEB_SCENE_STOP_ON_ERROR === '1';
 const requireTargetDims = process.env.NXWEB_SCENE_REQUIRE_TARGET_DIMS === '1' ||
   process.env.NXWEB_SCENE_REQUIRE_WINDOW_DIMS === '1'; // legacy diagnostic option
 const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
+const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
   .filter(([name]) => !filter || name === filter)
   .map(([name, duration, exp]) => [name, Number(process.env.NXWEB_SCENE_DURATION_MS) || duration, exp])) {
@@ -51,6 +52,11 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     expect(replay.draws).toBeGreaterThan(0);
     expect(replay.uniforms?.bound).toBeGreaterThan(0);
     expect(replay.uniforms?.uploadFailed).toBe(0);
+    if (requireLoadProgress) {
+      expect(experiment, 'load progression acceptance requires default guest state').toBe(0);
+      expect(transitions.some((t) => t.stage > 4),
+             'default loading must advance beyond the stage 4 gate').toBe(true);
+    }
     if (requireTargetDims) {
       const targets = replay.initHistory?.tgt || [];
       expect(targets.length, 'tracked target initialization evidence').toBeGreaterThan(0);

@@ -5,6 +5,19 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## A17 — Correct BFXIL destination bits in the active random-sampling loop
+
+**Date:** 2026-11-29
+**Goal:** Resolve the default stage 4 / task 3 completion stall without changing guest task state.
+
+**Completed:** Rechecked the latest default trace: scene-job tid36 passed unit polling (`[tx]`/`[tx2]`) and remains active, not waiting, at runtime VA 0x29ec620..0x29ec9c0 / caller 0x29eae34. The emitter incorrectly uses a shifted destination mask for BFXIL. The actual `bfxil w13,w12,#9,#23` must insert into low 23 bits, preserving the floating-point exponent. Its caller rejects duplicate samples and retries without advancing its count. This supplies a concrete CPU-level hypothesis for the nonreturning job, pending real-game validation.
+
+**Validation so far:** New independent Unicorn comparisons fail on old source: **1632/2501 pass, 869 fail**. Includes 32/64-bit boundaries, overlapping/zero registers, BFI control cases and random-float mantissa construction. Corrected the BFXIL mask; new source passes **2501/2501** (`/tmp/nxweb-20261129-bitfield-green.log`). Full three-module revision `d5aa58438ca5d552` rebuild succeeds (136/136 parts recompiled); the actual generated mantissa path now uses 0x7fffff. Existing arithmetic/memory 19/19, FP 20/20 and scalar conversion 1132/1132 pass. Current wasm passes **18 browser gates/regressions (8.2 s)**. The strict default run (exp=0, additional stage>4 assertion) **fails early at 126.499 s**: 1261 draws, support 2522, bound 1261; one asynchronous GPU WriteTexture error tries to write 64x64x16 into a 128x128x1 BC3 texture. Stage remains 4/task 3. Crucially tid36 has left the old sampling loop (`[cp]` no longer hits), reaching later resource work at 0x2ad0328 / 0x227fbe8 and waits. This verifies removal of that CPU livelock, not complete loading/title acceptance. Evidence: `/tmp/nxweb-20261129-c3-default-bitfield.{log,json,png}`.
+
+**Not completed:** Real default loading/title progression. No guest state workaround is part of this fix.
+**Next goal:** Preserve this independently validated CPU milestone, then investigate delayed WriteTexels identity: records retain a reusable texture pointer instead of a descriptor snapshot, view offsets are stale, and count is visible before payload completion. Add a reproduction and bounded diagnostics before accepting the next strict startup run.
+**Evidence:** `/tmp/nxweb-20261129-bitfield-red.log`, `/tmp/nxweb-20261129-c3-default-window-submit.log`; `tests/differential/test_bitfield.py`.
+
 ## C3 — Preserve real window identity and return Acquire success correctly
 
 **Date:** 2026-11-29 (morning)

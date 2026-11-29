@@ -1182,7 +1182,9 @@ class Emitter:
         if mn in ("bfi", "bfxil"):
             dst, src, lsb, width = ops[0], ops[1], ops[2].imm, ops[3].imm
             bits = self.bits_of(ins, dst)
-            mask = ((1 << width) - 1) << lsb
+            # BFI inserts low source bits at dst[lsb]; BFXIL extracts
+            # src[lsb +: width] into dst[0 +: width], preserving upper bits.
+            mask = ((1 << width) - 1) << (lsb if mn == "bfi" else 0)
             d = self.rv(ins, dst)
             s = self.rv(ins, src)
             if mn == "bfi":
