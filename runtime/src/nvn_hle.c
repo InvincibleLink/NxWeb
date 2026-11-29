@@ -908,14 +908,20 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnCommandBufferUpdateUniformBuffer")) {
-    /* (cb, NVNbufferAddress, size_t size, ptrdiff_t offset, size_t align,
-       const void* data): the GPU reads the block at address+offset, so copy
-       the CPU-side data there. The data used to be dropped. */
-    uint64_t dst = a1 + a3, sz = a2;
-    if (sz && a1 > 0x1000 && a5 > 0x1000 && dst + sz <= nx_mem_size && a5 + sz <= nx_mem_size) {
-      uint64_t d = nx_g2p(dst, (size_t)sz, c->pc);
-      uint64_t s = nx_g2p(a5, (size_t)sz, c->pc);
-      memmove(nx_mem + d, nx_mem + s, (size_t)sz);
+    /* (cb, buffer address, buffer size, offset, update size, source).
+       The update size is a4; a2 only bounds the destination range. */
+    uint64_t d = 0, source = 0;
+    if (a4) {
+      int valid = a3 <= a2 && a4 <= a2 - a3 && a1 <= UINT64_MAX - a3 &&
+        tex_guest_addr(a1 + a3, (size_t)a4, &d) && tex_guest_addr(a5, (size_t)a4, &source);
+      if (valid) memmove(nx_mem + d, nx_mem + source, (size_t)a4);
+      else {
+        static unsigned invalid;
+        if (invalid++ < 8)
+          fprintf(stderr, "[uniform-update] invalid buffer_va=%#llx buffer_bytes_u64=%llu offset_u64=%llu update_bytes_u64=%llu source_va=%#llx lr=%#llx\n",
+                  (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3,
+                  (unsigned long long)a4, (unsigned long long)a5, (unsigned long long)c->x[30]);
+      }
     }
     c->x[0] = 0; return 1;
   }

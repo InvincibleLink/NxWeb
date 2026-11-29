@@ -5,12 +5,20 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Use the actual byte count for inline uniform updates
+
+**Date:** 2026-11-29
+**Completed:** UpdateUniformBuffer incorrectly copied the buffer capacity (a2), treating the update byte count (a4) as alignment. The real-dispatcher regression reproduces corruption outside a 16-byte update of a 512-byte buffer. Copy only a4 bytes, validate offset/count against a2, retain zero-length no-op behavior and report invalid spans with bounded diagnostics.
+**Validation:** All six native ASan/UBSan fixtures pass (10.564 s); current O1 relink succeeds with 0/136 parts recompiled; all 25 browser tests pass (9.4 s). Logs: `/tmp/nxweb-20261129-uniform-length-{red,green,build,gates}.log`.
+**Not completed:** Ordered lifetime of inline updates remains separate from this byte-count fix. Strict default 240 s run `-uniform-length` is active; title acceptance remains open.
+**Next goal:** Compare real task progression, uploaded uniforms and remaining GPU failures after eliminating the over-copy.
+
 ## GPU — Upload volume slices correctly and present the actual window
 
 **Date:** 2026-11-29
 **Completed:** The decoded volume image stride now counts rows in one depth slice, while its source plane still contains all slices. Mip deswizzling checks the end of the owning layer rather than a full layer beyond each mip start. Real presents export the immutable window descriptor serial; replay uploads/reuses that exact image and avoids treating the last offscreen volume as a 2D canvas image. Legacy modules without the present API retain compatible 2D/cube attachment fallback. All guest offscreen draws remain encoded.
 **Validation:** Old JS reproduces both actual errors: 3D/2D blitter binding mismatch and undersized RGBA8/RGBA16F volume uploads. New tests read the correct last-slice pixels from three mips in both formats, and green window pixels independently of the blue volume target. Native snapshot getter assertion and all five ASan/UBSan fixtures pass (8.832 s); current O1 wasm relinks with 0/136 parts rebuilt; all 25 browser tests pass (8.9 s).
-**Not completed:** Strict default 240 s run `-cb-volume` is active, capturing bounded draw-time UBO values and shader identities to compare against asynchronous replay. No title acceptance.
+**Actual run:** Strict default `-cb-volume` fails at 130.205 s, naturally reaching stage 8/task 6, 9769 draws, 77/77 writes and zero unreflected/upload/write failures. 48 GPU messages cover three new roots: R16F array feedback, RGBA8 array feedback and a 1D image bound as 2D. The old volume-upload/blitter errors do not recur; screenshot remains black. Draw-time LODs at one reused UBO are 8/4/2/1/0.5, but replay uploads 0 with identical shader keys. Separately, static comparison proves UpdateUniformBuffer copies bufsz (a2) instead of n (a4), corrupting bytes beyond the requested update. Correct that proven ABI bug before addressing command-order inline snapshots. Evidence: `/tmp/nxweb-20261129-c3-default-cb-volume.{log,json,png,progress.jsonl,trace.log}`.
 **Evidence:** `/tmp/nxweb-20261129-volume-{present,stride}-red.log`, `/tmp/nxweb-20261129-volume-present-green.log`, `/tmp/nxweb-20261129-cb-volume-{native,build,gates,scene}.log`.
 
 ## GPU — Bound explicit LOD views using uploaded uniform data

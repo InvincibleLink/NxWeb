@@ -3,13 +3,21 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（Uniform更新长度ABI）
+
+- [x] 实际dispatcher原生夹具在旧源码复现：bufsz512、offset32、n16却复制512字节，破坏未请求区；日志 `/tmp/nxweb-20261129-uniform-length-red.log`。
+- [x] 修改UpdateUniformBuffer使用a4的update size，a2只限定offset+n范围；零长度不写，非法范围有界日志，不更改guest成功/失败状态。源/目标均经非faulting guest地址检查。
+- [x] 6项原生ASan/UBSan回归通过（10.564 s），-O1增量重链接成功（0/136重编）。证据 `/tmp/nxweb-20261129-uniform-length-{green,build}.log`；全套25项浏览器测试通过（9.4 s），日志 `/tmp/nxweb-20261129-uniform-length-gates.log`。默认240 s严格`-uniform-length`已启动，结果待验证。
+- [~] Inline命令的源字节生命周期另列待办，不能把长度修复等同完整命令重放。
+
 ## 继续执行 — 2026-11-29（命令缓冲区隔离与3D资源）
 
 - [x] 原生真实dispatcher夹具在旧代码复现第65个command buffer串用CB0状态，Finalize未实现。改为按对象分配的加锁hash表，Initialize清空旧状态、Finalize释放；1024对象/4线程/复用回归与既有原生回归 **5 tests passed (9.212s)**，ASan/UBSan无错误。真实LOD360是否由此造成尚待验证。
 - [x] GPU最小夹具复现3D离屏目标被fallback blitter当成2D采样；真实present必须使用窗口descriptor serial，不能以最后离屏目标代替。日志 `/tmp/nxweb-20261129-volume-present-red.log`。
 - [x] 窗口present导出descriptor serial并按该快照上传/复用真实图像；有真实present接口时不再blit最后离屏目标，3D→2D错误由GPU像素回归复现并解除（绿色窗口/蓝色LUT独立）。volume rowsPerImage改为单slice行数，mip解码边界改为layer终点，RGBA8/RGBA16F三mip末slice像素通过。
 - [x] 当前-O1重链接成功（0/136重编），5项原生ASan/UBSan及全套 **25 browser tests passed (8.9 s)**。证据 `/tmp/nxweb-20261129-cb-volume-{build,native,gates}.log`；修复前复现日志 `/tmp/nxweb-20261129-volume-{present,stride}-red.log`。
-- [~] 默认240 s严格`-cb-volume`已启动，exp=0，每10 s记录progress/trace，包含draw-time UBO/VS/PS身份；结果待验证，不勾标题验收。
+- [~] 默认`-cb-volume`严格轮 **失败**，130.205 s，exp=0，**自然stage8/task6**，9769 draws、77/77 writes、unreflected/upload/write错误0；新增48条GPU错误，3类根因（R16F数组采样/附件冲突、RGBA8数组同scope冲突、1D绑定2D）。原3D blitter和volume stride根因本轮未再出现，真实标题截图仍黑。证据 `/tmp/nxweb-20261129-c3-default-cb-volume.{log,json,png,progress.jsonl,trace.log}`。
+- [x] 发现新根因：`UpdateUniformBuffer(cb,buf,bufsz,off,n,data)`误将bufsz(a2)当作复制长度，a4(n)被误注释为align；本地原生参考明确复制n。实测同VA draw-time LOD为8/4/2/1/0.5，延迟上传变0，VS/PS keys一致；先验证修复越界复制，再处理inline更新按命令顺序保留，不以此次无反馈宣称数据正确。
 
 ## 继续执行 — 2026-11-29（采样LOD范围）
 
