@@ -5,13 +5,23 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## GPU — Bound constant array layers from uploaded uniform varyings
+
+**Date:** 2026-11-30
+**Completed:** A bounded analysis follows literal/canonical UBO layer inputs through constant vertex varyings and accounted sampler-only fragment uses. Union every possible vertex component write, read the actual uploaded uniform snapshot, and reduce only the view's upper layer count. Preserve the base layer and shader index. Unknown writes, queries, arithmetic, layout changes, pointer escape and noninteger runtime values retain the full view. Three actual shader pairs resolve to VS UBO offsets 56/64/48 without program-specific matching.
+**Validation:** Old replay reproduces the GPU usage-scope error. New pixel readback is [64,96,96] for view ranges [0,1]/[0,2]/[1,1], including guest-memory mutation after upload. The first negative suite exposed a nested-index regex hole; balanced index scanning repairs it before the real run. Fourteen negatives include parenthesized assignments and pointer escape. Final serial gates: 32/32 pass (10.2 s), `/tmp/nxweb-20261130-array-layer-final2-gates.log`.
+**Actual run:** Default `-array-layers` completes 242.070 s with exp=0, natural stage 11/task 6, 24999 replay draws, 77/77 writes and zero GPU/pipeline/unreflected/upload/inline failures. The strict backend subset passes. A 3.7 s guard regression accidentally overlapped the long run around 180..190 s; guards were also added after startup. This is functional evidence only, requiring a fresh serial final-version run for stability/performance conclusions. Evidence: `/tmp/nxweb-20261130-c3-default-array-layers.{log,json,png,progress.jsonl,trace.log}`.
+**Not completed:** The inspected PNG remains black. Guest draws/presents stop at 28681/16124 after about 180 s while CPU steps advance. Main and tid 7 wait on runtime VA 0xad7e36d8, word 1; tid 36 is idle after task completion. BC4 block targets, norm16 and title/Great Plateau acceptance remain open.
+**Next goal:** Capture the new late wait's call chain and creator/signal path on a serial run; continue the remaining format work using actual resource evidence.
+
 ## GPU — Bound implicit sampling views by actual sampler clamps
 
 **Date:** 2026-11-30
 **Completed:** The repaired sampler objects expose the first array conflict precisely: sampler 116 reads only LOD 2, but its view includes mip 3 being written. Account for every texture reference as textureSample/Level/Bias/Grad, then use the actual cached sampler's finite LOD maximum to bound the view when explicit data flow is unknown. Keep the original base mip, shader expressions and layer range. Queries, loads, aliases, comparison and anisotropic cases retain full views; known explicit LODs can still produce tighter bounds. Diagnostics distinguish an upper bound from an evaluated explicit LOD.
 **Validation:** The old JS reproduces the same array scope error. New GPU cases sample integer LOD 1 and fractional LOD 0.5 while writing mip 2; readback is 128/96 with read views mip 0..1. Existing 3D fractional cases and query/load/alias rejection pass. All 30 browser tests pass (10.3 s) on the same f697d88 native wasm. Logs: `/tmp/nxweb-20261130-sampler-mips-{red,green,gates}.log`.
-**Not completed:** Strict default `-sampler-mips` is active. Different-layer feedback at mip 0, BC4 block views, norm16 and title acceptance remain open.
-**Next goal:** Verify removal of the actual R16F mip conflict and identify the next resource range from the real run.
+**Actual run:** Strict `-sampler-mips` fails at 126.285 s, stage 8/task 6, 8702 draws and six GPU messages. The original R16F mip-3 case now uses read mips 0..2 correctly; first failure moves to a 64-square RGBA8 array layer-1 overlap, with later RGBA8/R16F array conflicts still present. Evidence: `/tmp/nxweb-20261130-c3-default-sampler-mips.{log,json,png,progress.jsonl,trace.log}`.
+**Not completed:** Different-layer feedback, BC4 block views, norm16 and title acceptance.
+**Next goal:** Prove constant array-layer ranges using actual uploaded UBOs.
 
 ## Runtime — Preserve copied sampler-builder values in guest storage
 

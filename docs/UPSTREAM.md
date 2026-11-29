@@ -81,6 +81,15 @@ base. Texture queries, loads, aliases and unsupported sampler cases keep their
 full views. Evaluated explicit LOD values and sampler upper bounds are reported
 separately; neither path rewrites shader operands.
 
+## Constant array-layer views (2026-11-30)
+
+`gpu-texture-layer.js` conservatively unions literal and canonical uploaded-UBO
+values from constant vertex varyings used by accounted fragment samples. Only
+finite integral in-range values can reduce the upper array-layer count; the
+original base layer and shader array index remain unchanged. Unknown writes,
+pointer escapes, dynamic indices, queries and noncanonical layouts retain the
+full view. The analysis uses the same owned GPU-upload bytes as LOD bounds.
+
 ## Inline uniform command data and 1D lookup storage (2026-11-29)
 
 The local native backend's `hle_nvn.c::nvnCommandBufferUpdateUniformBuffer`

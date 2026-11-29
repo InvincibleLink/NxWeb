@@ -14,6 +14,7 @@
 import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
 import { explicitTextureLods, sampledTextureSamplers, sampledMipLimit } from './gpu-texture-lod.js';
+import { textureArrayLayerSources } from './gpu-texture-layer.js';
 import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString, convertRow } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
@@ -207,7 +208,7 @@ export class NvnReplayer {
     return null;
   }
 
-  textureFor(device, handle, serial, dimension, mipLimit = null) {
+  textureFor(device, handle, serial, dimension, mipLimit = null, layerLimit = null) {
     const desc = this.textureDesc(handle, serial);
     if (!desc) { this.texSkipped++; return null; }
     const fb = formatBinding(desc.format);
@@ -221,7 +222,7 @@ export class NvnReplayer {
     }
     const key = this.storageKey(desc, fb.wgsl);
     const hit = this.store.get(key);
-    if (hit) return this.sampledView(hit, desc, dimension, mipLimit);
+    if (hit) return this.sampledView(hit, desc, dimension, mipLimit, layerLimit);
     const layout = texLayout(desc);
     const decoded = decodeTexture(desc, layout, this.getModule().HEAPU8, desc.host);
     if (!decoded) {
@@ -256,7 +257,7 @@ export class NvnReplayer {
         this.push('nvn-replay: first texture ' + decoded.width + 'x' + decoded.height +
                   ' ' + decoded.format + ' (' + desc.width + 'x' + desc.height +
                   ' fmt 0x' + desc.format.toString(16) + ')');
-      return this.sampledView(entry, desc, dimension, mipLimit);
+      return this.sampledView(entry, desc, dimension, mipLimit, layerLimit);
     } catch (e) {
       this.texSkipped++;
       if (this.texSkipped === 1)
@@ -265,7 +266,7 @@ export class NvnReplayer {
     }
   }
 
-  sampledView(entry, desc, requestedDimension, mipLimit = null) {
+  sampledView(entry, desc, requestedDimension, mipLimit = null, layerLimit = null) {
     const v = desc.view || {};
     const extent = textureExtent({ ...desc, target: v.target ?? desc.target });
     const native = extent ? extent.viewDimension : entry.tex.dimension;
@@ -292,13 +293,16 @@ export class NvnReplayer {
       descriptor.arrayLayerCount = dimension === '2d' ? 1 : dimension === 'cube' ? 6 :
         v.layers || entry.tex.depthOrArrayLayers - descriptor.baseArrayLayer;
     }
+    if (dimension === '2d-array' && Number.isInteger(layerLimit) && layerLimit > 0)
+      descriptor.arrayLayerCount = Math.min(descriptor.arrayLayerCount,layerLimit);
     const sw = swizzleString(v.swizzle || desc.swizzle);
     if (sw) descriptor.swizzle = sw;
     const key = JSON.stringify(descriptor);
     if (!entry.sampledViews) entry.sampledViews = new Map();
     if (!entry.sampledViews.has(key)) {
       entry.sampledViews.set(key, { ...entry, view: entry.tex.createView(descriptor), viewDimension: dimension,
-        sampledRange: {baseMipLevel,mipLevelCount:descriptor.mipLevelCount} });
+        sampledRange: {baseMipLevel,mipLevelCount:descriptor.mipLevelCount,
+          baseArrayLayer:descriptor.baseArrayLayer,arrayLayerCount:descriptor.arrayLayerCount} });
       if (dimension !== native) this.textureViewFits++;
       if (entry.sampledViews.size > 64) entry.sampledViews.delete(entry.sampledViews.keys().next().value);
     }
@@ -893,6 +897,8 @@ export class NvnReplayer {
                    wgslType: info.wgslType, name: info.name,
                    lodSources: info.space === 'texture' ? explicitTextureLods(code,info.name,info.wgslType) : null,
                    sampledSamplers: info.space === 'texture' ? sampledTextureSamplers(code,info.name) : null,
+                   layerSources: stage === 1 && info.space === 'texture' && /^texture_2d_array<f32>/.test(info.wgslType)
+                     ? textureArrayLayerSources(this.compiled?.get(pipe.vs)?.code || '',code,info.name) : null,
                    supportLayout: info.name === 'support_buffer'
                      ? supportBufferLayout(this.compiled?.get(key)?.code || '', info.wgslType) : null,
                    cbufSlot: resource && resource.cbuf_slot,
@@ -961,6 +967,32 @@ export class NvnReplayer {
     const levels=desc.view?.levels || Math.max(1,desc.levels||1)-(desc.view?.baseLevel||0);
     const count=sampledMipLimit(bounds,levels);
     return count ? {count,kind:'sampler-clamp',bounds} : null;
+  }
+
+  textureLayerLimit(pipe,pkt,b,desc,cache) {
+    if (!b.layerSources?.length || !desc) return null;
+    const plan=this.planFor(pipe),values=[];
+    for (const source of b.layerSources) {
+      let value=source.value,uniformSource;
+      if (source.kind==='uniform') {
+        const binding=plan.find(u=>u.stage===source.stage && u.space==='uniform' && u.name===source.name);
+        const slot=binding?.cbufSlot;if (!Number.isInteger(slot)||slot<3||slot>16) return null;
+        const uniform=pkt.ub.find(u=>u.stage===source.stage && u.idx===slot-3);
+        if (!uniform?.addr || source.offset+4>65536) return null;
+        const want=Math.min(Math.max(16,uniform.size||16),65536);
+        const buffer=cache.get(this.uniformBufferKey(uniform,want));
+        const raw=buffer && this.uniformSnapshots.get(buffer);if (!raw) return null;
+        const bytes=new Uint8Array(4);bytes.set(raw.subarray(source.offset,source.offset+4));
+        value=new DataView(bytes.buffer).getFloat32(0,true);uniformSource=this.uniformSources.get(buffer);
+      }
+      // The accepted cast/round/clamp paths preserve these small integers.
+      if (!Number.isInteger(value)||value<0||value>65535) return null;
+      values.push({value,source,uniformSource});
+    }
+    const extent=textureExtent({...desc,target:desc.view?.target ?? desc.target});if (!extent) return null;
+    const layers=desc.view?.layers || extent.size[2]-(desc.view?.minLayer||0);
+    const max=Math.max(...values.map(v=>v.value));if (max>=layers) return null;
+    return {count:max+1,values};
   }
 
   dummyTexture(device, space) {
@@ -1088,19 +1120,21 @@ export class NvnReplayer {
                            /1d/.test(b.wgslType) ? '1d' : '2d';
           const aliases = desc && attachments.filter((a) => a.desc.guest === desc.guest);
           const lod = aliases?.length ? this.textureMipLimit(device,pipe,pkt,b,desc,cache) : null;
-          const t = this.textureFor(device, bound.handle, bound.serial, expected,lod?.count);
+          const layer = aliases?.length ? this.textureLayerLimit(pipe,pkt,b,desc,cache) : null;
+          const t = this.textureFor(device, bound.handle, bound.serial, expected,lod?.count,layer?.count);
           const extent = desc && textureExtent({ ...desc, target: desc.view?.target ?? desc.target });
           const actual = t?.viewDimension || extent?.viewDimension;
-          if (aliases?.length && this.feedbackDiagnostics.length < 8) {
+          if (aliases?.length && this.feedbackDiagnostics.length < 16) {
             const id = pipe.vs + ':' + pipe.ps + ':' + b.binding + ':' + desc.guest + ':' +
-              (lod?.count || 'full') + ':' + aliases.map((a)=>a.desc.view?.baseLevel||0).join(',');
+              (lod?.count || 'full') + ':layers' + (layer?.count || 'full') + ':' +
+              aliases.map((a)=>(a.desc.view?.baseLevel||0)+'/'+(a.desc.view?.minLayer||0)).join(',');
             if (!this.feedbackDiagnostics.some((x) => x.id === id)) {
               const code = this.compiled?.get(b.stage ? pipe.ps : pipe.vs)?.code || '';
               const references = b.name ? (code.match(new RegExp('\\b' + b.name + '\\b', 'g')) || []).length : null;
               const samplers=plan.filter(s=>s.stage===b.stage && s.space==='sampler').map(s=>
                 ({name:s.name,state:this.samplerDescriptors.get(this.samplerFor(device,pipe,pkt,s))}));
               const note = { id, program: pkt.prog, frame: pkt.frame, binding: b, references,samplers,
-                bound, read: desc, attachments: aliases, explicitLod:lod?.kind==='explicit'?lod:null, mipLimit:lod, sampledRange:t?.sampledRange };
+                bound, read: desc, attachments: aliases, explicitLod:lod?.kind==='explicit'?lod:null, mipLimit:lod, layerLimit:layer, sampledRange:t?.sampledRange };
               this.feedbackDiagnostics.push(note);
               this.push('[tex-feedback] ' + JSON.stringify(note));
             }

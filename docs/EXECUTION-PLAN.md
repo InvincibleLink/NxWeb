@@ -3,13 +3,22 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-30（数组层读取上界）
+
+- [x] 三对实际VS/PS静态解析确认layer来自VS常量UBO字段，分别offset56/64/48，不以固定program/字段硬编码。只识别完整accounted sampler引用、有限cast/round/clamp和规范UBO varying；所有可能vertex分量写入均加入上界，未知/动态写入保留完整view。
+- [x] 从**实际已上传GPU UBO快照**读取整数层值，仅缩小arrayLayerCount，保留原base layer和shader index。新GPU夹具旧JS复现scope错误，新JS像素 **[64,96,96]**、view范围[base0,count1]/[0,2]/[1,1]，包括上传后guest内存改写保护；非整数运行值保留4层。
+- [x] 14项负例覆盖queries、bulk/component写入、动态嵌套索引、parenthesized写入、指针escape、额外算术、bitcast和UBO padding。首轮负例发现嵌套索引regex漏检，已改为平衡括号扫描后通过；不把该失败版本投入真实游戏。新相关6项GPU测试通过（1.8 s），日志 `/tmp/nxweb-20261130-array-layer-{red,green,green2}.log`。
+- [x] 最终guards版本串行全门禁 **32/32 passed (10.2 s)**，日志 `/tmp/nxweb-20261130-array-layer-final2-gates.log`。JS修改无需wasm重链接，仍使用f697d88原生修复的8001fbaecf905caa / -O1产物。
+- [x] 默认`-array-layers`完整242.070 s，exp=0，**自然stage11/task6**、24999 replay draws、77/77 writes，GPU/pipeline/unreflected/upload/inline失败0；严格后台子集通过。证据 `/tmp/nxweb-20261130-c3-default-array-layers.{log,json,png,progress.jsonl,trace.log}`。约180..190 s间补充guards回归误与长轮重叠3.7 s，已披露；且guards为启动后补充，本轮仅作功能证据，不计最终版本性能/稳定性验收，须串行新轮。
+- [~] PNG实看仍黑，R6/G3不勾。约180 s后draw/present固定28681/16124而CPU steps继续增长；main与tid7均等待runtime VA0xad7e36d8(word1)，tid36已休眠，不能再归因为task未完成。先对新等待点取后段调用栈/事件来源，BC4 block shadow和norm16继续保留显式待办，不改guest状态。
+
 ## 继续执行 — 2026-11-30（隐式采样的sampler mip上界）
 
 - [x] 真实sampler116的clamp2..2已证明1024²数组只读mip2，附件写mip3/layer6。新最小GPU夹具在旧JS复现同类scope冲突；日志 `/tmp/nxweb-20261130-sampler-mips-red.log`。
 - [x] 所有纹理引用均能对应textureSample/Level/Bias/Grad时，根据**实际已创建sampler**的最大LOD推导读view上界；保留原base mip，未知LOD表达式仍受真实clamp约束，load/query/别名保留原view。显式已知LOD继续用更窄的范围，不改LOD、shader或layer。
 - [x] 新GPU回归隐式array采样maxLOD1/0.5均只读mip0..1、写mip2，读回128/96，旧3D fractional回归亦通过；日志 `/tmp/nxweb-20261130-sampler-mips-green.log`。
 - [x] query/load/别名负例保留完整view；同原生f697d88 wasm的全部 **30 browser tests passed (10.3 s)**，日志 `/tmp/nxweb-20261130-sampler-mips-gates.log`。
-- [~] 默认严格`-sampler-mips`已启动（240 s/exp0/10 s进度/30 s停滞检测）；mip0不同layer反馈、BC4 block shadow及norm16仍保留待办。
+- [x] `-sampler-mips`已核验原mip3 case的view缩为mip0..2；首个错误移到64²RGBA8数组mip0/layer1。整体126.285 s严格失败，stage8/task6、8702 draws，6条GPU消息；另有512²RGBA8及后续R16F数组scope错误，不能笼统宣称整个R16F资源已解除。证据 `/tmp/nxweb-20261130-c3-default-sampler-mips.{log,json,png,progress.jsonl,trace.log}`。
 
 ## 继续执行 — 2026-11-30（Sampler对象按值复制）
 
@@ -17,7 +26,8 @@
 - [x] 参数改为guest对象内紧凑存储，builder48字节≤预留96、sampler44字节≤预留48，保留device与copied/initialized值；补齐参数读回、compare/finalize，注册时再冻结参数。CPU浮点参数来自v0/v1，未改lifter/guest状态机。
 - [x] 包括48字节sampler尾部canary在内，**8项ASan/UBSan全部通过（17.059 s）**，日志 `/tmp/nxweb-20261130-sampler-copy-green.log`。
 - [x] -O1增量重链接成功，0/136重编，lifter8001fbaecf905caa / compiler63bb5ca186165810；注册快照getter与writer共用锁，补测sampler回归通过（2.409 s）。全部 **28 browser tests passed (10.5 s)**，日志 `/tmp/nxweb-20261130-sampler-{build-final,gates}.log`、`/tmp/nxweb-20261130-sampler-copy-final.log`。
-- [~] 默认240 s严格`-sampler-copy`已启动，exp=0，10 s进度/30 s停滞检测；检查实际sampler参数、数组反馈和stage推进，尚不把复制回归等同真实游戏根因解除。
+- [x] `-sampler-copy`已验证真实参数恢复：128.121 s自然stage8/task6、6017 draws、77/77 writes，inline/unreflected/upload/write错误0。mip生成sampler ID97..101的minFilter1、LOD clamp分别0/1/2/3/4；首个数组sampler116为minFilter3、clamp2..2，不再是默认4/0..32。
+- [~] 严格轮仍失败，仅捕获R16F 1024²×8数组scope根因+1级联；read view仍mip0..3而sampler只允许mip2，write仅mip3/layer6。接下来对仅有sampler操作的纹理，用实际sampler clamp推导上界；不改变LOD、layer或shader表达式。证据 `/tmp/nxweb-20261130-c3-default-sampler-copy.{log,json,png,progress.jsonl,trace.log}`。
 
 ## 继续执行 — 2026-11-29（数组反馈取证与norm16能力边界）
 

@@ -40,6 +40,18 @@ export function sampledTextureSamplers(source,name){
   return samplers.length && references===samplers.length+1 ? [...new Set(samplers)] : null;
 }
 
+export function uniformReference(code,text){
+  const m=text.match(/^(\w+)\.(\w+)\[\s*(\d+)[iu]?\s*\](?:\[\s*([0-3])[iu]?\s*\]|\.([xyzw]))$/);
+  if(!m)return null;
+  const uniform=m[1],field=m[2],index=Number(m[3]),component=m[4]===undefined?'xyzw'.indexOf(m[5]):Number(m[4]);
+  const declarations=[...code.matchAll(new RegExp('\\bvar\\s*<\\s*uniform\\s*>\\s*'+uniform+'\\s*:\\s*(\\w+)\\s*;','g'))];
+  if(declarations.length!==1||(code.match(new RegExp('\\b'+uniform+'\\s*:','g'))||[]).length!==1)return null;
+  const structure=code.match(new RegExp('\\bstruct\\s+'+declarations[0][1]+'\\s*\\{([^}]*)\\}'));
+  const layout=structure?.[1].match(new RegExp('^\\s*'+field+'\\s*:\\s*array\\s*<\\s*vec4\\s*<\\s*f32\\s*>\\s*,\\s*(\\d+)[iu]?\\s*>\\s*,?\\s*$'));
+  if(!layout||index>=Number(layout[1]))return null;
+  return {kind:'uniform',name:uniform,offset:index*16+component*4};
+}
+
 export function explicitTextureLods(source,name,type){
   if(!/^[A-Za-z_]\w*$/.test(name||''))return null;
   const code=withoutComments(source), aliases=new Map();
@@ -56,15 +68,7 @@ export function explicitTextureLods(source,name,type){
       if(seen.has(text)||seen.size>=16||definitions?.length!==1||new RegExp('\\b'+text+'\\s*:').test(code))return null;
       return resolve(definitions[0],new Set([...seen,text]));
     }
-    const m=text.match(/^(\w+)\.(\w+)\[\s*(\d+)[iu]?\s*\](?:\[\s*([0-3])[iu]?\s*\]|\.([xyzw]))$/);
-    if(!m)return null;
-    const uniform=m[1],field=m[2],index=Number(m[3]),component=m[4]===undefined?'xyzw'.indexOf(m[5]):Number(m[4]);
-    const declarations=[...code.matchAll(new RegExp('\\bvar\\s*<\\s*uniform\\s*>\\s*'+uniform+'\\s*:\\s*(\\w+)\\s*;','g'))];
-    if(declarations.length!==1||(code.match(new RegExp('\\b'+uniform+'\\s*:','g'))||[]).length!==1)return null;
-    const structure=code.match(new RegExp('\\bstruct\\s+'+declarations[0][1]+'\\s*\\{([^}]*)\\}'));
-    const layout=structure?.[1].match(new RegExp('^\\s*'+field+'\\s*:\\s*array\\s*<\\s*vec4\\s*<\\s*f32\\s*>\\s*,\\s*(\\d+)[iu]?\\s*>\\s*,?\\s*$'));
-    if(!layout||index>=Number(layout[1]))return null;
-    return {kind:'uniform',name:uniform,offset:index*16+component*4};
+    return uniformReference(code,text);
   };
   const calls=[];
   for(const m of code.matchAll(/\btextureSampleLevel\s*\(/g)){
@@ -92,3 +96,5 @@ export function sampledMipLimit(lods,levels){
   }
   return max+1;
 }
+
+export {withoutComments as stripWgslComments, argumentsAt as wgslArgumentsAt};
