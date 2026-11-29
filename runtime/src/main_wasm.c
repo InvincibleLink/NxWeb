@@ -2527,6 +2527,26 @@ void nx_guest_bt(void) {
   }
 }
 
+/* Read-only diagnostic ABI v1: 39 u64 words. Individual register loads do
+   not stop guest threads; this is an approximate sample, not a coherent CPU
+   checkpoint. Scratch belongs to the calling JS worker and is copied at once. */
+EMSCRIPTEN_KEEPALIVE
+uint32_t nx_guest_thread_snapshot(uint32_t slot) {
+  static uint64_t out[39];
+  if (slot >= MAX_GT || !__atomic_load_n(&gthreads[slot].used, __ATOMIC_RELAXED)) return 0;
+  GuestThread *t = &gthreads[slot];
+  out[0] = 1; out[1] = slot; out[2] = __atomic_load_n(&t->htid, __ATOMIC_RELAXED);
+  out[3] = (__atomic_load_n(&t->started, __ATOMIC_RELAXED) ? 1u : 0u) |
+           (__atomic_load_n(&t->finished, __ATOMIC_RELAXED) ? 2u : 0u) |
+           (__atomic_load_n(&t->waiting, __ATOMIC_RELAXED) ? 4u : 0u);
+  out[4] = __atomic_load_n(&t->ctx.pc, __ATOMIC_RELAXED);
+  out[5] = __atomic_load_n(&t->ctx.sp, __ATOMIC_RELAXED);
+  out[6] = __atomic_load_n(&t->arg, __ATOMIC_RELAXED);
+  out[7] = __atomic_load_n(&t->entry, __ATOMIC_RELAXED);
+  for (int i = 0; i < 31; i++) out[8+i] = __atomic_load_n(&t->ctx.x[i], __ATOMIC_RELAXED);
+  return (uint32_t)(uintptr_t)out;
+}
+
 EMSCRIPTEN_KEEPALIVE
 void nx_guest_threads(void) { nx_dump_threads(); }
 #endif

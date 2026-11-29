@@ -139,3 +139,14 @@ sampler value. Registration and replay parameter reads share the object lock.
 - `tools/versions.env` holds the pinned versions used by bootstrap.
 - Generated build outputs (`build/`, `generated/`, `data/`) are gitignored.
 - Game files, `prod.keys`, extracted RomFS and shader caches never enter git.
+
+## BC volume block-shadow feasibility (2026-11-30)
+
+The synthetic `bc-volume-capabilities.spec.mjs` follows the pinned engine's
+`nvn_mtl.m::{bcrt_view,bcrt_attach,bcrt_flush}` byte-preserving design: one
+RGBA16_UINT pixel stores one eight-byte BC4 block. The GPU fixture performs
+compressed slice → padded buffer → integer shadow → buffer → compressed slice
+copies, including the final one-texel logical mip. The native render-target
+backend is not yet ported. Volume creation requires the optional
+[BC sliced-3D capability](https://www.w3.org/TR/webgpu/#texture-compression-bc-sliced-3d);
+the fixture requests it with the base BC feature only when advertised.

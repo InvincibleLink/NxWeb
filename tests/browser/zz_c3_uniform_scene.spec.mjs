@@ -13,6 +13,7 @@ const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
 const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
   'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError'];
+const traceLateStacks = process.env.NXWEB_SCENE_TRACE_STACKS === '1';
 const stallMs = Number(process.env.NXWEB_SCENE_STOP_ON_STALL_MS) || 0;
 const progressInterval = Number(process.env.NXWEB_SCENE_PROGRESS_INTERVAL_MS) || 0;
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
@@ -24,7 +25,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
     const stem = `${prefix}-${name}${suffix}`;
-    await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}`);
+    await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}${traceLateStacks?'&traceStacks=1':''}`);
     const progress = [];
     let capturing = false, capture = Promise.resolve(), logCursor = 0;
     let stalled = false, activityKey = '', activityAt = Date.now();
@@ -44,7 +45,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
           if (watchdog && mapUnit) break;
         }
         const trace=logs.slice(Math.min(cursor,logs.length)).filter((line)=>
-          /\[(?:mu|tg|tx|tx2|bt|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
+          /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
         return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
           writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
       },logCursor).then(async({trace,logCursor:next,...r}) => {

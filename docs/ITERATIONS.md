@@ -5,6 +5,16 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Diagnostics — Capture late scene waits without guest intervention
+
+**Date:** 2026-11-30
+**Completed:** Optional `traceStacks=1` invokes existing main backtrace/thread exports at 180 s and at least 30 s apart, capped at eight samples. The new v1 thread-snapshot export copies 39 u64 fields to scratch with individual atomic reads; it is an approximate sample while guest threads keep running. JS immediately owns its copy, walks at most 16 frames through the existing nonfaulting guest-to-physical translation byte by byte, and records at most eight active threads' bounded register-memory prefixes. Default diagnostics remain off; no guest state changes or instruction probes are added.
+**Validation:** Current O1 native relink succeeds with 0/136 parts rebuilt, revision 8001fbaecf905caa/compiler 63bb5ca186165810. All 34 browser gates pass (10.4 s), including scratch ownership, an aliased frame spanning unrelated physical pages and a cyclic-frame bound. Logs: `/tmp/nxweb-20261130-thread-snapshot-{build,gates}.log`.
+**Serial scene:** Final-array-guards `-array-layers-serial` completes 244.304 s at natural stage 11/task 6 with 25602 draws, 77/77 writes and zero GPU errors. The inspected PNG remains black; fmt49=63/fmt2a=102 are explicitly unsupported. Main backtrace is 0x284f34c→0x1e1cee0; static analysis proves three named calcEntryJob1/2/3 submissions followed by 0x23a03d0 waiting, without evidence of an input wait. Evidence: `/tmp/nxweb-20261130-c3-default-array-layers-serial.{log,json,png,progress.jsonl,trace.log}`.
+**Capability result:** The synthetic BC volume fixture passes (1.1 s): exact RGBA16_UINT shadow rendering/copyback preserves mip-0 block neighbors and a neighboring depth slice, while the final mip 5 also reads back 128. Expected red channels [64,128,0,128], zero GPU errors. No production BC render-target path is enabled. Log: `/tmp/nxweb-20261130-bc-volume-capabilities.log`.
+**Not completed:** The cause of the calc wait and title/Great Plateau acceptance remain open. Snapshot-enabled default 240 s `-thread-snapshot` is active, serially.
+**Next goal:** Capture worker register/frame/list state, then correct the demonstrated task or resource failure. Integrate BC shadows separately after retaining this capability evidence.
+
 ## GPU — Bound constant array layers from uploaded uniform varyings
 
 **Date:** 2026-11-30

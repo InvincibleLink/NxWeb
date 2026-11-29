@@ -3,6 +3,7 @@
 // own thread so this worker can report progress while it runs.
 import { NvnReplayer } from './nvn-replay.js';
 import { requestGameDevice } from './gpu-device.js';
+import { threadSnapshots } from './guest-diagnostics.js';
 /* How long the guest may run before the worker reports `done`. The page
    forwards its query string to this worker, so `botw.html?limit=600000` turns
    a soak run into a ten-minute one; the default suits the short bring-up
@@ -13,6 +14,8 @@ const RUN_LIMIT_MS = (() => {
     return Number.isFinite(v) && v > 0 ? v : 150000;
   } catch { return 150000; }
 })();
+// Optional read-only late-wait evidence; bounded independently of guest progress.
+const TRACE_LATE_STACKS = new URLSearchParams(location.search).get('traceStacks') === '1';
 let logs = [];
 function post(type, extra) { postMessage({ type, ...extra }); }
 function push(s) { const t = String(s); logs.push(t); if (logs.length > 400000) logs.shift(); post('log', { s: t }); }
@@ -858,6 +861,7 @@ try {
   setInterval(pumpShaderQueue, 60);
   m._nx_boot_async();
   const started = Date.now();
+  let nextLateStackMs = 180000, lateStackCount = 0;
   const timer = setInterval(() => {
     const running = m._nx_boot_done_flag() === 0;
     const status = m.UTF8ToString(m._nx_status());
@@ -899,6 +903,13 @@ try {
       }
     }
     if (running && (Math.floor(elapsed / 1000) === 60 || Math.floor(elapsed / 1000) === 120)) {
+      m._nx_guest_bt();
+      m._nx_guest_threads();
+    }
+    if (running && TRACE_LATE_STACKS && elapsed >= nextLateStackMs && lateStackCount < 8) {
+      nextLateStackMs = elapsed + 30000; lateStackCount++;
+      push('diag: late stack ' + lateStackCount + ' elapsedMs=' + elapsed);
+      for (const row of threadSnapshots(m)) push('[thread-snapshot] ' + JSON.stringify(row));
       m._nx_guest_bt();
       m._nx_guest_threads();
     }

@@ -3,6 +3,14 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-30（stage11后段等待）
+
+- [x] 数组层范围修复里程碑已提交`b928e5e`，原有10文件527+/54-未提交诊断完整保留。
+- [~] 在JS worker加可选`traceStacks=1`，180 s后每30 s调用已有只读backtrace/thread导出，最多8次；默认关闭，不回写guest。串行240 s默认`-array-layers-serial`验证最终guards版本并采集新等待main调用链，不把黑屏后台子集PASS当标题通过。
+- [x] 最终guards串行`-array-layers-serial`完整244.304 s：stage11/task6、25602 replay draws、GPU0、77/77 writes，截图实看仍黑。main后段调用链0x284f34c→0x1e1cee0；静态确认依次提交`ksys::calcEntryJob1/2/3`再等待0x23a03d0，不是输入等待的证据。fmt49=63、fmt2a=102，标题未验收。
+- [~] 新只读v1 thread snapshot导出39×u64，逐字段近似采样并由JS立即自有复制；最多512槽、16帧、8活跃线程×11寄存器×16内存word，逐byte走已有非faulting物理地址转换。只在traceStacks开启时调用，不暂停/修改guest；-O1重链接exit0、0/136重编，lifter8001fbaecf905caa/compiler63bb5ca186165810。全门禁 **34/34 passed (10.4 s)**，覆盖snapshot scratch复制、跨alias页读栈和循环边界；日志 `/tmp/nxweb-20261130-thread-snapshot-{build,gates}.log`。默认240 s `-thread-snapshot`已串行启动，取calc worker栈和链表寄存器，避免凭PC猜循环损坏。
+- [x] 独立BC4体积shadow能力GPU夹具 **1 passed (1.1 s)**：本机支持sliced-3d，RGBA16_UINT渲染后经buffer按原block字节回拷，mip0/slice3邻block保留64、修改block128、邻slice0；末mip5正确128，GPU错误0。日志 `/tmp/nxweb-20261130-bc-volume-capabilities.log`。生产后端尚未接入shadow，不能消除fmt49计数。
+
 ## 继续执行 — 2026-11-30（数组层读取上界）
 
 - [x] 三对实际VS/PS静态解析确认layer来自VS常量UBO字段，分别offset56/64/48，不以固定program/字段硬编码。只识别完整accounted sampler引用、有限cast/round/clamp和规范UBO varying；所有可能vertex分量写入均加入上界，未知/动态写入保留完整view。
