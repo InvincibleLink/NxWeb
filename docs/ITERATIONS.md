@@ -5,6 +5,14 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Isolate command-buffer state throughout its lifetime
+
+**Date:** 2026-11-29
+**Completed:** A real-dispatcher regression reproduces the old 64-object cap silently aliasing CB0; Finalize was unimplemented. Replace the fixed table with locked hash buckets owning one state per live object. Initialize resets a reused object and Finalize releases it. Draw packet layout is unchanged.
+**Validation:** 1024 distinct programs/UBOs, finalized-object reuse and four concurrent creators pass. All five native fixtures pass under ASan/UBSan (8.832 s). The current O1 wasm relinks successfully with 0/136 parts recompiled. Logs: `/tmp/nxweb-20261129-cb-state-red.log`, `/tmp/nxweb-20261129-cb-volume-{native,build}.log`.
+**Not completed:** Causality between the old cap and the actual uploaded LOD 360 remains unproven. Title and playable-scene acceptance remain open.
+**Next goal:** Run the browser gates and default scene with draw-time uniform/program evidence.
+
 ## Build — Isolate objects by compiler flags and header contents
 
 **Date:** 2026-11-29

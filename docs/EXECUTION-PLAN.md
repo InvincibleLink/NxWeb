@@ -3,6 +3,13 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（命令缓冲区对象隔离）
+
+- [x] 真实NVN dispatcher夹具在旧源码复现第65个command buffer串用CB0，Finalize未实现；日志 `/tmp/nxweb-20261129-cb-state-red.log`。
+- [x] 改为按对象分配的加锁hash表，Initialize清空旧状态、Finalize释放，不改变draw packet ABI。1024对象独立program/UBO、销毁复用与4线程创建检查通过；全部5项原生ASan/UBSan回归通过（8.832 s），日志 `/tmp/nxweb-20261129-cb-volume-native.log`。
+- [x] 当前8001fbaecf905caa / -O1 wasm重链接成功，0/136分片重编；日志 `/tmp/nxweb-20261129-cb-volume-build.log`。
+- [~] 真实LOD360与CB上限是否有因果关系尚待新默认路径实测，不把独立正确性修复当成标题通过。
+
 ## 继续执行 — 2026-11-29（编译配置缓存隔离）
 
 - [x] 最小无游戏数据构建夹具复现旧脚本OPT切换时0/3分片重编（应3/3），日志 `/tmp/nxweb-20261129-build-cache-red.log`。新对象key包含compiler版本/路径、真实编译flags、EMCC_CFLAGS及本地headers内容；同秒头变更不再依赖mtime，保留所有旧缓存。

@@ -265,14 +265,14 @@ static uint64_t g_vs_n;
    state of the buffer it is recorded on into a ring the worker replays in
    WebGPU. Guest addresses in the packets index the arena at
    nx_nvn_mem_addr() + addr. */
-#define NVN_CB_SLOTS 64
+#define NVN_CB_BUCKETS 1024
 #define NVN_STAGES 6
 #define NVN_UB_PER_STAGE 4
 #define NVN_ATTRS 16
 #define NVN_STREAMS 16
 #define NVN_TEX_PER_STAGE 16
 #define NVN_RT_COLOR 8
-typedef struct {
+typedef struct NvnCbState {
   uint64_t cb;
   uint64_t prog;
   uint32_t nva, nvs, nvb;
@@ -294,18 +294,39 @@ typedef struct {
      passes, which the replay must reproduce per target. */
   uint32_t color_state;
   uint64_t blend_state;
+  struct NvnCbState *next;
 } NvnCbState;
-static NvnCbState g_cbs[NVN_CB_SLOTS];
-static unsigned g_cb_used;
+static NvnCbState *g_cbs[NVN_CB_BUCKETS];
+
+static unsigned cb_bucket(uint64_t cb) {
+  return (unsigned)((cb >> 4) ^ (cb >> 20)) & (NVN_CB_BUCKETS - 1);
+}
 
 static NvnCbState *cb_state(uint64_t cb) {
-  for (unsigned i = 0; i < g_cb_used; i++)
-    if (g_cbs[i].cb == cb) return &g_cbs[i];
-  if (g_cb_used == NVN_CB_SLOTS) return &g_cbs[0];   /* degenerate, still records */
-  NvnCbState *s = &g_cbs[g_cb_used++];
-  memset(s, 0, sizeof *s);
+  unsigned bucket = cb_bucket(cb);
+  obj_lock();
+  for (NvnCbState *s = g_cbs[bucket]; s; s = s->next) {
+    if (s->cb == cb) { obj_unlock(); return s; }
+  }
+  /* Never substitute another command buffer's bindings when the guest uses
+     more objects. Each live object owns its state until Finalize. */
+  NvnCbState *s = calloc(1, sizeof *s);
+  if (!s) { obj_unlock(); fprintf(stderr, "[nvn] command buffer allocation failed\n"); abort(); }
   s->cb = cb;
+  s->next = g_cbs[bucket];
+  g_cbs[bucket] = s;
+  obj_unlock();
   return s;
+}
+
+static void cb_forget(uint64_t cb) {
+  obj_lock();
+  NvnCbState **link = &g_cbs[cb_bucket(cb)];
+  while (*link && (*link)->cb != cb) link = &(*link)->next;
+  NvnCbState *s = *link;
+  if (s) *link = s->next;
+  obj_unlock();
+  free(s);
 }
 
 #define NVN_DRAW_SLOTS 2048
@@ -1535,8 +1556,10 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     c->x[0] = 1; return 1;
   }
   if (name_is(n, "nvnCommandBufferInitialize")) {
-    nvn_obj(a0, O_CMDBUF, 1); c->x[0] = 1; return 1;
+    nvn_obj(a0, O_CMDBUF, 1); cb_forget(a0); cb_state(a0);
+    c->x[0] = 1; return 1;
   }
+  if (name_is(n, "nvnCommandBufferFinalize")) { cb_forget(a0); c->x[0] = 0; return 1; }
   if (name_is(n, "nvnCommandBufferAddCommandMemory") || name_is(n, "nvnCommandBufferAddControlMemory")) {
     NvnObj *o = nvn_obj(a0, O_CMDBUF, 1);
     if (o) { o->a = a1; o->b = a2; o->c = a3; }
