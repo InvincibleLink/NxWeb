@@ -403,7 +403,7 @@ export function convertRow(kind, src, srcOff, w, dst, dstOff, littleEndian) {
 
 function viewDimension(desc) {
   switch (desc.target) {
-    case 0: return { dimension: '1d', view: '1d' };
+    case 0: return { dimension: '2d', view: '2d' }; // Maxwell 1D lookup sampled by 2D instructions
     case 2: return { dimension: '3d', view: '3d' };
     // NVN stores a 1D array's layer count in height. WebGPU represents
     // these rows with a height-one 2D array (as in the native backend).

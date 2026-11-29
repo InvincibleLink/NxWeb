@@ -118,6 +118,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         else identities.set(key,row);
       }
     }
+    expect(replay.inlineFailures || 0).toBe(0);
     expect(replay.gpuErrors?.count, JSON.stringify(replay.gpuErrors?.messages)).toBe(0);
     for (const reason of replayErrors)
       expect(replay.reasons?.[reason] || 0).toBe(0);

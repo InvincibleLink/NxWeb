@@ -898,6 +898,11 @@ export class NvnReplayer {
     return out;
   }
 
+  uniformBufferKey(uniform,want) {
+    return 'u:' + (uniform?.addr || 0) + ':' + want +
+      (uniform?.snapshot ? ':inline:' + uniform.snapshot.version : '');
+  }
+
   explicitMipLimit(device,pipe,pkt,b,desc,cache) {
     if (!b.lodSources?.length || !desc) return null;
     const plan=this.planFor(pipe),values=[];
@@ -910,7 +915,7 @@ export class NvnReplayer {
         const bound=pkt.ub.find((u)=>u.stage===b.stage && u.idx===slot-3);
         if (!bound?.addr || source.offset+4>65536) return null;
         const want=Math.min(Math.max(16,bound.size||16),65536);
-        const buffer=cache.get('u:'+bound.addr+':'+want);
+        const buffer=cache.get(this.uniformBufferKey(bound,want));
         const raw=buffer && this.uniformSnapshots.get(buffer);
         if (!raw) return null;
         uniformSource=this.uniformSources.get(buffer);
@@ -1011,8 +1016,15 @@ export class NvnReplayer {
                     ' source=' + status + ' guest=0x' + guest.toString(16));
         }
         const want = ub ? Math.min(Math.max(16, ub.size || 16), 65536) : 256;
-        const key = 'u:' + guest + ':' + want;
+        const key = this.uniformBufferKey(ub,want);
         let buf = cache.get(key);
+        if (!buf && ub?.snapshot) {
+          const raw=ub.snapshot.bytes.slice(0,want);
+          buf=device.createBuffer({size:65536,usage:GPUBufferUsage.UNIFORM,mappedAtCreation:true});
+          new Uint8Array(buf.getMappedRange()).set(raw);buf.unmap();
+          this.uniformSnapshots.set(buf,raw);
+          this.uniformSources.set(buf,{guest,version:ub.snapshot.version,kind:'inline',sequence:pkt.seq,length:raw.length});
+        }
         if (!buf && guest) {
           buf = this.guestBuffer(device, guest, want,
                                  GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 65536,

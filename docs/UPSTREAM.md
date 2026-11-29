@@ -74,6 +74,17 @@ queries or unrecognized data flow retain their original views. Sampler metadata
 and copied UBO prefixes describe the actual host resources, so later guest
 memory/state changes cannot change the analysis of an already uploaded buffer.
 
+## Inline uniform command data and 1D lookup storage (2026-11-29)
+
+The local native backend's `hle_nvn.c::nvnCommandBufferUpdateUniformBuffer`
+records exactly the update byte count (fifth argument), preserving source bytes
+for ordered execution. C1 replay now retains draw-time inline buffer versions
+with locally implemented shared pages; it does not import backend code or claim
+complete deferred secondary-command semantics. Native `nvn_mtl.m::tex_desc`
+represents NVN target 0 as height-one 2D because translated shaders sample it
+through 2D declarations; target 3 uses the corresponding one-row 2D array.
+Guest block-linear footprints retain their original 1D layout.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |

@@ -5,6 +5,17 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime/GPU — Preserve inline uniform versions for each draw
+
+**Date:** 2026-11-29
+**Evidence before fix:** Strict default `-uniform-length` fails at 132.202 s, stage 7/task 3, 3233 draws, 77/77 writes, two GPU messages for the R8 volume overlap and cascade. After the byte-count fix, capture-time LODs for mips 1..5 are exactly 0/1/2/3/4, while asynchronous replay uploads the final 4 for every draw. Shader keys match. This proves ordered update lifetime, independently of the already corrected ABI.
+**Completed:** Immutable inline UBO images share 256-byte pages. Draw slots retain the current version; Finalize and ring reuse release references. Changed CPU pages refresh before capture too. A locked export copies a retained draw's uniform to scratch; JS owns a detached copy before replay and includes its version in the upload-cache key. Packet layout stays unchanged; new exports are additive and old modules remain supported. Draw reservation/publication now checks the exact expected sequence. Ordinary CPU-only buffers and inherited secondary command streams remain separate scope.
+**Validation:** Old replay reads 191 for both same-address draws; the new actual-GPU test reads 64 then 128 in one pass/cache. Seven native ASan/UBSan fixtures pass (13.252 s), covering retained versions after Finalize, subranges crossing pages, CPU writes, 2048-slot wrap, stale-sequence rejection and page sharing. NVN 1D lookup storage is separately represented as height-one 2D, matching the local native backend and translated shader declarations; its pixel regression fails before and passes after the change.
+**Build/gates:** O1 relink succeeds with 0/136 parts recompiled (lifter 8001fbaecf905caa, compiler 63bb5ca186165810). All 27 browser tests pass (9.5 s). Strict default 240 s run `-inline` is active with 10 s progress capture. 
+**Not completed:** Actual LOD/presentation verification and title acceptance remain open.
+**Next goal:** Verify per-draw LODs in the default run, then isolate the next actual GPU usage failure.
+**Evidence:** `/tmp/nxweb-20261129-inline-{red,green,native-final,build}.log`, `/tmp/nxweb-20261129-one-row-{red,green}.log`, `/tmp/nxweb-20261129-c3-default-uniform-length.{log,json,png}`.
+
 ## Runtime — Use the actual byte count for inline uniform updates
 
 **Date:** 2026-11-29

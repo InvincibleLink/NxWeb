@@ -438,7 +438,7 @@ let drawSeen = 0;
 let drawLayout = null;
 let nvnColorOff = 0, nvnBlendOff = 0;   /* packet offsets of the blend state */
 const drawStats = { total: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
-                    withUb: 0, withTex: 0, withColor: 0, withDepth: 0 };
+                    withUb: 0, withTex: 0, withColor: 0, withDepth: 0, inlineUniforms: 0, inlineBytes: 0 };
 let drawSamples = [];
 const drawSampleRoom = { all: 8, prog: 8, vb: 8, va: 8 };
 
@@ -463,12 +463,13 @@ function scanDraws() {
   }
   if (total - drawSeen > slots) drawSeen = total - slots;      /* host fell behind */
   const dv = new DataView(heap.buffer);
+  const inlineCopies = new Map();
   const at = addr;                                            /* heap address of slot 0 */
   const u64 = (o) => dv.getUint32(o, true) + dv.getUint32(o + 4, true) * 4294967296;
   for (let i = drawSeen; i < total; i++) {
     const p = at + (i % slots) * size;
     const seq = dv.getUint32(p, true);
-    if (!seq) continue;
+    if (seq !== i + 1) break; // reservation is not publication; wait for this slot
     /* Scalar header first, then re-check the sequence after the body: the
        publish is a release store, so a stable seq means the copy is complete. */
     const indexed = dv.getUint32(p + 4, true);
@@ -495,7 +496,23 @@ function scanDraws() {
     }
     for (let s = 0; s < 6; s++) for (let k = 0; k < 4; k++) {
       const a = u64(p + 520 + (s * 4 + k) * 8), n = u64(p + 712 + (s * 4 + k) * 8);
-      if (a || n) pkt.ub.push({ stage: s, idx: k, addr: a, size: n });
+      if (a || n) {
+        const uniform = { stage: s, idx: k, addr: a, size: n };
+        if (typeof nxModule._nx_nvn_draw_uniform_read === 'function') {
+          const length = nxModule._nx_nvn_draw_uniform_read(seq, s, k) >>> 0;
+          if (length) {
+            const version = nxModule._nx_nvn_uniform_version() >>> 0;
+            const key = version + ':' + a + ':' + length;
+            let snapshot = inlineCopies.get(key);
+            if (!snapshot) {
+              const ptr = nxModule._nx_nvn_uniform_scratch() >>> 0;
+              snapshot = {version,bytes:heap.slice(ptr,ptr+length)};inlineCopies.set(key,snapshot);
+            }
+            uniform.snapshot = snapshot;
+          }
+        }
+        pkt.ub.push(uniform);
+      }
     }
     let ntex = 0;
     const snapOK = size >= NVN_DRAW_SIZE + 6 * 16 * 4;
@@ -528,6 +545,9 @@ function scanDraws() {
       ? u64(p + nvnBlendOff) : 0;
     if (dv.getUint32(p, true) !== seq) continue;              /* overwritten mid-read */
     drawSeen = i + 1;
+    for (const u of pkt.ub) if (u.snapshot) {
+      drawStats.inlineUniforms++;drawStats.inlineBytes += u.snapshot.bytes.length;
+    }
     drawStats.total++;
     if (indexed) drawStats.indexed++; else drawStats.arrays++;
     if (prog) drawStats.withProg++;
@@ -545,7 +565,8 @@ function scanDraws() {
               : (drawSampleRoom.all > 0) ? 'all' : null;
     if (tag && drawSamples.length < NVN_DRAW_SAMPLE_MAX) {
       drawSampleRoom[tag]--;
-      drawSamples.push({ tag, ...pkt });
+      drawSamples.push({ tag, ...pkt, ub: pkt.ub.map(({snapshot,...u})=>
+        ({...u,...(snapshot?{snapshotVersion:snapshot.version,snapshotBytes:snapshot.bytes.length}:{})})) });
       if (drawSamples.length === 1)
         push('nvd: first packet seq=' + seq + ' prog=0x' + prog.toString(16) +
              ' va=' + nva + ' vb=' + nvb + ' ub=' + pkt.ub.length +
@@ -655,6 +676,7 @@ function shaderSnapshot() {
            draws: drawSnapshot(),
            replay: nvnReplay ? { frames: nvnReplay.frames, draws: nvnReplay.draws,
                                  uniforms: nvnReplay.uniforms,
+                                 inlineFailures: texStat('_nx_nvn_inline_failures'),
                                  gpuErrors,
                                  pipelineErrors: nvnReplay.pipelineErrors,
                                  bindingDiagnostics: nvnReplay.bindingDiagnostics,

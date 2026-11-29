@@ -121,6 +121,7 @@ static uint32_t tex_snap_intern(uint32_t id);        /* defined with the exports
 static uint32_t tex_snap_intern_ptr(uint64_t tp);    /* texture object pointer */
 static uint32_t tex_snap_intern_view(Ctx *c, uint64_t tp, uint64_t view);
 static int tex_snap_read(uint32_t serial, uint32_t *words);
+static int tex_snap_read_locked(uint32_t serial, uint32_t *words);
 static int tex_guest_addr(uint64_t guest, size_t n, uint64_t *out);
 
 /* Sampler pool state. Combined texture handles carry the sampler id in bits
@@ -260,6 +261,37 @@ static uint64_t g_draw_calls, g_presents, g_cmd_calls, g_clear_calls;
 static uint32_t g_va_n;
 static uint64_t g_vs_n;
 
+/* Inline updates belong to command order, while replay consumes draws later.
+   Immutable page-shared images retain earlier versions without copying 64 KiB
+   for every small update. All image references are protected by obj_lock. */
+#define NVN_INLINE_BYTES 65536
+#define NVN_INLINE_PAGE 256
+#define NVN_INLINE_PAGES (NVN_INLINE_BYTES / NVN_INLINE_PAGE)
+typedef struct { unsigned refs; uint8_t data[NVN_INLINE_PAGE]; } NvnUbPage;
+typedef struct {
+  unsigned refs;
+  uint32_t serial, size;
+  NvnUbPage *pages[NVN_INLINE_PAGES];
+} NvnUbImage;
+typedef struct NvnUbBinding {
+  uint64_t address;
+  NvnUbImage *image;
+  struct NvnUbBinding *next;
+} NvnUbBinding;
+static uint32_t g_inline_serial, g_inline_failures;
+static void *inline_alloc(size_t n) {
+  void *p = calloc(1, n);
+  if (!p) { fprintf(stderr, "[nvn] inline uniform allocation failed\n"); abort(); }
+  return p;
+}
+static void inline_release(NvnUbImage *image) {
+  if (!image || --image->refs) return;
+  unsigned count = (image->size + NVN_INLINE_PAGE - 1) / NVN_INLINE_PAGE;
+  for (unsigned i = 0; i < count; i++)
+    if (!--image->pages[i]->refs) free(image->pages[i]);
+  free(image);
+}
+
 /* ---------- C1: draw capture ----------
    Every command buffer gets its own bound state, because the guest records
    several buffers on different threads within one frame. A draw snapshots the
@@ -295,6 +327,7 @@ typedef struct NvnCbState {
      passes, which the replay must reproduce per target. */
   uint32_t color_state;
   uint64_t blend_state;
+  NvnUbBinding *inline_uniforms;
   struct NvnCbState *next;
 } NvnCbState;
 static NvnCbState *g_cbs[NVN_CB_BUCKETS];
@@ -325,9 +358,78 @@ static void cb_forget(uint64_t cb) {
   NvnCbState **link = &g_cbs[cb_bucket(cb)];
   while (*link && (*link)->cb != cb) link = &(*link)->next;
   NvnCbState *s = *link;
-  if (s) *link = s->next;
+  if (s) {
+    *link = s->next;
+    NvnUbBinding *binding = s->inline_uniforms;
+    while (binding) {
+      NvnUbBinding *next = binding->next;
+      inline_release(binding->image); free(binding); binding = next;
+    }
+  }
   obj_unlock();
   free(s);
+}
+
+static void inline_update(NvnCbState *state, uint64_t address, uint64_t size,
+                          uint64_t offset, uint64_t length, const uint8_t *bytes) {
+  uint64_t base;
+  if (!size || size > NVN_INLINE_BYTES || !tex_guest_addr(address, (size_t)size, &base)) {
+    if (__atomic_fetch_add(&g_inline_failures, 1, __ATOMIC_RELAXED) < 8)
+      fprintf(stderr, "[inline-uniform] unsupported buffer_va=%#llx bytes_u64=%llu\n",
+              (unsigned long long)address, (unsigned long long)size);
+    return;
+  }
+  obj_lock();
+  NvnUbBinding *binding = state->inline_uniforms;
+  while (binding && binding->address != address) binding = binding->next;
+  if (!binding) {
+    binding = inline_alloc(sizeof *binding); binding->address = address;
+    binding->next = state->inline_uniforms; state->inline_uniforms = binding;
+  }
+  NvnUbImage *old = binding->image, *image = inline_alloc(sizeof *image);
+  image->refs = 1; image->size = (uint32_t)size; image->serial = ++g_inline_serial;
+  unsigned count = ((unsigned)size + NVN_INLINE_PAGE - 1) / NVN_INLINE_PAGE;
+  for (unsigned i = 0; i < count; i++) {
+    uint64_t lo = i * NVN_INLINE_PAGE, hi = lo + NVN_INLINE_PAGE;
+    int touched = lo < offset + length && hi > offset;
+    if (old && old->size == size && !touched) {
+      image->pages[i] = old->pages[i]; image->pages[i]->refs++;
+    } else {
+      NvnUbPage *page = inline_alloc(sizeof *page); page->refs = 1;
+      if (old && old->size == size) memcpy(page->data, old->pages[i]->data, NVN_INLINE_PAGE);
+      else memcpy(page->data, nx_mem + base + lo, (size_t)(size - lo < NVN_INLINE_PAGE ? size - lo : NVN_INLINE_PAGE));
+      if (touched) {
+        uint64_t begin = lo > offset ? lo : offset, end = hi < offset + length ? hi : offset + length;
+        memcpy(page->data + begin - lo, bytes + begin - offset, (size_t)(end - begin));
+      }
+      image->pages[i] = page;
+    }
+  }
+  binding->image = image; inline_release(old); obj_unlock();
+}
+
+/* CPU writes outside an inline patch remain visible at the next draw. Refresh
+   changed pages too, rather than carrying a stale baseline across recordings. */
+static void inline_refresh_locked(NvnUbBinding *binding) {
+  NvnUbImage *old = binding->image, *image = NULL;
+  uint64_t base;
+  if (!tex_guest_addr(binding->address, old->size, &base)) return;
+  unsigned count = (old->size + NVN_INLINE_PAGE - 1) / NVN_INLINE_PAGE;
+  for (unsigned i = 0; i < count; i++) {
+    unsigned offset = i * NVN_INLINE_PAGE, bytes = old->size - offset;
+    if (bytes > NVN_INLINE_PAGE) bytes = NVN_INLINE_PAGE;
+    if (!memcmp(old->pages[i]->data, nx_mem + base + offset, bytes)) continue;
+    if (!image) {
+      image = inline_alloc(sizeof *image); *image = *old;
+      image->refs = 1; image->serial = ++g_inline_serial;
+      for (unsigned j = 0; j < count; j++) image->pages[j]->refs++;
+    }
+    NvnUbPage *page = inline_alloc(sizeof *page); page->refs = 1;
+    memcpy(page->data, nx_mem + base + offset, bytes);
+    if (!--image->pages[i]->refs) free(image->pages[i]);
+    image->pages[i] = page;
+  }
+  if (image) { binding->image = image; inline_release(old); }
 }
 
 #define NVN_DRAW_SLOTS 2048
@@ -355,13 +457,33 @@ typedef struct {
 } NvnDrawPacket;
 static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
 static volatile uint32_t g_draw_seq;
+typedef struct { NvnUbImage *image; uint32_t offset, size; } NvnDrawUniform;
+static NvnDrawUniform g_draw_uniforms[NVN_DRAW_SLOTS][NVN_STAGES][NVN_UB_PER_STAGE];
+static uint8_t g_uniform_scratch[NVN_INLINE_BYTES];
+static uint32_t g_uniform_scratch_version;
 static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence);
 
 static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
                              uint32_t itype, uint32_t count, uint32_t instances,
                              uint32_t first, uint64_t index_addr) {
+  obj_lock();
   unsigned slot = __atomic_fetch_add(&g_draw_seq, 1, __ATOMIC_RELAXED);
   NvnDrawPacket *d = &g_draws[slot % NVN_DRAW_SLOTS];
+  __atomic_store_n(&d->seq, 0, __ATOMIC_RELEASE);
+  for (NvnUbBinding *b = s->inline_uniforms; b; b = b->next) inline_refresh_locked(b);
+  for (unsigned stage = 0; stage < NVN_STAGES; stage++) for (unsigned idx = 0; idx < NVN_UB_PER_STAGE; idx++) {
+    NvnDrawUniform *u = &g_draw_uniforms[slot % NVN_DRAW_SLOTS][stage][idx];
+    inline_release(u->image); memset(u, 0, sizeof *u);
+    uint64_t address = s->ub_addr[stage][idx];
+    uint64_t size = s->ub_size[stage][idx] < NVN_INLINE_BYTES ? s->ub_size[stage][idx] : NVN_INLINE_BYTES;
+    for (NvnUbBinding *b = s->inline_uniforms; size && b; b = b->next) {
+      NvnUbImage *image = b->image;
+      if (address < b->address || address - b->address > image->size || size > image->size - (address - b->address)) continue;
+      if (u->image && u->image->serial > image->serial) continue;
+      inline_release(u->image); u->image = image; image->refs++;
+      u->offset = (uint32_t)(address - b->address); u->size = (uint32_t)size;
+    }
+  }
   d->indexed = indexed;
   d->prim = prim; d->itype = itype; d->count = count;
   d->instances = instances; d->first = first; d->index_addr = index_addr;
@@ -387,6 +509,7 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   d->blend_state = s->blend_state;
   nvn_log_draw_inputs(d, slot + 1);
   __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
+  obj_unlock();
 }
 /* The guest's latest clear colour and the swapchain cursor. The queue executes
    synchronously on this host, so fences are complete as soon as the guest can
@@ -422,7 +545,7 @@ static uint32_t g_shader_key_seq;
 static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence) {
   uint32_t target[24];
   static unsigned count;
-  if (count >= 64 || !tex_snap_read(d->rtsnap[0], target) ||
+  if (count >= 64 || !tex_snap_read_locked(d->rtsnap[0], target) ||
       target[5] != 2 || target[9] < 2 || target[15] == 0) return;
   count++;
   uint64_t guest = d->ub_addr[1][0], physical = 0;
@@ -914,7 +1037,10 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     if (a4) {
       int valid = a3 <= a2 && a4 <= a2 - a3 && a1 <= UINT64_MAX - a3 &&
         tex_guest_addr(a1 + a3, (size_t)a4, &d) && tex_guest_addr(a5, (size_t)a4, &source);
-      if (valid) memmove(nx_mem + d, nx_mem + source, (size_t)a4);
+      if (valid) {
+        memmove(nx_mem + d, nx_mem + source, (size_t)a4);
+        inline_update(cb_state(a0), a1, a2, a3, a4, nx_mem + d);
+      }
       else {
         static unsigned invalid;
         if (invalid++ < 8)
@@ -1946,6 +2072,28 @@ __attribute__((used)) uint32_t nx_nvn_g2p(uint32_t lo, uint32_t hi) {
   return a < nx_mem_size ? (uint32_t)a : 0xFFFFFFFFu;
 }
 
+/* Copy while holding the reference lock; JS then owns its copy even after
+   the native draw ring wraps or the command buffer is finalized. */
+__attribute__((used)) uint32_t nx_nvn_uniform_scratch(void) { return (uint32_t)(uintptr_t)g_uniform_scratch; }
+__attribute__((used)) uint32_t nx_nvn_uniform_version(void) { return g_uniform_scratch_version; }
+__attribute__((used)) uint32_t nx_nvn_inline_failures(void) { return g_inline_failures; }
+__attribute__((used)) uint32_t nx_nvn_draw_uniform_read(uint32_t sequence, uint32_t stage, uint32_t idx) {
+  if (!sequence || stage >= NVN_STAGES || idx >= NVN_UB_PER_STAGE) return 0;
+  obj_lock();
+  unsigned slot = (sequence - 1) % NVN_DRAW_SLOTS;
+  NvnDrawUniform *u = &g_draw_uniforms[slot][stage][idx];
+  uint32_t size = 0;
+  if (__atomic_load_n(&g_draws[slot].seq, __ATOMIC_ACQUIRE) == sequence && u->image) {
+    size = u->size; g_uniform_scratch_version = u->image->serial;
+    for (uint32_t i = 0; i < size;) {
+      uint32_t off = u->offset + i, page = off / NVN_INLINE_PAGE, in = off % NVN_INLINE_PAGE;
+      uint32_t n = NVN_INLINE_PAGE - in; if (n > size - i) n = size - i;
+      memcpy(g_uniform_scratch + i, u->image->pages[page]->data + in, n); i += n;
+    }
+  }
+  obj_unlock(); return size;
+}
+
 /* C1 trace surface: the raw call ring and the procedure table (name at +0,
    kind byte at +72). The worker reads both through the wasm heap. */
 __attribute__((used)) uint32_t nx_nvn_trace_count(void) { return g_trace_count; }
@@ -2155,10 +2303,13 @@ static uint32_t tex_snap_intern_view(Ctx *c, uint64_t tp, uint64_t view) {
   return snap_intern_words(w);
 }
 
-static int tex_snap_read(uint32_t serial, uint32_t *words) {
-  obj_lock();
+static int tex_snap_read_locked(uint32_t serial, uint32_t *words) {
   int valid = serial && serial <= g_tex_snap_count;
   if (valid) memcpy(words, g_tex_snap[serial - 1], 24 * sizeof *words);
+  return valid;
+}
+static int tex_snap_read(uint32_t serial, uint32_t *words) {
+  obj_lock(); int valid = tex_snap_read_locked(serial, words);
   obj_unlock(); return valid;
 }
 
