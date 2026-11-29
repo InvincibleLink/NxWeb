@@ -3,6 +3,13 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（编译配置缓存隔离）
+
+- [x] 最小无游戏数据构建夹具复现旧脚本OPT切换时0/3分片重编（应3/3），日志 `/tmp/nxweb-20261129-build-cache-red.log`。新对象key包含compiler版本/路径、真实编译flags、EMCC_CFLAGS及本地headers内容；同秒头变更不再依赖mtime，保留所有旧缓存。
+- [x] 完整夹具矩阵通过：OPT/编译器版本/头内容变化分别触发重编，切回OPT及恢复头内容均复用正确缓存，旧objects保留；日志 `/tmp/nxweb-20261129-build-cache-matrix.log`。
+- [x] O0 baseline的JS/wasm/data完整复制并校验SHA256到`build/wasm/revisions/8001fbaecf905caa/O0/`；`OPT=-O1`真实构建exit=0、136/136分片按新flags重编，compiler cache `63bb5ca186165810`，wasm约341 MiB。既有21门禁已通过；日志 `/tmp/nxweb-20261129-optimized-build.log`与`/tmp/nxweb-20261129-lod-red.log`。
+- [~] 默认OPT仍-O0；O1为明确标注的构建配置对照，后段实际运行结果待验证，不单凭wasm体积推断性能或完整语义正确。
+
 ## 继续执行 — 2026-11-29（MapUnit初始化进度取证）
 
 - [x] 写入修复里程碑`7bba823`已提交，旧采样活锁与写入越界已分别闭环；默认150 s仍stage4/task3，标题未验收。

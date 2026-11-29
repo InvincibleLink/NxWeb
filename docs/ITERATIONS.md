@@ -5,6 +5,18 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Build — Isolate objects by compiler flags and header contents
+
+**Date:** 2026-11-29
+**Goal:** Make optimization/toolchain comparisons use the intended compiled objects while preserving older caches.
+
+**Completed:** A fixture of the real build script with dummy local inputs/compiler reproduces the old bug: switching O0 to O1 compiles 0/3 required parts. Object cache identity now includes actual compiler flags, compiler identity, EMCC_CFLAGS and local header content hashes. Content changes are detected independently of timestamp precision; reverting flags/header contents selects the matching preserved cache. Compiler arguments are passed as quoted positional parameters.
+
+**Validation:** The integration fixture covers optimization changes, compiler changes, header changes, reverting each and preserving prior objects. Log: `/tmp/nxweb-20261129-build-cache-matrix.log`. Actual O1 build succeeds with 136/136 parts recompiled in cache 63bb5ca186165810, lifter 8001fbaecf905caa; wasm is approximately 341 MiB. The existing 21 browser gates pass. The expected 3D-feedback regression remains red on the old JS. Logs: `/tmp/nxweb-20261129-{optimized-build,lod-red}.log`. The O0 baseline JS/wasm/data is copied with SHA256 verification to `build/wasm/revisions/8001fbaecf905caa/O0/`.
+
+**Not completed:** Later-stage O1 runtime/semantic/performance verification; size alone is not a performance result. Default optimization remains O0.
+**Next goal:** Finish the isolated default O1 run while independently validating the disjoint-mip sampling repair.
+
 ## A17 — Measure bounded MapUnit initialization loops
 
 **Date:** 2026-11-29

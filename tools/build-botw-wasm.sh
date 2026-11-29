@@ -87,21 +87,47 @@ for m in "${MODULES[@]}"; do
   for p in "$LIFT_ROOT/$m"/part_*.c "$LIFT_ROOT/$m"/extras.c; do [ -f "$p" ] && PARTS+=("$p"); done
 done
 # Objects are derived from the current parts, so removed parts cannot linger.
+COMPILE_FLAGS=(-I runtime/include "$OPT" -g0 -msimd128 -mtail-call -pthread -sSHARED_MEMORY=1)
+TOOLCHAIN_INFO="$(command -v emcc)
+$(emcc --version)"
+OBJ_ROOT=$(python3 - "$LIFT_REV" "$TOOLCHAIN_INFO" "${EMCC_CFLAGS:-}" "${COMPILE_FLAGS[@]}" <<'PY'
+from pathlib import Path
+import hashlib, json, sys
+configuration = {'toolchain': sys.argv[2], 'extra_flags': sys.argv[3], 'flags': sys.argv[4:]}
+# Content identity also covers same-second edits and reverting a header to
+# an earlier version; filesystem timestamp precision is not sufficient.
+configuration['headers'] = {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+                            for path in sorted(Path('runtime/include').rglob('*.h'))}
+encoded = json.dumps(configuration, sort_keys=True, indent=2) + '\n'
+revision = hashlib.sha256(encoded.encode()).hexdigest()[:16]
+root = Path('build/obj/revisions') / sys.argv[1] / 'compile' / revision
+root.mkdir(parents=True, exist_ok=True)
+manifest = root / 'compile-config.json'
+if manifest.exists():
+    if manifest.read_text() != encoded:
+        raise RuntimeError('compiler cache configuration mismatch')
+else:
+    manifest.write_text(encoded)
+print(root)
+PY
+)
+echo "compiler cache $OBJ_ROOT"
 OBJS=()
 STALE=()
 for p in "${PARTS[@]}"; do
-  o="build/obj/${p#build/lift/}"; o="${o%.c}.o"
+  o="$OBJ_ROOT/${p#"$LIFT_ROOT"/}"; o="${o%.c}.o"
   OBJS+=("$o")
-  if [ ! -f "$o" ] || [ "$p" -nt "$o" ] || [ runtime/include/cpu.h -nt "$o" ] || [ runtime/include/nx_ops.h -nt "$o" ] || [ runtime/include/nx_fp.h -nt "$o" ]; then
+  if [ ! -f "$o" ] || [ "$p" -nt "$o" ]; then
     STALE+=("$p")
   fi
 done
 echo "compiling ${#STALE[@]}/${#PARTS[@]} parts with $OPT (-P$JOBS) ..."
 if [ ${#STALE[@]} -gt 0 ]; then
   printf '%s\n' "${STALE[@]}" | xargs -P "$JOBS" -I{} bash -c '
-    p="$1"; o="build/obj/${p#build/lift/}"; o="${o%.c}.o"; mkdir -p "$(dirname "$o")"
-    emcc -I runtime/include '"$OPT"' -g0 -msimd128 -mtail-call -pthread -sSHARED_MEMORY=1 -c "$p" -o "$o"
-  ' _ {} 2>&1 | tee "$LIFT_ROOT/emcc.log"
+    p="$1"; object_root="$2"; lift_root="$3"; shift 3
+    o="$object_root/${p#"$lift_root"/}"; o="${o%.c}.o"; mkdir -p "$(dirname "$o")"
+    emcc "$@" -c "$p" -o "$o"
+  ' _ {} "$OBJ_ROOT" "$LIFT_ROOT" "${COMPILE_FLAGS[@]}" 2>&1 | tee "$OBJ_ROOT/emcc.log"
 fi
 
 echo "linking ..."
