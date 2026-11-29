@@ -12,11 +12,46 @@ JOBS="${JOBS:-6}"
 MODULES=("$@")
 if [ ${#MODULES[@]} -eq 0 ]; then MODULES=(main sdk subsdk0); fi
 
+# Keep compiler locks/generated symbol lists writable in managed workspaces.
+# Seed from the installed SDK once; an explicit EM_CACHE remains authoritative.
+if [ -z "${EM_CACHE:-}" ]; then
+  export EM_CACHE="$ROOT/build/emscripten-cache"
+  if [ ! -d "$EM_CACHE/sysroot" ]; then
+    python3 - "${EMSDK:-${EMSDK_DIR:-$HOME/emsdk}}/upstream/emscripten/cache" "$EM_CACHE" <<'PY'
+from pathlib import Path
+import shutil, sys
+source, destination = map(Path, sys.argv[1:])
+destination.mkdir(parents=True, exist_ok=True)
+if source.is_dir():
+    shutil.copytree(source, destination, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns('*.lock'))
+PY
+  fi
+fi
+
 mkdir -p build/lift build/wasm build/obj build/botw-fs/raw build/botw-fs/native-reference/build-game-data-botw160
-ln -f data/botw160/raw/main.img build/botw-fs/raw/main.img
-ln -f data/botw160/raw/sdk.img build/botw-fs/raw/sdk.img
-ln -f data/botw160/raw/subsdk0.img build/botw-fs/raw/subsdk0.img
-ln -f data/botw160/native-reference/build-game-data-botw160/runtime-tables.bin \
+stage_build_input() {
+  local src="$1" dst="$2"
+  if [ "$src" -ef "$dst" ]; then return; fi
+  if ln -f "$src" "$dst" 2>/dev/null; then return; fi
+  # Restricted workspaces can read external assets without linking them.
+  # Replace atomically: an existing destination may itself be a hard link.
+  python3 - "$src" "$dst" <<'PY'
+import os, shutil, sys, tempfile
+src, dst = sys.argv[1:]
+fd, temporary = tempfile.mkstemp(dir=os.path.dirname(dst), prefix='.stage-')
+os.close(fd)
+try:
+    shutil.copyfile(src, temporary)
+    os.replace(temporary, dst)
+finally:
+    if os.path.exists(temporary): os.unlink(temporary)
+PY
+}
+stage_build_input data/botw160/raw/main.img build/botw-fs/raw/main.img
+stage_build_input data/botw160/raw/sdk.img build/botw-fs/raw/sdk.img
+stage_build_input data/botw160/raw/subsdk0.img build/botw-fs/raw/subsdk0.img
+stage_build_input data/botw160/native-reference/build-game-data-botw160/runtime-tables.bin \
   build/botw-fs/native-reference/build-game-data-botw160/runtime-tables.bin
 
 .venv/bin/python tools/extract_pack_overlay.py

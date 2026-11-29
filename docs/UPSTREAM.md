@@ -45,6 +45,15 @@ now includes physical MSAA sample width as well as height. Sparse 64 KiB tile
 padding and CPU MSAA sample resolving remain incomplete. Provenance and
 MIT/zlib notices are retained in `third_party/nvn-layout/`.
 
+## NVN window identity and Acquire results (2026-11-29)
+
+Copying the window builder's texture array follows the pinned engine's
+`nvn_obj.h::win_builder_t` and `hle_nvn.c::nvnWindowBuilderSetTextures` /
+`nvnWindowInitialize`. Local windows additionally freeze descriptor serials
+for present identity. `include/nvn.h` defines Window/Queue Acquire SUCCESS=0
+and NATIVE_ERROR=1; both paths now preserve those values. Vsync pacing and
+other incomplete window operations are separate from this identity repair.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |

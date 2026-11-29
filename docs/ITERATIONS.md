@@ -5,6 +5,25 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Preserve real window identity and return Acquire success correctly
+
+**Date:** 2026-11-29 (morning)
+**Goal:** Replace the proven registry heuristic that redirects a real RGBA8 window present to a similarly sized RGB10A2 loading/UI texture.
+
+**Completed:** Copy the caller's texture array into the opaque window builder, freeze actual object descriptor serials at WindowInitialize, and resolve present only through that window/index. Remove registry/format/size guessing. Preserve copied builders, expose related getters/interval/finalize and cycle indices per window. Correct both Acquire APIs: SUCCESS=0, NATIVE_ERROR=1; the old HLE returned 1 on its nominal success path. No guest scene/task state is forced.
+
+**Validation:** A native ASan/UBSan fixture compiles the real NVN dispatcher and verifies caller-array/builder reuse, an RGB10A2 1280x720 decoy, two/four-buffer indices, both success returns and finalized-window failure. All runtime regressions pass **3 tests (5.84 s)**, including 233 allocation/decoder descriptors and copied views; shader reflection passes 3 tests. Wasm link succeeds with 0/136 parts rebuilt. Restricted filesystems required atomic staged input copies and a workspace compiler cache seeded from the installed SDK; no external input/cache files were modified.
+
+**Current browser checkpoint:** Permissions are restored. Local listening and the independent Chrome check pass; current-source official/GPU regressions pass **17 tests (9.7 s)** (`/tmp/nxweb-20261129-window-restored-gates.log`). The first strict real-game check and its follow-up are recorded below.
+
+**First real-game check and additional repair:** `-window` verifies all eight recorded presents against actual early texture/pool records: stable indices 0/1, serials 1/2 and 1920x1080 RGBA8 storage 0x111cd000 / 0x11a3d000. The strict run still fails at 95.59 s (503 draws, stage 4 / task 3), with one destroyed IOSurface/canvas texture submitted. `render` awaited asynchronous target readback before submitting its canvas encoder. A real HTML-canvas regression reproduces that exact failure on the old source. Submit the frame before readback; the probe now also sees current-frame writes. Expected GPU pixels `[64,128,255,255]`; all **18 browser gates/regressions pass (8.4 s)**. The strict 150 s `-window-submit` rerun **passes**: elapsed 152.589 s, 1815 draws/frames, support 3630, bound 1815, zero unreflected/upload/GPU/pipeline errors, empty skip reasons and no invalid initial dimensions. All eight present identity records remain correct. Screenshot is still black at stage 4 / task 3, so this is not title/G3/R6 acceptance. Evidence: `/tmp/nxweb-20261129-c3-default-window-submit.{log,json,png}`. Evidence: `/tmp/nxweb-20261129-{canvas-red,canvas-gates}.log`, `/tmp/nxweb-20261129-c3-default-window.{log,json,png}`.
+
+**Not completed:** Title/scene acceptance. The earlier managed environment denied localhost listen (EPERM), and an independent no-server Chrome launch aborted before assertions. Those earlier failures were environment failures. The interrupted `-layout600` session produced no final JSON/PNG and is not a stability result. Repository write access is restored; the verified window/present lifetime checkpoint is committed with existing local diagnostics preserved.
+**Next goal:** Investigate the default stage 4 / task 3 loading gate using the existing A17 static chain and current evidence. Correct present identity does not advance guest loading. Later exp23 runs may gather 32-cubed R8 feedback/BC4 attachment evidence, but do not qualify as default startup acceptance; do not force guest scene state.
+**Evidence:** `/tmp/nxweb-20261129-window-{native,runtime-all,shader,gates}.log`, `/tmp/nxweb-20261129-present-build.log`, `/tmp/nxweb-offline-launch.log`; `tests/runtime/test_nvn_window.py`.
+
+---
+
 ## C3 — Allocation and replay must use the same texture footprint
 
 **Date:** 2026-11-29
@@ -15,7 +34,7 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 **Validation:** **233 C/JS descriptor footprints agree** under native ASan/UBSan, including the two real target dimensions, all format IDs, 1D/3D/array/cube, mips, BC/ASTC, linear, packaged/minimal and 2/4/8x samples. Together with copied-view regression: 2 tests pass (4.2 s). Incremental three-module build succeeds without relift; **17 browser gates/regressions pass (8.3 s)**. Snapshot retains the first eight initializations to distinguish early window allocations from later UI copies.
 **Real-game result:** Default 150 s passes: 1904 draws, 3808 support bindings, 1904 guest uniforms, zero unreflected/upload/GPU failures and no replay reasons, stage 4 / task 3. Both actual early RGBA8 window textures initialize at 1920x1080; offsets are 0 and 8,847,360, pool length 17,694,720, now matching the physical footprint. No invalid initialization remains. Screenshot is black, not a title. Evidence: `/tmp/nxweb-20261129-c3-default-layout.{log,json,png}`.
 
-**Not completed:** Sparse tile padding, CPU MSAA resolve, title/A17 and the later 3D read/write conflict. A new present identity defect is proven: the same window texture changes from its actual 0x111cd000 / 1920x1080 to unrelated RGB10A2 loading/UI storage after registration; the format/size fallback must be removed. The `-layout600` later-stage run is active.
+**Not completed:** Sparse tile padding, CPU MSAA resolve, title/A17 and the later 3D read/write conflict. A new present identity defect is proven: the same window texture changes from its actual 0x111cd000 / 1920x1080 to unrelated RGB10A2 loading/UI storage after registration; the format/size fallback must be removed. The `-layout600` later-stage run was interrupted without completed evidence.
 **Next goal:** Browser gates, default 150 s allocation verification, then strict later-stage evidence.
 **Evidence:** `/tmp/nxweb-20261129-layout-{native,build,gates}.log`; `tests/runtime/test_nvn_layout.py`; `third_party/nvn-layout/UPSTREAM.md`.
 

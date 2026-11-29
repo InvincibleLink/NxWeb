@@ -120,6 +120,7 @@ static uint32_t g_tex_storage_logged;
 static uint32_t tex_snap_intern(uint32_t id);        /* defined with the exports */
 static uint32_t tex_snap_intern_ptr(uint64_t tp);    /* texture object pointer */
 static uint32_t tex_snap_intern_view(Ctx *c, uint64_t tp, uint64_t view);
+static int tex_snap_read(uint32_t serial, uint32_t *words);
 
 /* Sampler pool state. Combined texture handles carry the sampler id in bits
    20..31, and separate sampler handles are id<<20, so a draw only ever names
@@ -372,8 +373,6 @@ static uint32_t g_present_w, g_present_h;
 static uint64_t g_last_clear_mask;
 static int g_have_clear;
 static uint64_t g_sync_value = 1;
-static int g_swap_slot;
-static int g_swap_count = 2;
 
 /* Shader keys of the programs the guest sets. The host reads this ring and
    resolves each key against the prebuilt WGSL cache (Phase C2). 64 bytes per
@@ -583,6 +582,38 @@ static NxNvnLayout tex_storage_layout(Ctx *c, uint64_t guest, int kind) {
   return layout;
 }
 
+/* Copy-safe window builders own their texture-pointer array, as the NVN
+   setter copies it immediately. Windows freeze descriptors at Initialize;
+   later pool registration/object reuse must not change present identity. */
+#define NX_WIN_BUILDER_MAGIC 0x4e585742u
+#define NX_WINDOW_MAGIC 0x4e58574eu
+typedef struct {
+  uint32_t magic, count;
+  uint64_t native, texture[4];
+  int32_t interval;
+  uint32_t reserved;
+} NvnWinBuilderState;
+typedef struct {
+  NvnWinBuilderState builder;
+  uint32_t snapshot[4], next;
+} NvnWinState;
+_Static_assert(sizeof(NvnWinBuilderState) <= 64, "NVNwindowBuilder opaque size");
+_Static_assert(sizeof(NvnWinState) <= 384, "NVNwindow opaque size");
+static NvnWinBuilderState *win_builder_state(Ctx *c, uint64_t guest, int create) {
+  if (!guest) return NULL;
+  NvnWinBuilderState *b = (NvnWinBuilderState *)(nx_mem + nx_g2p(guest, sizeof *b, c->pc));
+  if (b->magic != NX_WIN_BUILDER_MAGIC) {
+    if (!create) return NULL;
+    memset(b, 0, sizeof *b); b->magic = NX_WIN_BUILDER_MAGIC; b->interval = 1;
+  }
+  return b;
+}
+static NvnWinState *win_state(Ctx *c, uint64_t guest) {
+  if (!guest) return NULL;
+  NvnWinState *w = (NvnWinState *)(nx_mem + nx_g2p(guest, sizeof *w, c->pc));
+  return w->builder.magic == NX_WINDOW_MAGIC ? w : NULL;
+}
+
 static uint64_t guest_str_at(Ctx *c, uint64_t a, char *buf, size_t cap) {
   if (!a) { buf[0] = 0; return 0; }
   uint64_t p = nx_g2p(a, 1, c->pc);
@@ -663,47 +694,6 @@ static uint64_t proc_addr(const NvnProc *p) {
 }
 
 /* Object-visible semantics. Returns 1 when handled. */
-/* Resolve an NVNtexture object to the texture its registry entry snapshotted
-   at pool-registration time.  The object memory is reused by the guest, so
-   the snapshot is the authoritative identity (same reason tex_desc_words
-   snapshots it). */
-static int tex_reg_by_object(uint64_t texobj, uint64_t *storage,
-                             uint32_t *wd, uint32_t *ht) {
-  if (!texobj) return 0;
-  for (uint32_t id = 0; id < NVN_TEX_MAX; id++) {
-    NvnTexReg *r = &g_tex_reg[id];
-    if (r->tex != texobj) continue;
-    NvnObj *pool = r->pool ? nvn_obj(r->pool, O_MEMPOOL, 0) : NULL;
-    uint64_t st = (pool && pool->a) ? pool->a + r->off : 0;
-    if (!st) return 0;
-    if (storage) *storage = st;
-    if (wd) *wd = r->w ? r->w : 1280;
-    if (ht) *ht = r->h ? r->h : 720;
-    return 1;
-  }
-  return 0;
-}
-
-/* The window swapchain pair is the only 1280x720 RGB10A2 (0x3d) texture in
-   the registry; the window-builder texture objects are copies that are not
-   the registered objects, so fall back to this identity on present. */
-static int tex_reg_window(uint64_t *storage, uint32_t *wd, uint32_t *ht) {
-  for (uint32_t id = 0; id < NVN_TEX_MAX; id++) {
-    NvnTexReg *r = &g_tex_reg[id];
-    if (!r->tex || r->fmt != 0x3du) continue;
-    uint32_t w = r->w ? r->w : 1280, h = r->h ? r->h : 720;
-    if (w != 1280 || h != 720) continue;
-    NvnObj *pool = r->pool ? nvn_obj(r->pool, O_MEMPOOL, 0) : NULL;
-    uint64_t st = (pool && pool->a) ? pool->a + r->off : 0;
-    if (!st) continue;
-    if (storage) *storage = st;
-    if (wd) *wd = w;
-    if (ht) *ht = h;
-    return 1;
-  }
-  return 0;
-}
-
 static int nvn_specific(Ctx *c, NvnProc *p) {
   const char *n = p->name;
   uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
@@ -731,39 +721,24 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnWindowPresentTexture") || name_is(n, "nvnQueuePresentTexture")) {
-    /* (window, textureIndex) / (queue, window, textureIndex): record the
-       swapchain texture the guest presents so the replay can blit that
-       texture instead of the last render-target group. */
-    uint64_t win = name_is(n, "nvnWindowPresentTexture") ? a0 : a1;
-    uint64_t idx = name_is(n, "nvnWindowPresentTexture") ? a1 : a2;
-    NvnObj *w = nvn_obj(win, O_WINDOW, 0);
-    if (w && w->b && w->c && idx < w->b) {
-      uint64_t ap = w->c + idx * 8;
-      if (ap + 8 <= nx_mem_size) {
-        uint64_t tp = nx_ld64(c, ap);
-        NvnObj *t = tp ? nvn_obj(tp, O_TEXTURE, 0) : NULL;
-        if (t) {
-          /* Prefer the pool-registration snapshot (the object memory is
-             reused); fall back to the live object's pool+offset. */
-          uint64_t storage = 0;
-          uint32_t wd = 0, ht = 0;
-          if (!tex_reg_by_object(tp, &storage, &wd, &ht) &&
-              !tex_reg_window(&storage, &wd, &ht)) {
-            NvnObj *pool = t->a ? nvn_obj(t->a, O_MEMPOOL, 0) : NULL;
-            storage = (pool && pool->a) ? pool->a + t->b : t->a;
-            wd = (uint32_t)(t->i0 > 0 ? t->i0 : 1280);
-            ht = (uint32_t)(t->i1 > 0 ? t->i1 : 720);
-          }
-          g_present_storage = storage;
-          g_present_w = wd;
-          g_present_h = ht;
-          static unsigned pn;
-          if (pn++ < 4)
-            fprintf(stderr, "[pres] win=%#llx idx=%llu tex=%#llx storage=%#llx %ux%u\n",
-                    (unsigned long long)win, (unsigned long long)idx,
-                    (unsigned long long)tp, (unsigned long long)storage, wd, ht);
-        }
-      }
+    uint64_t guest = name_is(n, "nvnWindowPresentTexture") ? a0 : a1;
+    uint32_t idx = (uint32_t)(name_is(n, "nvnWindowPresentTexture") ? a1 : a2);
+    NvnWinState *window = win_state(c, guest);
+    uint32_t words[24];
+    if (window && idx < window->builder.count && tex_snap_read(window->snapshot[idx], words)) {
+      g_present_storage = words[0] | (uint64_t)words[1] << 32;
+      g_present_w = words[6]; g_present_h = words[7];
+      static unsigned pn;
+      if (pn++ < 8)
+        fprintf(stderr, "[pres] win=%#llx idx=%u tex=%#llx snapshot=%u storage=%#llx %ux%u\n",
+                (unsigned long long)guest, idx, (unsigned long long)window->builder.texture[idx],
+                window->snapshot[idx], (unsigned long long)g_present_storage, g_present_w, g_present_h);
+    } else {
+      g_present_storage = 0; g_present_w = g_present_h = 0;
+      static unsigned invalid;
+      if (invalid++ < 8)
+        fprintf(stderr, "[pres] invalid window_va=%#llx index=%u lr=%#llx\n",
+                (unsigned long long)guest, idx, (unsigned long long)c->x[30]);
     }
     c->x[0] = 0; return 1;
   }
@@ -1476,31 +1451,62 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   if (name_is(n, "nvnTextureGetStorageSize")) {
     c->x[0] = tex_storage_layout(c, a0, O_TEXTURE).size; return 1;
   }
-  if (name_is(n, "nvnWindowBuilderSetNativeWindow")) {
-    NvnObj *o = nvn_obj(a0, O_WINB, 1); if (o) o->a = a1; c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnWindowBuilderSetTextures")) {
-    NvnObj *o = nvn_obj(a0, O_WINB, 1); if (o) { o->b = a1; o->c = a2; } c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnWindowBuilderSetTextures")) {
-    NvnObj *o = nvn_obj(a0, O_WINB, 1);
-    if (o) o->i1 = (int32_t)a1;
-    if ((int)a1 > 0) g_swap_count = (int)a1;
+  if (name_is(n, "nvnWindowBuilderSetDefaults")) {
+    NvnWinBuilderState *b = win_builder_state(c, a0, 1);
+    if (b) { memset(b, 0, sizeof *b); b->magic = NX_WIN_BUILDER_MAGIC; b->interval = 1; }
     c->x[0] = 0; return 1;
   }
-  if (name_is(n, "nvnWindowBuilderSetPresentInterval")) {
-    NvnObj *o = nvn_obj(a0, O_WINB, 1); if (o) o->i0 = (int32_t)a1; c->x[0] = 0; return 1;
+  if (name_is(n, "nvnWindowBuilderSetNativeWindow") || name_is(n, "nvnWindowBuilderSetPresentInterval")) {
+    NvnWinBuilderState *b = win_builder_state(c, a0, 1);
+    if (b) {
+      if (name_is(n, "nvnWindowBuilderSetNativeWindow")) b->native = a1;
+      else b->interval = (int32_t)a1;
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnWindowBuilderSetTextures")) {
+    NvnWinBuilderState *b = win_builder_state(c, a0, 1);
+    if (b) {
+      int32_t count = (int32_t)a1;
+      b->count = count < 0 ? 0 : count > 4 ? 4 : (uint32_t)count;
+      memset(b->texture, 0, sizeof b->texture);
+      for (unsigned i = 0; i < b->count; i++) b->texture[i] = nx_ld64(c, a2 + 8 * i);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnWindowBuilderGetNativeWindow") || name_is(n, "nvnWindowBuilderGetPresentInterval") ||
+      name_is(n, "nvnWindowBuilderGetNumTextures") || name_is(n, "nvnWindowBuilderGetTexture")) {
+    NvnWinBuilderState *b = win_builder_state(c, a0, 0);
+    c->x[0] = !b ? 0 : name_is(n, "nvnWindowBuilderGetNativeWindow") ? b->native :
+      name_is(n, "nvnWindowBuilderGetPresentInterval") ? (uint32_t)b->interval :
+      name_is(n, "nvnWindowBuilderGetTexture") ? (a1 < b->count ? b->texture[a1] : 0) : b->count;
+    return 1;
   }
   if (name_is(n, "nvnWindowInitialize")) {
-    NvnObj *b = nvn_obj(a1, O_WINB, 0), *o = nvn_obj(a0, O_WINDOW, 1);
-    if (o) { if (b) *o = *b; o->kind = O_WINDOW; o->key = a0; }
+    NvnWinBuilderState *b = win_builder_state(c, a1, 0);
+    NvnWinState state = {0};
+    if (!b || !b->count) { c->x[0] = 0; return 1; }
+    state.builder = *b; state.builder.magic = NX_WINDOW_MAGIC;
+    for (unsigned i = 0; i < b->count; i++) {
+      state.snapshot[i] = tex_snap_intern_ptr(b->texture[i]);
+      if (!state.snapshot[i]) { c->x[0] = 0; return 1; }
+    }
+    memcpy(nx_mem + nx_g2p(a0, sizeof state, c->pc), &state, sizeof state);
     c->x[0] = 1; return 1;
   }
-  if (name_is(n, "nvnWindowGetNativeWindow")) {
-    NvnObj *o = nvn_obj(a0, O_WINDOW, 0); c->x[0] = o ? o->a : 0; return 1;
+  if (name_is(n, "nvnWindowGetNativeWindow") || name_is(n, "nvnWindowGetPresentInterval") ||
+      name_is(n, "nvnWindowGetNumTextures") || name_is(n, "nvnWindowSetPresentInterval")) {
+    NvnWinState *w = win_state(c, a0);
+    if (name_is(n, "nvnWindowSetPresentInterval")) {
+      if (w) w->builder.interval = (int32_t)a1;
+      c->x[0] = 0;
+    } else c->x[0] = !w ? 0 : name_is(n, "nvnWindowGetNativeWindow") ? w->builder.native :
+      name_is(n, "nvnWindowGetPresentInterval") ? (uint32_t)w->builder.interval : w->builder.count;
+    return 1;
   }
-  if (name_is(n, "nvnWindowSetPresentInterval")) {
-    NvnObj *o = nvn_obj(a0, O_WINDOW, 0); if (o) o->i0 = (int32_t)a1; c->x[0] = 0; return 1;
+  if (name_is(n, "nvnWindowFinalize")) {
+    NvnWinState *w = win_state(c, a0); if (w) memset(w, 0, sizeof *w);
+    c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnQueueBuilderSetCommandMemorySize") || name_is(n, "nvnQueueBuilderSetComputeMemorySize") ||
       name_is(n, "nvnQueueBuilderSetControlMemorySize") || name_is(n, "nvnQueueBuilderSetCommandFlushThreshold")) {
@@ -1793,22 +1799,19 @@ int nx_nvn_call(Ctx *c, uint64_t a) {
       c->x[0] = 0;
       break;
     }
-    case K_WINDOW_ACQ: {
-      /* nvnWindowAcquireTexture(window, sync, int *textureIndex): hand back the
-         next swapchain slot and a completed fence for it. */
-      NvnObj *s = nvn_obj(c->x[1], O_SYNC, 1);
-      if (s) { s->a = ++g_sync_value; s->i0 = 1; }
-      int slot = g_swap_slot;
-      g_swap_slot = (g_swap_slot + 1) % (g_swap_count > 0 ? g_swap_count : 2);
-      if (c->x[2]) nx_st32(c, c->x[2], (uint32_t)slot);
-      c->x[0] = 1;
+    case K_WINDOW_ACQ:
+    case K_QUEUE_ACQ: {
+      NvnWinState *w = win_state(c, c->x[p->kind == K_WINDOW_ACQ ? 0 : 1]);
+      if (!w || !w->builder.count) { c->x[0] = 1; break; } /* NATIVE_ERROR */
+      unsigned slot = w->next++ % w->builder.count;
+      if (p->kind == K_WINDOW_ACQ && c->x[1]) {
+        NvnObj *sync = nvn_obj(c->x[1], O_SYNC, 1);
+        if (sync) { sync->a = ++g_sync_value; sync->i0 = 1; }
+      }
+      if (c->x[2]) nx_st32(c, c->x[2], slot);
+      c->x[0] = 0; /* NVN_{WINDOW,QUEUE}_ACQUIRE_TEXTURE_RESULT_SUCCESS */
       break;
     }
-    case K_QUEUE_ACQ:
-      if (c->x[2]) nx_st32(c, c->x[2], (uint32_t)g_swap_slot);
-      g_swap_slot = (g_swap_slot + 1) % (g_swap_count > 0 ? g_swap_count : 2);
-      c->x[0] = 1;
-      break;
     case K_SYNC_WAIT: c->x[0] = 1; break;
     case K_FENCE_SYNC: c->x[0] = 1; break;
     default:
@@ -2085,6 +2088,13 @@ static uint32_t tex_snap_intern_view(Ctx *c, uint64_t tp, uint64_t view) {
   if (!tex_desc_ptr_words(tp, w) || w[22] != 1) return 0;
   nx_nvn_view_words(view ? nx_mem + nx_g2p(view, 16, c->pc) : NULL, w);
   return snap_intern_words(w);
+}
+
+static int tex_snap_read(uint32_t serial, uint32_t *words) {
+  obj_lock();
+  int valid = serial && serial <= g_tex_snap_count;
+  if (valid) memcpy(words, g_tex_snap[serial - 1], 24 * sizeof *words);
+  obj_unlock(); return valid;
 }
 
 __attribute__((used)) uint32_t nx_nvn_tex_snap_count(void) { return g_tex_snap_count; }

@@ -9,6 +9,7 @@ const prefix = process.env.NXWEB_EVIDENCE_PREFIX || '/tmp/nxweb-20261128-c3';
 const stopOnError = process.env.NXWEB_SCENE_STOP_ON_ERROR === '1';
 const requireTargetDims = process.env.NXWEB_SCENE_REQUIRE_TARGET_DIMS === '1' ||
   process.env.NXWEB_SCENE_REQUIRE_WINDOW_DIMS === '1'; // legacy diagnostic option
+const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
   .filter(([name]) => !filter || name === filter)
   .map(([name, duration, exp]) => [name, Number(process.env.NXWEB_SCENE_DURATION_MS) || duration, exp])) {
@@ -30,11 +31,14 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     fs.writeFileSync(stem + '.log', logs + '\n');
     await page.locator('#screen').screenshot({ path: stem + '.png' });
     const replay = result.shaders?.replay || {};
+    const presentRows = [...logs.matchAll(/\[pres\] win=(0x[0-9a-f]+) idx=(\d+) tex=(0x[0-9a-f]+) snapshot=(\d+) storage=(0x[0-9a-f]+) (\d+)x(\d+)/g)]
+      .map((m) => ({window:Number(m[1]),index:Number(m[2]),texture:Number(m[3]),
+        snapshot:Number(m[4]),storage:Number(m[5]),width:Number(m[6]),height:Number(m[7])}));
     const transitions = [...logs.matchAll(/\[wd\].*?steps=(\d+) st=(\d+) d40=(\d+)/g)]
       .map((m) => ({ steps: Number(m[1]), stage: Number(m[2]), task: Number(m[3]) }))
       .filter((x, i, list) => !i || x.stage !== list[i - 1].stage || x.task !== list[i - 1].task);
     const summary = { experiment, duration, elapsedMs: Date.now() - started,
-      error: result.error, errors, replay, transitions, nvnFirstFrame: result.nvnFirstFrame,
+      error: result.error, errors, replay, transitions, presentRows, nvnFirstFrame: result.nvnFirstFrame,
       exclusiveWrites: logs.split('\n').filter((l) => l.includes('[d8x]')),
       uniformNotes: logs.split('\n').filter((l) => l.includes('nvn-replay: uniform')) };
     fs.writeFileSync(stem + '.json', JSON.stringify(summary, null, 2));
@@ -54,6 +58,25 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         expect(texture.st).toBe(1);
         expect(texture.w).toBeGreaterThan(0);
         expect(texture.h).toBeGreaterThan(0);
+      }
+    }
+    if (requirePresent) {
+      expect(presentRows.length, 'real window present evidence').toBeGreaterThan(0);
+      expect(logs).not.toMatch(/\[pres\] invalid/);
+      const builders = new Map(), pools = new Map(), identities = new Map();
+      for (const call of result.nvnFirstFrame?.callsList || []) {
+        if (call.n === 'MemoryPoolBuilderSetStorage') builders.set(call.x[0],call.x[1]);
+        if (call.n === 'MemoryPoolInitialize') pools.set(call.x[0],builders.get(call.x[1]));
+      }
+      for (const row of presentRows) {
+        const init = replay.initHistory?.first?.find((t) => t.tex === row.texture);
+        expect(init, 'present object must match a recorded early texture').toBeTruthy();
+        expect(pools.has(init.pool)).toBe(true);
+        expect(row.storage).toBe(pools.get(init.pool) + init.off);
+        expect([row.width,row.height]).toEqual([init.w,init.h]);
+        const key = row.window + ':' + row.index;
+        if (identities.has(key)) expect(row).toEqual(identities.get(key));
+        else identities.set(key,row);
       }
     }
     expect(replay.gpuErrors?.count, JSON.stringify(replay.gpuErrors?.messages)).toBe(0);

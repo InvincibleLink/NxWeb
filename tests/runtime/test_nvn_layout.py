@@ -48,4 +48,3 @@ class NvnLayoutTests(unittest.TestCase):
                     got = subprocess.run([str(binary),*[str(d[f]) for f in fields]],
                                          capture_output=True,text=True,check=True)
                     self.assertEqual(json.loads(got.stdout),want)
-

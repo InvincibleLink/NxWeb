@@ -3,6 +3,23 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29 上午（真实窗口present与Acquire结果）
+
+- [x] 权限恢复后重测：本地监听成功，独立Chrome启动 **1 passed (829ms)**，日志 `/tmp/nxweb-offline-restored.log`；此前环境阻塞解除。
+- [x] 本版官方六项+GPU回归 **17 passed (9.7s)**，日志 `/tmp/nxweb-20261129-window-restored-gates.log`；这次是当前present源码的结果。
+- [x] 首轮`-window`真实present身份断言已通过：8条记录中index0/1分别稳定对应真实1920×1080 RGBA8的0x111cd000/0x11a3d000、固定serial1/2，与首帧pool/Initialize一致。整体严格检查仍**失败**：95.59 s遇到1条`Destroyed texture ... IOSurface ... used in a submit`提前结束，503 draws，stage4/task3；不计150 s完成。证据 `/tmp/nxweb-20261129-c3-default-window.{log,json,png}`。
+- [x] 静态定位与最小GPU复现：`render`在提交包含canvas当前texture的encoder前先`await probeTarget`；真实RGBA8窗口使读回跨浏览器task，canvas texture在提交前失效。新增真实HTML canvas+强制异步readback回归，旧源码按同一Destroyed texture错误失败（`/tmp/nxweb-20261129-canvas-red.log`）。改为先submit绘制、再异步probe，读回也由上一帧变为本帧结果；GPU实际像素 **[64,128,255,255]**，官方六项+GPU回归 **18 passed (8.4s)**（`/tmp/nxweb-20261129-canvas-gates.log`）。
+- [x] 修复后默认150 s严格复验（`-window-submit`）**通过**：elapsed=152.589 s，1815 draws/frames、3630 support、1815 bound，unreflected/upload/GPU/管线错误均0、reasons={}；8条真实present记录保持两张1920×1080 RGBA8的固定身份，`initHistory.bad=[]`。证据 `/tmp/nxweb-20261129-c3-default-window-submit.{log,json,png}`。截图仍黑、stage4/task3，**未到标题，不勾G3/R6**。
+
+- [x] 静态与实测日志闭环：`-layout` 同一window/tex首次present为真实RGBA8的0x111cd000/1920×1080，注册加载/UI纹理后却变为0xa136ae00/1280×720。根因是`tex_reg_window`按RGB10A2/尺寸猜测并优先于真实对象；此前“present身份正确”的结论不适用于该路径。
+- [x] 移除两个registry猜测入口。WindowBuilder在SetTextures时复制最多4个texture指针；WindowInitialize复制builder并冻结实际对象descriptor serial；present只读该window/index的快照，不受调用方数组/builder复用或相似纹理注册影响。补齐相关getter/interval/finalize，每个window独立Acquire索引。
+- [x] 修复Acquire返回值：NVN Window/Queue Acquire的SUCCESS是**0**、NATIVE_ERROR是**1**，旧HLE一直返回1。现在有效window返回0，缺失/已Finalize的window返回1；Sync仍由既有HLE置就绪，不强改guest场景状态。
+- [x] 直接编译真实`nvn_hle.c` dispatcher的原生集成回归通过：复制builder、调用方数组清空、1280×720 RGB10A2 decoy注册后present身份不变；两/四缓冲循环索引、两种Acquire成功码与Finalize错误码均验证。全部runtime **3 passed (5.84s)**（含233组C/JS布局、ASan/UBSan与六面view），shader **3 passed**。日志 `/tmp/nxweb-20261129-window-{native,runtime-all,shader}.log`。
+- [x] 新wasm构建 exit=0、0/136 parts复用，日志 `/tmp/nxweb-20261129-present-build.log`。当前受限环境不能hard-link外部runtime tables，也不能写SDK cache锁；构建输入增加原子copy fallback、编译器缓存默认复制到工作区（尊重显式EM_CACHE），重试成功，未修改外部数据或旧lifter缓存。
+- [x] 早先环境阻塞已复核并解除：受限环境曾在127.0.0.1:8080监听报`listen EPERM`，独立离线Chrome也在launch阶段SIGABRT，均未执行断言；恢复权限后已完成上列当前源码浏览器回归与真实150 s检查。旧失败日志 `/tmp/nxweb-20261129-window-gates.log`、`/tmp/nxweb-offline-launch.log`保留，不作为代码失败或通过证据。
+- [ ] 下一步回到默认stage4/task3的加载任务门控，先对照现有A17静态链与当前证据定位停滞原因；真实present正确不等于场景已推进。后续exp23后段只用于取证32³ R8读写反馈/BC4附件问题，不替代默认启动验收，不猜测或强改guest状态。
+- [x] 本节点源码与验证记录作为真实window/present生命周期里程碑提交；保留全部原有未提交诊断，未加入游戏数据或构建产物。上轮`-layout600`只有启动日志，未生成JSON/PNG完成证据，按中断处理，不计600 s稳定性；早先审查补丁 `/tmp/nxweb-20261129-present-milestone.patch`已落入工作区，不要重复apply。既有关键提交`2a4484e`、`7a9f3ce`已存在。
+
 ## 继续执行 — 2026-11-29（纹理分配与解码footprint统一）
 
 - [x] CPU根因修复节点提交 `2a4484e`，保留所有原有未提交诊断；默认真实纹理无零尺寸，后续继续核对分配。首帧记录确认两张1920×1080 RGBA8目标`flags=1`（非linear），第二张offset=8,294,400、pool总长16,588,800；JS分块footprint每张需要8,847,360，第一张越入第二张的存储范围 **552,960 bytes**。这是分配/解码范围不一致的证据，尚不等同黑屏的唯一根因。
@@ -10,7 +27,7 @@
 - [x] 跨语言回归 **233组descriptor一致**，包含实际1920×1080 / 1280×720占用8,847,360 / 3,932,160字节、全format编号、1D/3D/cube/array/mip、BC/ASTC、linear/packaged/minimal和2/4/8x采样；C用ASan/UBSan。与既有view测试合计 **2 tests passed (4.2s)**，日志 `/tmp/nxweb-20261129-layout-native.log`。不声称sparse tile与CPU多采样解码已实现。
 - [x] 默认三模块增量构建 exit=0（沿用revision432362f493b79c72、无需relift），官方/17项GPU回归 **17 passed (8.3s)**；日志 `/tmp/nxweb-20261129-layout-{build,gates}.log`。snapshot新增首8次Initialize记录，避免把加载/UI目标误当交换链。
 - [x] 默认150 s实测通过（`-layout`）：**1904 draws,3808 support,1904 bound,unreflected/upload/GPU错误0,reasons={}**，stage4/task3。两张实际window RGBA8 Initialize均1920×1080、offset0与8,847,360，pool总长**17,694,720**，与新footprint一致且不再重叠；`bad=[]`。证据 `/tmp/nxweb-20261129-c3-default-layout.{log,json,png}`。截图黑，未到标题。
-- [~] `-layout600` 后段严格轮运行中。另由本轮`[pres]`确认新的独立身份错误：同一window tex首次present解析0x111cd000/1920×1080，后来无纹理重建却被RGB10A2启发式改指0xa136ae00/1280×720；这是加载/UI源，不能视为交换链。下一节点移除按format/size猜测present，记录窗口创建时的实际纹理快照并加decoy回归。
+- [~] `-layout600` 后段轮中断，未产出完成证据（见上节）。另由本轮`[pres]`确认新的独立身份错误：同一window tex首次present解析0x111cd000/1920×1080，后来无纹理重建却被RGB10A2启发式改指0xa136ae00/1280×720；这是加载/UI源，不能视为交换链。下一节点移除按format/size猜测present，记录窗口创建时的实际纹理快照并加decoy回归。
 
 ## 继续执行 — 2026-11-29（零尺寸根因：标量FP转换）
 

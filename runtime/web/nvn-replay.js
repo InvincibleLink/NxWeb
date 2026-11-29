@@ -1170,11 +1170,14 @@ export class NvnReplayer {
       }
 
       if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
+      // Canvas textures expire when control returns to the browser. Submit
+      // this frame before any asynchronous readback, which must also observe
+      // this frame's writes rather than the previous contents.
+      device.queue.submit([enc.finish()]);
       if (lastTarget && this.frames - (this.lastProbe || 0) >= 120) {
         this.lastProbe = this.frames;
         await this.probeTarget(device, lastTarget);
       }
-      device.queue.submit([enc.finish()]);
       if (this.frames === 1)
         this.push('nvn-replay: first frame ' + todo.length + ' draws, ' +
                   this.pipeCache.size + ' layouts, clear ' +
