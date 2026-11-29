@@ -40,6 +40,9 @@ int main(void) {
   call("nvnTexturePoolRegisterTexture",0x8000,512,0x4800,0);
   call("nvnQueuePresentTexture",0xdead,0x7000,0,0);
   assert(g_present_storage==0x100000 && g_present_w==32 && g_present_h==32);
+  uint32_t words[24];
+  assert(tex_snap_read(nx_nvn_present_snapshot(),words));
+  assert(((uint64_t)words[1]<<32|words[0])==g_present_storage);
   call("nvnWindowPresentTexture",0x7000,1,0,0);
   assert(g_present_storage==0x110000 && g_present_w==32 && g_present_h==32);
   for(unsigned i=0;i<3;i++) {

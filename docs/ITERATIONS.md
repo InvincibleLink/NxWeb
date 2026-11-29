@@ -5,6 +5,26 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## GPU — Upload volume slices correctly and present the actual window
+
+**Date:** 2026-11-29
+**Completed:** The decoded volume image stride now counts rows in one depth slice, while its source plane still contains all slices. Mip deswizzling checks the end of the owning layer rather than a full layer beyond each mip start. Real presents export the immutable window descriptor serial; replay uploads/reuses that exact image and avoids treating the last offscreen volume as a 2D canvas image. Legacy modules without the present API retain compatible 2D/cube attachment fallback. All guest offscreen draws remain encoded.
+**Validation:** Old JS reproduces both actual errors: 3D/2D blitter binding mismatch and undersized RGBA8/RGBA16F volume uploads. New tests read the correct last-slice pixels from three mips in both formats, and green window pixels independently of the blue volume target. Native snapshot getter assertion and all five ASan/UBSan fixtures pass (8.832 s); current O1 wasm relinks with 0/136 parts rebuilt; all 25 browser tests pass (8.9 s).
+**Not completed:** Strict default 240 s run `-cb-volume` is active, capturing bounded draw-time UBO values and shader identities to compare against asynchronous replay. No title acceptance.
+**Evidence:** `/tmp/nxweb-20261129-volume-{present,stride}-red.log`, `/tmp/nxweb-20261129-volume-present-green.log`, `/tmp/nxweb-20261129-cb-volume-{native,build,gates,scene}.log`.
+
+## GPU — Bound explicit LOD views using uploaded uniform data
+
+**Date:** 2026-11-29
+**Goal:** Resolve the proven R8 volume sampling/write overlap after natural default loading completion.
+
+**Completed:** The real PS has one explicit-LOD sample, sourced from c3 vec4[15].x (byte offset 240). A bounded analyzer accepts only literal values or unambiguous immutable-let chains ending in canonical vec4-f32 uniform arrays with constant indices. Queries, other texture uses, mutable/ambiguous names and dynamic indices retain the full view. Read LOD from the bytes actually copied into the GPU uniform buffer, including its known zero tail; read clamps from the actual cached sampler descriptor. Keep the original base mip and shader arguments, reducing only the upper view extent. No texture replacement/copy, draw skip or guest-state write is introduced.
+
+**Validation:** Old JS reproduces the actual same-scope error in a minimal 3D mip-generation regression; the existing 21 tests pass on the independently compiled O1 wasm. New regression reads **[64,128,96]** for LOD 0, 1 and 0.5 into separate writable mips, even after guest UBO mutation and subsequent sampler-state changes. Six unknown/query cases remain unresolved conservatively. All **23 browser gates/regressions pass (8.8 s)**. Logs: `/tmp/nxweb-20261129-lod-{red,green,gates}.log`. The actual cached PS's LOD source is independently recognized (`/tmp/nxweb-20261129-lod-analysis-local.log`).
+
+**Actual default run:** `-lod-o1` fails early at 126.116 s: natural stage 6/task 6, 3053 draws, 77/77 writes, zero upload/unreflected/write failures. Uploaded LOD is 360 with sampler clamps 0..32, so full six-mip views are correctly retained; the real overlap remains unresolved. Also exposes a 3D-to-2D canvas blit and RGBA16F volume image-stride error. No title acceptance. Evidence: `/tmp/nxweb-20261129-c3-default-lod-o1.{log,json,png,progress.jsonl,trace.log}`.
+**Next goal:** Check actual uploaded LODs/clamps, natural task completion and zero GPU/write failures in the real run; preserve unsupported BC4 attachment accounting.
+
 ## Runtime — Isolate command-buffer state throughout its lifetime
 
 **Date:** 2026-11-29

@@ -13,6 +13,7 @@
 
 import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
+import { explicitTextureLods, sampledMipLimit } from './gpu-texture-lod.js';
 import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString, convertRow } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
@@ -83,6 +84,9 @@ export class NvnReplayer {
     this.samplerCmp = null;
     this.texCache = new Map();         /* handle:guest -> { tex, view } | { fail } */
     this.smpCache = new Map();         /* sampler id -> GPUSampler */
+    this.samplerDescriptors = new WeakMap();
+    this.uniformSnapshots = new WeakMap();
+    this.uniformSources = new WeakMap();
     this.store = new Map();            /* guest storage -> { tex, view } (RT and sampled share) */
     this.texUploaded = 0;
     this.texSkipped = 0;
@@ -119,7 +123,7 @@ export class NvnReplayer {
     return host < m.HEAPU8.length ? host : -1;
   }
 
-  guestBuffer(device, guest, len, usage, minSize = 0) {
+  guestBuffer(device, guest, len, usage, minSize = 0, capture = null) {
     const m = this.getModule();
     const host = this.hostOffset(guest);
     if (host < 0) return null;
@@ -128,7 +132,10 @@ export class NvnReplayer {
     if (!len) return null;
     const size = Math.max(4, align4(len), minSize);
     const buf = device.createBuffer({ size, usage, mappedAtCreation: true });
-    new Uint8Array(buf.getMappedRange()).set(heap.subarray(host, host + len));
+    const mapped = new Uint8Array(buf.getMappedRange());
+    mapped.set(heap.subarray(host, host + len));
+    if (capture) capture(buf, mapped.slice(0,len), {guest,host,
+      physical:host-(Number(m._nx_nvn_mem_addr())>>>0),length:len});
     buf.unmap();
     return buf;
   }
@@ -199,7 +206,7 @@ export class NvnReplayer {
     return null;
   }
 
-  textureFor(device, handle, serial, dimension) {
+  textureFor(device, handle, serial, dimension, mipLimit = null) {
     const desc = this.textureDesc(handle, serial);
     if (!desc) { this.texSkipped++; return null; }
     const fb = formatBinding(desc.format);
@@ -213,7 +220,7 @@ export class NvnReplayer {
     }
     const key = this.storageKey(desc, fb.wgsl);
     const hit = this.store.get(key);
-    if (hit) return this.sampledView(hit, desc, dimension);
+    if (hit) return this.sampledView(hit, desc, dimension, mipLimit);
     const layout = texLayout(desc);
     const decoded = decodeTexture(desc, layout, this.getModule().HEAPU8, desc.host);
     if (!decoded) {
@@ -248,7 +255,7 @@ export class NvnReplayer {
         this.push('nvn-replay: first texture ' + decoded.width + 'x' + decoded.height +
                   ' ' + decoded.format + ' (' + desc.width + 'x' + desc.height +
                   ' fmt 0x' + desc.format.toString(16) + ')');
-      return this.sampledView(entry, desc, dimension);
+      return this.sampledView(entry, desc, dimension, mipLimit);
     } catch (e) {
       this.texSkipped++;
       if (this.texSkipped === 1)
@@ -257,7 +264,7 @@ export class NvnReplayer {
     }
   }
 
-  sampledView(entry, desc, requestedDimension) {
+  sampledView(entry, desc, requestedDimension, mipLimit = null) {
     const v = desc.view || {};
     const extent = textureExtent({ ...desc, target: v.target ?? desc.target });
     const native = extent ? extent.viewDimension : entry.tex.dimension;
@@ -277,6 +284,8 @@ export class NvnReplayer {
     const baseMipLevel = v.baseLevel || 0;
     const descriptor = { dimension, baseMipLevel,
       mipLevelCount: v.levels || entry.tex.mipLevelCount - baseMipLevel };
+    if (Number.isInteger(mipLimit) && mipLimit > 0)
+      descriptor.mipLevelCount = Math.min(descriptor.mipLevelCount,mipLimit);
     if (dimension !== '3d' && dimension !== '1d') {
       descriptor.baseArrayLayer = v.minLayer || 0;
       descriptor.arrayLayerCount = dimension === '2d' ? 1 : dimension === 'cube' ? 6 :
@@ -287,7 +296,8 @@ export class NvnReplayer {
     const key = JSON.stringify(descriptor);
     if (!entry.sampledViews) entry.sampledViews = new Map();
     if (!entry.sampledViews.has(key)) {
-      entry.sampledViews.set(key, { ...entry, view: entry.tex.createView(descriptor), viewDimension: dimension });
+      entry.sampledViews.set(key, { ...entry, view: entry.tex.createView(descriptor), viewDimension: dimension,
+        sampledRange: {baseMipLevel,mipLevelCount:descriptor.mipLevelCount} });
       if (dimension !== native) this.textureViewFits++;
       if (entry.sampledViews.size > 64) entry.sampledViews.delete(entry.sampledViews.keys().next().value);
     }
@@ -823,11 +833,16 @@ export class NvnReplayer {
                   'not-equal', 'greater-equal', 'always'][st.cmpfn & 15] || 'less';
       desc.compare = fn;
     }
+    let actualDescriptor = desc;
     try {
       s = device.createSampler(desc);
     } catch (e) {
-      s = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+      actualDescriptor = { magFilter: 'linear', minFilter: 'linear' };
+      s = device.createSampler(actualDescriptor);
     }
+    this.samplerDescriptors.set(s,{min:actualDescriptor.lodMinClamp ?? 0,
+      max:actualDescriptor.lodMaxClamp ?? 32,aniso:actualDescriptor.maxAnisotropy ?? 1,
+      compare:actualDescriptor.compare});
     this.smpCache.set(key, s);
     return s;
   }
@@ -855,6 +870,7 @@ export class NvnReplayer {
     const out = [];
     const add = (bindings, key, stage, shift) => {
       const entry = man && man.shaders && man.shaders[key];
+      const code = this.compiled?.get(key)?.code || '';
       const byNew = new Map(((entry && entry.resources) || []).map((r) => [r.binding, r]));
       const samplerOld = new Map();
       for (const [oldTex, newSamp] of Object.entries((entry && entry.samplers) || {}))
@@ -866,6 +882,7 @@ export class NvnReplayer {
           old = samplerOld.get(b);
         out.push({ binding: b + shift, space: info.space, stage,
                    wgslType: info.wgslType, name: info.name,
+                   lodSources: info.space === 'texture' ? explicitTextureLods(code,info.name,info.wgslType) : null,
                    supportLayout: info.name === 'support_buffer'
                      ? supportBufferLayout(this.compiled?.get(key)?.code || '', info.wgslType) : null,
                    cbufSlot: resource && resource.cbuf_slot,
@@ -879,6 +896,39 @@ export class NvnReplayer {
     add(pipe.psBindings, pipe.ps, 1, pipe.shift);
     pipe.plan = out;
     return out;
+  }
+
+  explicitMipLimit(device,pipe,pkt,b,desc,cache) {
+    if (!b.lodSources?.length || !desc) return null;
+    const plan=this.planFor(pipe),values=[];
+    for (const source of b.lodSources) {
+      let value=source.value, uniformSource;
+      if (source.kind === 'uniform') {
+        const uniform=plan.find((u)=>u.stage===b.stage && u.space==='uniform' && u.name===source.name);
+        const slot=uniform?.cbufSlot;
+        if (!Number.isInteger(slot)||slot<3||slot>16) return null;
+        const bound=pkt.ub.find((u)=>u.stage===b.stage && u.idx===slot-3);
+        if (!bound?.addr || source.offset+4>65536) return null;
+        const want=Math.min(Math.max(16,bound.size||16),65536);
+        const buffer=cache.get('u:'+bound.addr+':'+want);
+        const raw=buffer && this.uniformSnapshots.get(buffer);
+        if (!raw) return null;
+        uniformSource=this.uniformSources.get(buffer);
+        // Read the bytes actually uploaded, including the known zero tail;
+        // guest memory may already have changed or the buffer may be cached.
+        const bytes=new Uint8Array(4);bytes.set(raw.subarray(source.offset,source.offset+4));
+        value=new DataView(bytes.buffer).getFloat32(0,true);
+      }
+      const binding=plan.find((s)=>s.stage===b.stage && s.space==='sampler' && s.name===source.sampler);
+      if (!binding) return null;
+      const sampler=this.samplerFor(device,pipe,pkt,binding);
+      const state=this.samplerDescriptors.get(sampler);
+      if (!state || state.aniso>1 || state.compare) return null;
+      values.push({value,min:state.min,max:state.max,source,uniformSource});
+    }
+    const levels=desc.view?.levels || Math.max(1,desc.levels||1)-(desc.view?.baseLevel||0);
+    const count=sampledMipLimit(values,levels);
+    return count ? {count,values} : null;
   }
 
   dummyTexture(device, space) {
@@ -926,10 +976,11 @@ export class NvnReplayer {
   bindGroup(device, pipe, pkt, cache) {
     const gpu = this.getGpu();
     const entries = [];
-    const attachments = this.feedbackDiagnostics.length < 8
-      ? [...(pkt.rtsnap || []), pkt.depthsnap].filter(Boolean)
-          .map((serial) => ({ serial, desc: this.textureDesc(0, serial) })).filter((a) => a.desc) : [];
-    for (const b of this.planFor(pipe)) {
+    const attachments = [...(pkt.rtsnap || []), pkt.depthsnap].filter(Boolean)
+      .map((serial) => ({ serial, desc: this.textureDesc(0, serial) })).filter((a) => a.desc);
+    const plan = this.planFor(pipe);
+    // Uniform snapshots must be ready before resolving any dependent LOD.
+    for (const b of [...plan.filter((b)=>b.space==='uniform'),...plan.filter((b)=>b.space!=='uniform')]) {
       if (b.space === 'uniform') {
         if (b.supportLayout) {
           this.uniforms.support++;
@@ -964,7 +1015,10 @@ export class NvnReplayer {
         let buf = cache.get(key);
         if (!buf && guest) {
           buf = this.guestBuffer(device, guest, want,
-                                 GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 65536);
+                                 GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, 65536,
+                                 (buffer,raw,origin)=>{
+                                   this.uniformSnapshots.set(buffer,raw);this.uniformSources.set(buffer,origin);
+                                 });
         }
         if (!buf) {
           if (guest) this.uniforms.uploadFailed++;
@@ -974,6 +1028,7 @@ export class NvnReplayer {
           buf = device.createBuffer({ size: 65536, usage: GPUBufferUsage.UNIFORM,
                                       mappedAtCreation: true });
           buf.unmap();
+          this.uniformSnapshots.set(buf,new Uint8Array(0));
         }
         cache.set(key, buf);
         entries.push({ binding: b.binding, resource: { buffer: buf } });
@@ -992,17 +1047,19 @@ export class NvnReplayer {
           const expected = /cube_array/.test(b.wgslType) ? 'cube-array' : /cube/.test(b.wgslType) ? 'cube' :
                            /3d/.test(b.wgslType) ? '3d' : /2d_array/.test(b.wgslType) ? '2d-array' :
                            /1d/.test(b.wgslType) ? '1d' : '2d';
-          const t = this.textureFor(device, bound.handle, bound.serial, expected);
+          const aliases = desc && attachments.filter((a) => a.desc.guest === desc.guest);
+          const lod = aliases?.length ? this.explicitMipLimit(device,pipe,pkt,b,desc,cache) : null;
+          const t = this.textureFor(device, bound.handle, bound.serial, expected,lod?.count);
           const extent = desc && textureExtent({ ...desc, target: desc.view?.target ?? desc.target });
           const actual = t?.viewDimension || extent?.viewDimension;
-          const aliases = desc && attachments.filter((a) => a.desc.guest === desc.guest);
           if (aliases?.length && this.feedbackDiagnostics.length < 8) {
-            const id = pipe.vs + ':' + pipe.ps + ':' + b.binding + ':' + desc.guest;
+            const id = pipe.vs + ':' + pipe.ps + ':' + b.binding + ':' + desc.guest + ':' +
+              (lod?.count || 'full') + ':' + aliases.map((a)=>a.desc.view?.baseLevel||0).join(',');
             if (!this.feedbackDiagnostics.some((x) => x.id === id)) {
               const code = this.compiled?.get(b.stage ? pipe.ps : pipe.vs)?.code || '';
               const references = b.name ? (code.match(new RegExp('\\b' + b.name + '\\b', 'g')) || []).length : null;
               const note = { id, program: pkt.prog, frame: pkt.frame, binding: b, references,
-                bound, read: desc, attachments: aliases };
+                bound, read: desc, attachments: aliases, explicitLod:lod, sampledRange:t?.sampledRange };
               this.feedbackDiagnostics.push(note);
               this.push('[tex-feedback] ' + JSON.stringify(note));
             }
@@ -1078,6 +1135,8 @@ export class NvnReplayer {
       const cache = new Map();
       const enc = device.createCommandEncoder();
       let lastTarget = null;
+      const presentModule = this.getModule();
+      const explicitPresent = typeof presentModule?._nx_nvn_present_storage_lo === 'function';
 
       /* Group by guest frame, then by render-target set inside the frame. */
       const byFrame = new Map();
@@ -1158,16 +1217,16 @@ export class NvnReplayer {
           pass.end();
           frameTarget = t0;
         }
-        if (frameTarget) {
+        if (frameTarget && !explicitPresent && frameTarget.tex.dimension !== '3d') {
           this.blitToCanvas(device, enc, gpu, frameTarget);
           lastTarget = frameTarget;
         }
         this.frames++;
       }
 
-      /* Prefer the texture the guest actually presented over the last
-         render-target group seen in this batch (the latter can be a black
-         post-process/UI overlay while the title lives in an earlier target). */
+      /* Present exactly the window image. Offscreen volume/LUT passes are
+         still encoded above, but must never be sent to the 2D canvas blitter.
+         The window snapshot also resolves images not previously used as RTs. */
       {
         const mod = this.getModule();
         if (mod && typeof mod._nx_nvn_present_storage_lo === 'function') {
@@ -1176,7 +1235,12 @@ export class NvnReplayer {
             ? mod._nx_nvn_present_storage_hi() >>> 0 : 0;
           const g = lo + hi * 4294967296;
           if (g) {
-            const e = this.presentedEntry(g);
+            const serial = typeof mod._nx_nvn_present_snapshot === 'function'
+              ? mod._nx_nvn_present_snapshot() >>> 0 : 0;
+            const desc = serial ? this.textureDesc(0, serial) : null;
+            const e = serial
+              ? (desc && desc.guest === g ? this.textureFor(device, 0, serial, '2d') : null)
+              : this.presentedEntry(g);
             if (e && e.view) {
               this.blitToCanvas(device, enc, gpu, e);
               lastTarget = e;

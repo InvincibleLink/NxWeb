@@ -121,6 +121,7 @@ static uint32_t tex_snap_intern(uint32_t id);        /* defined with the exports
 static uint32_t tex_snap_intern_ptr(uint64_t tp);    /* texture object pointer */
 static uint32_t tex_snap_intern_view(Ctx *c, uint64_t tp, uint64_t view);
 static int tex_snap_read(uint32_t serial, uint32_t *words);
+static int tex_guest_addr(uint64_t guest, size_t n, uint64_t *out);
 
 /* Sampler pool state. Combined texture handles carry the sampler id in bits
    20..31, and separate sampler handles are id<<20, so a draw only ever names
@@ -354,6 +355,7 @@ typedef struct {
 } NvnDrawPacket;
 static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
 static volatile uint32_t g_draw_seq;
+static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence);
 
 static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
                              uint32_t itype, uint32_t count, uint32_t instances,
@@ -383,6 +385,7 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   memcpy(d->sc, s->sc, sizeof d->sc);
   d->color_state = s->color_state;
   d->blend_state = s->blend_state;
+  nvn_log_draw_inputs(d, slot + 1);
   __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
 }
 /* The guest's latest clear colour and the swapchain cursor. The queue executes
@@ -392,6 +395,7 @@ static float g_last_clear[4];
 /* Swapchain texture the guest last presented (see the Present handler); the
    replay blits this texture instead of guessing from the last draw group. */
 static uint64_t g_present_storage;
+static uint32_t g_present_snapshot;
 static uint32_t g_present_w, g_present_h;
 static uint64_t g_last_clear_mask;
 static int g_have_clear;
@@ -412,6 +416,33 @@ typedef struct {
 static NvnShaderKey g_shader_keys[NVN_SHADER_KEYS];
 static volatile uint32_t g_shader_key_count;
 static uint32_t g_shader_key_seq;
+
+/* Bounded API-level evidence: compare draw-time bytes and program keys with
+   what the asynchronous replay later uploads. This never changes guest data. */
+static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence) {
+  uint32_t target[24];
+  static unsigned count;
+  if (count >= 64 || !tex_snap_read(d->rtsnap[0], target) ||
+      target[5] != 2 || target[9] < 2 || target[15] == 0) return;
+  count++;
+  uint64_t guest = d->ub_addr[1][0], physical = 0;
+  float lod = 0;
+  int valid = d->ub_size[1][0] >= 244 && tex_guest_addr(guest, 244, &physical);
+  if (valid) memcpy(&lod, nx_mem + physical + 240, 4);
+  char keys[2][65] = {{0}, {0}};
+  unsigned seen = 0, total = __atomic_load_n(&g_shader_key_count, __ATOMIC_ACQUIRE);
+  for (unsigned back = 0; back < total && back < NVN_SHADER_KEYS && seen != 3; back++) {
+    const NvnShaderKey *e = &g_shader_keys[(total - 1 - back) % NVN_SHADER_KEYS];
+    if (!__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) || e->prog != d->prog || e->stage > 1 || (seen & (1u << e->stage))) continue;
+    for (unsigned j = 0; j < 32; j++) snprintf(keys[e->stage] + j * 2, 3, "%02x", e->key[j]);
+    seen |= 1u << e->stage;
+  }
+  fprintf(stderr, "[draw-input] sequence_u32=%u cb_va=%#llx program_va=%#llx uniform_va=%#llx uniform_phys=%#llx bytes_u64=%llu lod_valid=%d lod_f32=%g target_mip_u32=%u vs=%s ps=%s tid=%u\n",
+          sequence, (unsigned long long)d->cb, (unsigned long long)d->prog,
+          (unsigned long long)guest, (unsigned long long)physical,
+          (unsigned long long)d->ub_size[1][0], valid, (double)lod, target[15],
+          keys[0], keys[1], nx_host_tid());
+}
 
 /* sha256(control[:key_len] || code[:code_len]) — the name the translator's
    prebuilt output carries (games/totk/.../nvn_mtl.m shader_key_of). */
@@ -749,6 +780,7 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     NvnWinState *window = win_state(c, guest);
     uint32_t words[24];
     if (window && idx < window->builder.count && tex_snap_read(window->snapshot[idx], words)) {
+      g_present_snapshot = window->snapshot[idx];
       g_present_storage = words[0] | (uint64_t)words[1] << 32;
       g_present_w = words[6]; g_present_h = words[7];
       static unsigned pn;
@@ -758,6 +790,7 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
                 window->snapshot[idx], (unsigned long long)g_present_storage, g_present_w, g_present_h);
     } else {
       g_present_storage = 0; g_present_w = g_present_h = 0;
+      g_present_snapshot = 0;
       static unsigned invalid;
       if (invalid++ < 8)
         fprintf(stderr, "[pres] invalid window_va=%#llx index=%u lr=%#llx\n",
@@ -1881,6 +1914,7 @@ __attribute__((used)) uint32_t nx_nvn_window_w(void) { return 1280; }
 __attribute__((used)) uint32_t nx_nvn_window_h(void) { return 720; }
 __attribute__((used)) uint32_t nx_nvn_present_storage_lo(void) { return (uint32_t)g_present_storage; }
 __attribute__((used)) uint32_t nx_nvn_present_storage_hi(void) { return (uint32_t)(g_present_storage >> 32); }
+__attribute__((used)) uint32_t nx_nvn_present_snapshot(void) { return g_present_snapshot; }
 __attribute__((used)) uint32_t nx_nvn_present_w(void) { return g_present_w; }
 __attribute__((used)) uint32_t nx_nvn_present_h(void) { return g_present_h; }
 

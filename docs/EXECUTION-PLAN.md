@@ -3,6 +3,22 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（命令缓冲区隔离与3D资源）
+
+- [x] 原生真实dispatcher夹具在旧代码复现第65个command buffer串用CB0状态，Finalize未实现。改为按对象分配的加锁hash表，Initialize清空旧状态、Finalize释放；1024对象/4线程/复用回归与既有原生回归 **5 tests passed (9.212s)**，ASan/UBSan无错误。真实LOD360是否由此造成尚待验证。
+- [x] GPU最小夹具复现3D离屏目标被fallback blitter当成2D采样；真实present必须使用窗口descriptor serial，不能以最后离屏目标代替。日志 `/tmp/nxweb-20261129-volume-present-red.log`。
+- [x] 窗口present导出descriptor serial并按该快照上传/复用真实图像；有真实present接口时不再blit最后离屏目标，3D→2D错误由GPU像素回归复现并解除（绿色窗口/蓝色LUT独立）。volume rowsPerImage改为单slice行数，mip解码边界改为layer终点，RGBA8/RGBA16F三mip末slice像素通过。
+- [x] 当前-O1重链接成功（0/136重编），5项原生ASan/UBSan及全套 **25 browser tests passed (8.9 s)**。证据 `/tmp/nxweb-20261129-cb-volume-{build,native,gates}.log`；修复前复现日志 `/tmp/nxweb-20261129-volume-{present,stride}-red.log`。
+- [~] 默认240 s严格`-cb-volume`已启动，exp=0，每10 s记录progress/trace，包含draw-time UBO/VS/PS身份；结果待验证，不勾标题验收。
+
+## 继续执行 — 2026-11-29（采样LOD范围）
+
+- [x] 默认任务自然完成证据已提交`cd9739a`，stage4→6/task6，真实writer 0x2c4afb0，实验回写计数0；当前第一阻塞是R8 32³采样view覆盖写入mip1。
+- [x] 新实际GPU回归在旧JS复现相同read/write同scope错误；同期-O1 wasm的既有21门禁通过（`/tmp/nxweb-20261129-lod-red.log`）。
+- [x] 加入保守显式LOD分析：只识别literal或canonical vec4-f32 UBO常量索引，immutable let链；其他操作、纹理查询、歧义/动态索引保留原view。取**实际上传UBO前缀快照**及**已创建sampler的clamp**，只限制最大mip，原base不变；不改shader/UBO/LOD、不复制texture或跳过draw。
+- [x] 新GPU像素回归通过：同3D存储LOD0→mip1、LOD1→mip2、LOD0.5→mip2读回 **[64,128,96]**，view范围[0,1]/[0,2]/[0,2]，包括上传后guest内存变化、sampler状态再次查询变化的保护；未知数据流6种负例保留原view。当前全门禁 **23 passed (8.8s)**（`/tmp/nxweb-20261129-lod-gates.log`）。
+- [~] 默认严格`-lod-o1` **失败**，126.116 s提前结束；自然stage6/task6、3053 draws、77/77 writes，无upload/unreflected/写入错误。实际上传LOD为360、sampler clamp0..32，保守分析正确保留6级，**未解除真实feedback**；另有3D→2D blitter及RGBA16F volume image-stride错误。证据 `/tmp/nxweb-20261129-c3-default-lod-o1.{log,json,png,progress.jsonl,trace.log}`。
+
 ## 继续执行 — 2026-11-29（命令缓冲区对象隔离）
 
 - [x] 真实NVN dispatcher夹具在旧源码复现第65个command buffer串用CB0，Finalize未实现；日志 `/tmp/nxweb-20261129-cb-state-red.log`。

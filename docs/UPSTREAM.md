@@ -62,6 +62,18 @@ conversion. The one-row 2D-array representation of NVN target 3 follows
 as in `nvn_tex.c::shape`. Local write-ring v2 stores an immutable descriptor
 serial in the former padding word and publishes each complete slot by sequence.
 
+## Explicit LOD sampling views (2026-11-29)
+
+The bounded local analysis in `gpu-texture-lod.js` follows WGSL's
+[`textureSampleLevel`](https://www.w3.org/TR/WGSL/#texturesamplelevel) and
+WebGPU's [sampler LOD clamps](https://www.w3.org/TR/webgpu/#dom-gpusamplerdescriptor-lodminclamp).
+It preserves the original base mip and shader LOD, including fractional
+interpolation. Only fully accounted explicit samples with known literal or
+canonical uploaded-uniform inputs can reduce the maximum view mip. Texture
+queries or unrecognized data flow retain their original views. Sampler metadata
+and copied UBO prefixes describe the actual host resources, so later guest
+memory/state changes cannot change the analysis of an already uploaded buffer.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |

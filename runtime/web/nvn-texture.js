@@ -282,8 +282,9 @@ export function deswizzleLevel(desc, layout, level, layer, heap, hostBase, dst, 
     return true;
   }
   const base = hostBase + layer * layout.layerSize + g.base;
-  if (base < 0 || base + layout.layerSize > heap.length) return false;
-  const src = heap.subarray(base, Math.min(base + layout.layerSize, heap.length));
+  const end = hostBase + (layer + 1) * layout.layerSize;
+  if (base < 0 || base >= end || end > heap.length) return false;
+  const src = heap.subarray(base, end);
   for (let z = 0; z < g.slices; z++) {
     for (let y = 0; y < g.rows; y++) {
       const row = (z * g.rows + y) * pitch;
@@ -479,7 +480,7 @@ export function decodeTexture(desc, layout, heap, hostBase) {
       planes.push(conv);
     }
     outLevels.push({ width: g.w, height: g.h, depth: g.slices,
-                     rows: rowsPerPlane, rowBytes: outRow,
+                     rows: g.rows, rowBytes: outRow,
                      bytesPerRow: outRow, planes });
   }
   return {
