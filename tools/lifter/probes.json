@@ -110,6 +110,69 @@
         "(unsigned)nx_host_tid()"
       ],
       "limit": 160
+    },
+    {
+      "va": "0x0256962c",
+      "fmt": "[calc-node] init head_va=%#llx next_va=%#llx prev_va=%#llx lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[9])",
+        "(unsigned long long)(nx_ld64(c,c->x[9]))",
+        "(unsigned long long)(nx_ld64(c,c->x[9]+8))",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 24
+    },
+    {
+      "va": "0x02573f40",
+      "fmt": "[calc-node] allocated node_va=%#llx manager_va=%#llx owner_va=%#llx heap_va=%#llx lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[0])",
+        "(unsigned long long)(c->x[19])",
+        "(unsigned long long)(c->x[20])",
+        "(unsigned long long)(nx_ld64(c,c->x[19]+16))",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 40
+    },
+    {
+      "va": "0x02573fc8",
+      "fmt": "[calc-node] no-heap manager_va=%#llx owner_va=%#llx tls_heap_cell_va=%#llx lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[19])",
+        "(unsigned long long)(c->x[20])",
+        "(unsigned long long)(c->x[8])",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 24
+    },
+    {
+      "va": "0x02573f90",
+      "fmt": "[calc-node] insert head_va=%#llx node_va=%#llx old_first_va=%#llx node_offset_i64=%lld lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[11])",
+        "(unsigned long long)(c->x[8])",
+        "(unsigned long long)(c->x[9])",
+        "(long long)(c->x[10])",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 40
+    },
+    {
+      "va": "0x02852700",
+      "fmt": "[calc-node] iterate-null base_va=%#llx head_va=%#llx tail_va=%#llx lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[20])",
+        "(unsigned long long)(c->x[8])",
+        "(unsigned long long)(c->x[9])",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 8,
+      "if": "c->x[9] == 0"
     }
   ]
 }

@@ -3,6 +3,14 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-30（calc链表空节点）
+
+- [x] 新轮已确定NULL来源：目标sentinel先自链；producer tid575随后 **11次走no-heap分支**，TLS已返回有效线程对象，但其current-heap cell runtime VA0xb9a37a10为0；0次allocated分支。11次插入node=0，第一次old_first为原sentinel，之后为0；随后calc worker tid7进入iterate-null。不是0x68字节节点分配失败，缺口位于当前heap的选择/生命周期，尚不能据此改TLS语义或提供兜底heap。完整244.211 s，stage11/task6、24728 replay draws、GPU0、77/77 writes，fmt49=63/fmt2a=105；后台子集PASS仍不计标题验收。证据 `/tmp/nxweb-20261130-c3-default-calc-node.{log,json,png,progress.jsonl,trace.log}`。
+
+- [x] `-thread-snapshot`完整242.254 s：stage11/task6，25105 replay draws，GPU0、77/77 writes；实际v1快照可用。两次独立近似快照均为worker tid7 runtime PC0x2566684，LR0x2852720、x0=x20=0，sentinel x24=0xb1259de8，x22(offset)=0；sentinel两个链接均0、count11。主线程与另一worker等待calc完成事件，数据符合空节点遍历不收敛，而非guest task6未完成。证据 `/tmp/nxweb-20261130-c3-default-thread-snapshot.{log,json,png,progress.jsonl,trace.log}`。
+- [x] 静态确认0x2569624/28初始化sentinel自链；0x2573f40取得0x68字节节点的分配结果，另有0x2573fc8缺少当前heap时直接产生NULL，随后0x2573f90/94无条件插入并加count。**尚未证明实际走哪条NULL来源**，不能改head/跳过节点来绕过。
+- [~] 在正式probes.json新增5个有界只读点（init24、allocated40、no-heap24、insert40、iterate-null8），完整relift/-O1构建进行中（revision b0d307db9b00cb9a，三模块136/136按-O1重编和重链接exit0，5点注入已静态核验；全门禁34/34 passed (10.5 s)，日志`/tmp/nxweb-20261130-calc-node-{build,gates}.log`；默认240 s `-calc-node`已串行启动，10 s间隔落盘新节点探针）；保留此前8001fbaecf905caa缓存。新轮70 s已确认目标sentinel runtime VA0xb1259de8最初两链接均指向自己（tid36）；尚待实际节点producer证据，继续区分heap缺失、分配失败和后续覆盖，再修对应runtime语义。
+
 ## 继续执行 — 2026-11-30（stage11后段等待）
 
 - [x] 数组层范围修复里程碑已提交`b928e5e`，原有10文件527+/54-未提交诊断完整保留。

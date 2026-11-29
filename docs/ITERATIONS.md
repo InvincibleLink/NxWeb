@@ -5,6 +5,15 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime investigation — Null nodes in the calc-entry list
+
+**Date:** 2026-11-30
+**Verified:** Snapshot-enabled default run completes 242.254 s with natural stage 11/task 6, 25105 replay draws, 77/77 writes and zero GPU errors. Two separate approximate samples show the active calc worker at runtime PC 0x2566684/LR 0x2852720 with x0=x20=0, node offset x22=0 and sentinel x24=0xb1259de8. The sentinel has both links zero but count 11. Main and another calc worker wait for completion. This supports a null-node traversal that never reaches its sentinel, independently of the finished load task.
+**Static evidence:** 0x2569624/28 initialize self-links. The node producer either receives a 0x68-byte allocation result at 0x2573f40 or explicitly produces NULL at 0x2573fc8 when no heap is selected; 0x2573f90/94 then insert without checking it. Actual null provenance is not yet proven. No list repair, forced task completion or node skipping is introduced.
+**New actual evidence:** The initialized sentinel starts with self-links. Producer tid 575 takes the explicit no-heap branch 11 times (selected TLS thread heap cell 0xb9a37a10 is zero), inserts NULL 11 times, and never enters the allocation-result branch. The first insertion replaces the sentinel self-link; later ones retain zero links. Calc worker tid 7 then enters the null traversal. This proves a missing selected heap, not an allocator failure for the 0x68-byte node. Correct heap-selection/lifetime semantics remain to be identified; no fallback heap is fabricated. The full run completes 244.211 s, stage 11/task 6, 24728 replay draws, GPU errors zero, 77/77 writes, fmt49=63/fmt2a=105. The backend subset passes while title acceptance stays open. Evidence: `/tmp/nxweb-20261130-c3-default-calc-node.{log,json,png,progress.jsonl,trace.log}`.
+**In progress:** Five bounded read-only lifter probes cover initialization, allocation, missing heap, insertion and null traversal. Full three-module relift/O1 build succeeds with 136/136 compilations, revision b0d307db9b00cb9a/compiler 63bb5ca186165810, preserving prior caches. All 34 browser gates pass (10.5 s), `/tmp/nxweb-20261130-calc-node-gates.log`. The completed strict default run distinguishes missing current heap from allocator failure. Next: trace the producer thread heap selection/lifetime before changing runtime semantics.
+**Evidence:** `/tmp/nxweb-20261130-c3-default-thread-snapshot.{log,json,png,progress.jsonl,trace.log}`, `/tmp/nxweb-20261130-calc-node-build.log`.
+
 ## Diagnostics — Capture late scene waits without guest intervention
 
 **Date:** 2026-11-30

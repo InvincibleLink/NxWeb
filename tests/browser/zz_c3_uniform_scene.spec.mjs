@@ -45,7 +45,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
           if (watchdog && mapUnit) break;
         }
         const trace=logs.slice(Math.min(cursor,logs.length)).filter((line)=>
-          /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
+          /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|calc-node|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
         return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
           writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
       },logCursor).then(async({trace,logCursor:next,...r}) => {
