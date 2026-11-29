@@ -3,12 +3,20 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（数组反馈取证与norm16能力边界）
+
+- [x] 旧R8 volume/1D维度错误本轮已解除，当前2类根因均为array资源读写scope；追加实际已创建sampler的min/mag/mip/LOD模式快照，以及最多8条失败RT descriptor/view诊断，避免从NVN ID猜参数。
+- [~] `fmt2a`不能仅启用tier1后直接绑定现有filtering布局：本机adapter广告`texture-formats-tier1`，但RGBA16_UNORM仅支持unfilterable-float。旧设备配置回归先失败于feature未启用，尝试原格式接入后真实GPU复现Float/UnfilterableFloat不匹配；已撤回未通过的生产映射，保留fmt2a显式计数，后续需要精确保真且支持过滤的表示方案。
+- [x] 独立capability夹具通过：raw upload读回[255,128,64,255]，同原格式附件clear后读回[64,128,255,255]；filtering布局拒绝由error scope捕获并断言。全套 **28 browser tests passed (9.9 s)**。证据 `/tmp/nxweb-20261129-norm16-{red,mapping-failed,capabilities}.log`、`/tmp/nxweb-20261129-array-diagnostics-gates.log`。
+- [~] 使用同一d20ae96原生wasm启动默认严格`-array-state`，exp=0、10 s进度/30 s停滞检测；只增加有界sampler/RT取证，不声称解除数组反馈或fmt2a。
+
 ## 继续执行 — 2026-11-29（快照锁与日志代理重入）
 
 - [x] `-inline`120..210 s无进展后主动中断（exit130），仅progress/trace，无最终JSON/PNG；不计240 s运行通过。记录时持锁的stdio代理与主worker快照读取存在互等。
 - [x] 新最小回归用日志回调重入真实draw_uniform_read：旧提交b1d9548在3 s超时（`inline-lock-red.log`），新代码在锁内复制diagnostic packet、发布draw并释放锁，再记录日志；回调可读到正确快照。7项ASan/UBSan通过（13.410 s）。
 - [x] -O1重链接成功，0/136重编，**27 browser tests passed (9.4 s)**；证据 `/tmp/nxweb-20261129-inline-lock-{red,native,build,gates}.log`。
-- [~] 默认240 s严格`-inline-lock`已启动，每10 s进度留证；新增可选30 s停滞检测，若watchdog/draw/write均不变，保存JSON/PNG并明确失败。仍待真实LOD及后段GPU验证。
+- [x] `-inline-lock`已验证解锁和UBO根因解除：132.252 s自然stage8/task6，8699 draws，77/77 writes，inlineFailures/unreflected/upload/write错误0；真实LOD依次 **0/1/2/3/4**，源kind=inline、独立version1850/1898/1922/1934/1940。原R8 volume feedback及1D/2D错误未再出现。
+- [~] 整体严格轮仍失败：34条GPU消息、2类根因（1024² R16F数组和512² RGBA8数组同scope读写），rtWhy fmt49=63、fmt2a=23，绑定维度诊断为空。截图仍黑，标题未验收。证据 `/tmp/nxweb-20261129-c3-default-inline-lock.{log,json,png,progress.jsonl,trace.log}`。新增可选30 s停滞检测保留。
 
 ## 继续执行 — 2026-11-29（Inline uniform按draw版本保留）
 

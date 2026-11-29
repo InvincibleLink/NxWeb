@@ -5,12 +5,21 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## GPU — Record array-feedback inputs and normalized-16 limits
+
+**Date:** 2026-11-29
+**Completed:** Record the actual cached host sampler descriptor (NVN min filter, host min/mag/mip filters and LOD clamps) with bounded feedback notes. Failed render targets retain bounded descriptor/view evidence. This supplies the next array-mip/layer investigation without guessing from IDs.
+**Capability result:** The adapter advertises texture-formats-tier1, but RGBA16_UNORM is unfilterable. An attempted production mapping fails with a Float/UnfilterableFloat layout mismatch and is withdrawn. The dedicated capability test verifies raw normalized pixels [255,128,64,255], native attachment pixels [64,128,255,255], and the expected filtering-layout rejection inside an error scope. No production format mapping or reduced-precision fallback is enabled.
+**Validation:** All 28 browser tests pass (9.9 s) on the current d20ae96 native wasm. Logs: `/tmp/nxweb-20261129-norm16-{red,mapping-failed,capabilities}.log`, `/tmp/nxweb-20261129-array-diagnostics-gates.log`.
+**Not completed:** Array feedback, unsupported fmt2a/fmt49 targets and title acceptance. Default `-array-state` is running with sampler/target evidence, 10 s progress and a 30 s optional stall limit.
+**Next goal:** Check actual array sampler/view ranges, then implement a bounded, verified correction for the first remaining conflict.
+
 ## Runtime — Release snapshot locks before proxied logging
 
 **Date:** 2026-11-29
 **Completed:** Preserve a stack copy of the diagnostic draw packet, publish/release the reference lock, then log. Pthread stdio can proxy to the JS worker; its snapshot reader must be able to acquire the lock while servicing that callback. A real-reader reentry regression times out after 3 s on b1d9548 and passes after the fix. The diagnostic scene can optionally stop and record a failure when watchdog/draw/write activity remains unchanged for 30 s.
 **Validation:** Seven native ASan/UBSan tests pass (13.410 s), the current O1 wasm relinks with 0/136 parts rebuilt, and 27 browser tests pass (9.4 s). Logs: `/tmp/nxweb-20261129-inline-lock-{red,native,build,gates}.log`.
-**Not completed:** The original `-inline` run is explicitly interrupted (exit 130): only 10..210 s progress/trace survive, no final JSON/PNG. Its unchanged stage 5/task 6 and draw counts from 120 s do not validate uniform sampling. New default `-inline-lock` is active with optional stall capture; actual per-draw LOD and title acceptance await results.
+**Not completed:** The original `-inline` run is explicitly interrupted (exit 130): only 10..210 s progress/trace survive, no final JSON/PNG. Its unchanged stage 5/task 6 and draw counts from 120 s do not validate uniform sampling. New default `-inline-lock` finishes early with a strict GPU failure at 132.252 s, naturally stage 8/task 6, 8699 draws and 77/77 writes. Inline failures/unreflected/upload/write failures are zero. Actual mip 1..5 reads now retain LOD 0/1/2/3/4 in separate immutable versions (1850/1898/1922/1934/1940). The old R8 volume and 1D/2D errors do not recur. Remaining: 34 GPU messages for R16F/RGBA8 array feedback, unsupported targets fmt49=63 and fmt2a=23; screenshot remains black. Evidence: `/tmp/nxweb-20261129-c3-default-inline-lock.{log,json,png,progress.jsonl,trace.log}`.
 **Next goal:** Verify the repaired default path beyond the previous lock stall, then isolate remaining resource-usage failures.
 
 ## Runtime/GPU — Preserve inline uniform versions for each draw

@@ -74,6 +74,7 @@ export class NvnReplayer {
     this.pipelineErrors = [];
     this.bindingDiagnostics = [];
     this.feedbackDiagnostics = [];
+    this.targetDiagnostics = [];
     this.textureViewFits = 0;
     this.uniforms = { support: 0, bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
     this.uniformNotes = new Set();
@@ -324,7 +325,13 @@ export class NvnReplayer {
 
   targetTexture(device, serial) {
     const why = (k) => { this.rtWhy = this.rtWhy || {}; this.rtWhy[k] = (this.rtWhy[k] || 0) + 1;
-                         this.rtFail = (this.rtFail || 0) + 1; };
+                         this.rtFail = (this.rtFail || 0) + 1;
+      const id=k+':'+desc?.target+':'+desc?.width+':'+desc?.height+':'+desc?.view?.format;
+      if (this.targetDiagnostics.length<8 && !this.targetDiagnostics.some(d=>d.id===id)) {
+        const note={id,reason:k,serial,desc};this.targetDiagnostics.push(note);
+        this.push('[tex-target] '+JSON.stringify(note));
+      }
+    };
     const desc = this.textureDesc(0, serial);
     if (!desc) { why('noDesc'); return null; }
     /* WebGPU only supports sampleCount 4; NVN samples >= 2 map to it. The
@@ -434,7 +441,7 @@ export class NvnReplayer {
     if (hit) return hit;
     try {
       const extent = textureExtent(d), fb = formatBinding(d.format);
-      if (!extent) return null;
+      if (!fb || !extent) return null;
       const tex = device.createTexture({
         size: extent.size, dimension: extent.dimension, format: d.wgsl, mipLevelCount: d.levels,
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
@@ -842,7 +849,9 @@ export class NvnReplayer {
     }
     this.samplerDescriptors.set(s,{min:actualDescriptor.lodMinClamp ?? 0,
       max:actualDescriptor.lodMaxClamp ?? 32,aniso:actualDescriptor.maxAnisotropy ?? 1,
-      compare:actualDescriptor.compare});
+      compare:actualDescriptor.compare,sid,nvnMinFilter:st.minf,
+      minFilter:actualDescriptor.minFilter,magFilter:actualDescriptor.magFilter,
+      mipmapFilter:actualDescriptor.mipmapFilter});
     this.smpCache.set(key, s);
     return s;
   }
@@ -1070,7 +1079,9 @@ export class NvnReplayer {
             if (!this.feedbackDiagnostics.some((x) => x.id === id)) {
               const code = this.compiled?.get(b.stage ? pipe.ps : pipe.vs)?.code || '';
               const references = b.name ? (code.match(new RegExp('\\b' + b.name + '\\b', 'g')) || []).length : null;
-              const note = { id, program: pkt.prog, frame: pkt.frame, binding: b, references,
+              const samplers=plan.filter(s=>s.stage===b.stage && s.space==='sampler').map(s=>
+                ({name:s.name,state:this.samplerDescriptors.get(this.samplerFor(device,pipe,pkt,s))}));
+              const note = { id, program: pkt.prog, frame: pkt.frame, binding: b, references,samplers,
                 bound, read: desc, attachments: aliases, explicitLod:lod, sampledRange:t?.sampledRange };
               this.feedbackDiagnostics.push(note);
               this.push('[tex-feedback] ' + JSON.stringify(note));

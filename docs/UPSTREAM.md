@@ -85,6 +85,15 @@ represents NVN target 0 as height-one 2D because translated shaders sample it
 through 2D declarations; target 3 uses the corresponding one-row 2D array.
 Guest block-linear footprints retain their original 1D layout.
 
+## Normalized 16-bit format capability boundary (2026-11-29)
+
+The [WebGPU format capability table](https://www.w3.org/TR/webgpu/#texture-format-caps)
+lists `rgba16unorm` behind `texture-formats-tier1` with the
+`unfilterable-float` sample type. The local GPU confirms native attachment and
+raw uploads, but rejects the replay's filtering texture binding. No production
+mapping is enabled by the capability fixture; a filterable representation with
+correct normalized rendering semantics remains required for NVN format 0x2a.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |
