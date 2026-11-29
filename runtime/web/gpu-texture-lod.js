@@ -1,5 +1,5 @@
-// Conservative explicit-LOD analysis. Unknown expressions/uses retain the
-// original texture view; this is not a general WGSL evaluator or rewriter.
+// Conservative sampling-range analysis. Unaccounted texture uses retain the
+// original view; this is not a general WGSL evaluator or rewriter.
 function withoutComments(code) {
   let out='', block=0, line=false;
   for(let i=0;i<code.length;i++){
@@ -23,6 +23,21 @@ function argumentsAt(code,start){
     else if(c===','&&depth===0){args.push(code.slice(begin,i).trim());begin=i+1;}
   }
   return null;
+}
+
+// Sampler clamps bound implicit/biased/gradient LODs too. Every texture use
+// must be accounted for: loads, queries and handle aliases retain full views.
+export function sampledTextureSamplers(source,name){
+  if(!/^[A-Za-z_]\w*$/.test(name||''))return null;
+  const code=withoutComments(source),samplers=[];
+  for(const m of code.matchAll(/\btextureSample(?:Level|Bias|Grad)?\s*\(/g)){
+    const args=argumentsAt(code,code.indexOf('(',m.index));
+    if(!args||args[0]!==name)continue;
+    if(!/^[A-Za-z_]\w*$/.test(args[1]||''))return null;
+    samplers.push(args[1]);
+  }
+  const references=(code.match(new RegExp('\\b'+name+'\\b','g'))||[]).length;
+  return samplers.length && references===samplers.length+1 ? [...new Set(samplers)] : null;
 }
 
 export function explicitTextureLods(source,name,type){

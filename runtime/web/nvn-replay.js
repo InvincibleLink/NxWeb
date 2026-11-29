@@ -13,7 +13,7 @@
 
 import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
-import { explicitTextureLods, sampledMipLimit } from './gpu-texture-lod.js';
+import { explicitTextureLods, sampledTextureSamplers, sampledMipLimit } from './gpu-texture-lod.js';
 import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString, convertRow } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
@@ -892,6 +892,7 @@ export class NvnReplayer {
         out.push({ binding: b + shift, space: info.space, stage,
                    wgslType: info.wgslType, name: info.name,
                    lodSources: info.space === 'texture' ? explicitTextureLods(code,info.name,info.wgslType) : null,
+                   sampledSamplers: info.space === 'texture' ? sampledTextureSamplers(code,info.name) : null,
                    supportLayout: info.name === 'support_buffer'
                      ? supportBufferLayout(this.compiled?.get(key)?.code || '', info.wgslType) : null,
                    cbufSlot: resource && resource.cbuf_slot,
@@ -943,6 +944,23 @@ export class NvnReplayer {
     const levels=desc.view?.levels || Math.max(1,desc.levels||1)-(desc.view?.baseLevel||0);
     const count=sampledMipLimit(values,levels);
     return count ? {count,values} : null;
+  }
+
+  textureMipLimit(device,pipe,pkt,b,desc,cache) {
+    const explicit=this.explicitMipLimit(device,pipe,pkt,b,desc,cache);
+    if (explicit) return {...explicit,kind:'explicit'};
+    if (!b.sampledSamplers?.length || !desc) return null;
+    const plan=this.planFor(pipe),bounds=[];
+    for (const name of b.sampledSamplers) {
+      const binding=plan.find(s=>s.stage===b.stage && s.space==='sampler' && s.name===name);
+      if (!binding) return null;
+      const state=this.samplerDescriptors.get(this.samplerFor(device,pipe,pkt,binding));
+      if (!state || state.aniso>1 || state.compare) return null;
+      bounds.push({value:state.max,min:state.min,max:state.max,sampler:name});
+    }
+    const levels=desc.view?.levels || Math.max(1,desc.levels||1)-(desc.view?.baseLevel||0);
+    const count=sampledMipLimit(bounds,levels);
+    return count ? {count,kind:'sampler-clamp',bounds} : null;
   }
 
   dummyTexture(device, space) {
@@ -1069,7 +1087,7 @@ export class NvnReplayer {
                            /3d/.test(b.wgslType) ? '3d' : /2d_array/.test(b.wgslType) ? '2d-array' :
                            /1d/.test(b.wgslType) ? '1d' : '2d';
           const aliases = desc && attachments.filter((a) => a.desc.guest === desc.guest);
-          const lod = aliases?.length ? this.explicitMipLimit(device,pipe,pkt,b,desc,cache) : null;
+          const lod = aliases?.length ? this.textureMipLimit(device,pipe,pkt,b,desc,cache) : null;
           const t = this.textureFor(device, bound.handle, bound.serial, expected,lod?.count);
           const extent = desc && textureExtent({ ...desc, target: desc.view?.target ?? desc.target });
           const actual = t?.viewDimension || extent?.viewDimension;
@@ -1082,7 +1100,7 @@ export class NvnReplayer {
               const samplers=plan.filter(s=>s.stage===b.stage && s.space==='sampler').map(s=>
                 ({name:s.name,state:this.samplerDescriptors.get(this.samplerFor(device,pipe,pkt,s))}));
               const note = { id, program: pkt.prog, frame: pkt.frame, binding: b, references,samplers,
-                bound, read: desc, attachments: aliases, explicitLod:lod, sampledRange:t?.sampledRange };
+                bound, read: desc, attachments: aliases, explicitLod:lod?.kind==='explicit'?lod:null, mipLimit:lod, sampledRange:t?.sampledRange };
               this.feedbackDiagnostics.push(note);
               this.push('[tex-feedback] ' + JSON.stringify(note));
             }

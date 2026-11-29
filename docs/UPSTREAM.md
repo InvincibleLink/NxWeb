@@ -74,6 +74,13 @@ queries or unrecognized data flow retain their original views. Sampler metadata
 and copied UBO prefixes describe the actual host resources, so later guest
 memory/state changes cannot change the analysis of an already uploaded buffer.
 
+Sampler LOD maxima also bound implicit, biased and gradient sampling. The
+sampling-only analysis accounts for every texture reference and uses the actual
+cached sampler descriptor to limit the upper view mip, preserving the original
+base. Texture queries, loads, aliases and unsupported sampler cases keep their
+full views. Evaluated explicit LOD values and sampler upper bounds are reported
+separately; neither path rewrites shader operands.
+
 ## Inline uniform command data and 1D lookup storage (2026-11-29)
 
 The local native backend's `hle_nvn.c::nvnCommandBufferUpdateUniformBuffer`

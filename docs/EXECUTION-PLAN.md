@@ -3,6 +3,14 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-30（隐式采样的sampler mip上界）
+
+- [x] 真实sampler116的clamp2..2已证明1024²数组只读mip2，附件写mip3/layer6。新最小GPU夹具在旧JS复现同类scope冲突；日志 `/tmp/nxweb-20261130-sampler-mips-red.log`。
+- [x] 所有纹理引用均能对应textureSample/Level/Bias/Grad时，根据**实际已创建sampler**的最大LOD推导读view上界；保留原base mip，未知LOD表达式仍受真实clamp约束，load/query/别名保留原view。显式已知LOD继续用更窄的范围，不改LOD、shader或layer。
+- [x] 新GPU回归隐式array采样maxLOD1/0.5均只读mip0..1、写mip2，读回128/96，旧3D fractional回归亦通过；日志 `/tmp/nxweb-20261130-sampler-mips-green.log`。
+- [x] query/load/别名负例保留完整view；同原生f697d88 wasm的全部 **30 browser tests passed (10.3 s)**，日志 `/tmp/nxweb-20261130-sampler-mips-gates.log`。
+- [~] 默认严格`-sampler-mips`已启动（240 s/exp0/10 s进度/30 s停滞检测）；mip0不同layer反馈、BC4 block shadow及norm16仍保留待办。
+
 ## 继续执行 — 2026-11-30（Sampler对象按值复制）
 
 - [x] 原生dispatcher回归复现：builder设为minFilter3、LOD2..3，复制到新地址再Initialize/Register后，旧实现读回默认值；源builder复用进一步证明旁表不代表对象值。日志 `/tmp/nxweb-20261130-sampler-copy-red.log`。

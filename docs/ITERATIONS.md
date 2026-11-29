@@ -5,6 +5,14 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## GPU — Bound implicit sampling views by actual sampler clamps
+
+**Date:** 2026-11-30
+**Completed:** The repaired sampler objects expose the first array conflict precisely: sampler 116 reads only LOD 2, but its view includes mip 3 being written. Account for every texture reference as textureSample/Level/Bias/Grad, then use the actual cached sampler's finite LOD maximum to bound the view when explicit data flow is unknown. Keep the original base mip, shader expressions and layer range. Queries, loads, aliases, comparison and anisotropic cases retain full views; known explicit LODs can still produce tighter bounds. Diagnostics distinguish an upper bound from an evaluated explicit LOD.
+**Validation:** The old JS reproduces the same array scope error. New GPU cases sample integer LOD 1 and fractional LOD 0.5 while writing mip 2; readback is 128/96 with read views mip 0..1. Existing 3D fractional cases and query/load/alias rejection pass. All 30 browser tests pass (10.3 s) on the same f697d88 native wasm. Logs: `/tmp/nxweb-20261130-sampler-mips-{red,green,gates}.log`.
+**Not completed:** Strict default `-sampler-mips` is active. Different-layer feedback at mip 0, BC4 block views, norm16 and title acceptance remain open.
+**Next goal:** Verify removal of the actual R16F mip conflict and identify the next resource range from the real run.
+
 ## Runtime — Preserve copied sampler-builder values in guest storage
 
 **Date:** 2026-11-30
