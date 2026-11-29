@@ -70,6 +70,46 @@
         "(unsigned)nx_host_tid()"
       ],
       "limit": 20
+    },
+    {
+      "va": "0x02776b78",
+      "fmt": "[mu] group resource_va=%#llx index_u32=%u groups_u32=%u items_u32=%u lr=%#llx tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[19]",
+        "(unsigned)c->x[21]",
+        "(unsigned)(c->x[19] && c->x[19]+0x18<=nx_mem_size ? nx_ld32(c,c->x[19]+0x14) : 0xffffffffu)",
+        "(unsigned)(c->x[26] && c->x[26]+8<=nx_mem_size ? nx_ld32(c,c->x[26]+4) : 0xffffffffu)",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 160
+    },
+    {
+      "va": "0x02776ba0",
+      "fmt": "[mu] item resource_va=%#llx group_u32=%u groups_u32=%u remaining_u64=%llu total_u32=%u item_va=%#llx lr=%#llx tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[19]",
+        "(unsigned)c->x[21]",
+        "(unsigned)(c->x[19] && c->x[19]+0x18<=nx_mem_size ? nx_ld32(c,c->x[19]+0x14) : 0xffffffffu)",
+        "(unsigned long long)c->x[27]",
+        "(unsigned)(c->x[26] && c->x[26]+8<=nx_mem_size ? nx_ld32(c,c->x[26]+4) : 0xffffffffu)",
+        "(unsigned long long)c->x[22]",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 200,
+      "if": "c->x[27] <= 2 || (c->x[27] & 255u) == 0 || (c->x[26] && c->x[26]+8<=nx_mem_size && c->x[27] == nx_ld32(c,c->x[26]+4))"
+    },
+    {
+      "va": "0x02776c10",
+      "fmt": "[mu] complete resource_va=%#llx groups_u32=%u lr=%#llx tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[19]",
+        "(unsigned)(c->x[19] && c->x[19]+0x18<=nx_mem_size ? nx_ld32(c,c->x[19]+0x14) : 0xffffffffu)",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 160
     }
   ]
 }

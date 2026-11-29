@@ -5,6 +5,21 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## A17 — Measure bounded MapUnit initialization loops
+
+**Date:** 2026-11-29
+**Goal:** Distinguish active resource initialization from a persistent default loading stall after commits d9351b3 and 7bba823.
+
+**Completed:** The current active path references MapUnit load-start/MainField. Static loops at runtime VA 0x2776b78..0x2776c10 advance group index against resource+0x14, decrement each group's item count and advance 0x20-byte entries; nested 0x27a9d10 decrements a separate count with 0x88-byte records. Added three bounded read-only `[mu]` probes for group, sampled remaining items and completion through the prescribed probes.json workflow. Diagnostic scene runs can now write periodic `.progress.jsonl` snapshots and print live counters, with no guest state changes.
+
+**Validation:** Fresh revision 8001fbaecf905caa builds successfully with 136/136 parts recompiled. Current browser gates/GPU regressions pass 21 tests; the first strict default 300 s session is interrupted: only 30..180 s progress JSONL remains, without final JSON/PNG. The 150 s snapshot reaches the 20-group exit for runtime resource VA 0xb1f4db40 on tid36. This exit does not finish the outer resource loop or guest task. Preserve that boundary and rerun the same build with incremental probe/thread traces as `-mapunit300r2`. Logs: `/tmp/nxweb-20261129-mapunit-{build,gates,scene}.log`.
+
+**Real default result:** `-mapunit300r2` proves natural completion with exp=0 and swb=0: tid36 stores task status 5 at runtime PC **0x2c4aed8**, then status 6 at **0x2c4afb0**, physical task-status address 0xb5101430. Watchdog reaches **stage 6 / task 6**. `[mu]` has 160 group / 200 item records (both capped) and 80 group-exit records (not capped). The strict run still fails early at **233.768 s** with 3350 draws, support 6700, bound 3403, 77/77 writes applied, zero unreflected/upload/write failures. A 32-cubed R8 texture is sampled through all mips while mip 1 is writable, producing one root validation error and one cascade. `renderTarget=63` / BC4 remains recorded. This is not a completed 300 s soak or title acceptance. Evidence: `/tmp/nxweb-20261129-c3-default-mapunit300r2.{log,json,png,progress.jsonl,trace.log}`.
+
+**Not completed:** Title progression and the sampling/attachment view overlap. The actual PS has one explicit-LOD sample from c3 vec4[15].x. Read actual UBO/sampler bounds before restricting views; do not mask a true feedback read. Stack-word scans remain samples, not validated frame-pointer call chains.
+**Next goal:** Complete fresh revision 8001fbaecf905caa, run gates, then observe a bounded later default run with actual item/group progress and strict GPU/write/present checks.
+**Evidence:** `/tmp/nxweb-20261129-mapunit-build.log`; `tools/lifter/probes.json` and `tests/browser/zz_c3_uniform_scene.spec.mjs`.
+
 ## C3 — Freeze deferred texel-write descriptors and publish complete records
 
 **Date:** 2026-11-29

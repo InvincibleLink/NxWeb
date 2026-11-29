@@ -13,6 +13,7 @@ const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
 const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
   'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError'];
+const progressInterval = Number(process.env.NXWEB_SCENE_PROGRESS_INTERVAL_MS) || 0;
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
   .filter(([name]) => !filter || name === filter)
   .map(([name, duration, exp]) => [name, Number(process.env.NXWEB_SCENE_DURATION_MS) || duration, exp])) {
@@ -23,11 +24,46 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     page.on('pageerror', (e) => errors.push(String(e)));
     const stem = `${prefix}-${name}${suffix}`;
     await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}`);
-    await page.waitForFunction(({early,reasons}) => window.__botwDone === true || (early &&
-      ((window.__nxShaders?.replay?.gpuErrors?.count || 0) > 0 ||
-       reasons.some((reason) =>
-         (window.__nxShaders?.replay?.reasons?.[reason] || 0) > 0))), {early:stopOnError,reasons:replayErrors},
-                               { timeout: duration + 60000 });
+    const progress = [];
+    let capturing = false, capture = Promise.resolve(), logCursor = 0;
+    if (progressInterval > 0) {
+      fs.writeFileSync(stem + '.progress.jsonl','');
+      fs.writeFileSync(stem + '.trace.log','');
+    }
+    const timer = progressInterval > 0 ? setInterval(() => {
+      if (capturing) return;
+      capturing = true;
+      capture = page.evaluate((cursor) => {
+        const logs = window.__nxLogs || [], r = window.__nxShaders?.replay || {};
+        let watchdog = '', mapUnit = '';
+        for (let i=logs.length-1;i>=Math.max(0,logs.length-8000);i--) {
+          if (!watchdog && logs[i].includes('[wd] steps=')) watchdog=logs[i];
+          if (!mapUnit && logs[i].includes('[mu]')) mapUnit=logs[i];
+          if (watchdog && mapUnit) break;
+        }
+        const trace=logs.slice(Math.min(cursor,logs.length)).filter((line)=>
+          /\[(?:mu|tg|tx|tx2|bt)\]|\[gt\] thread|\[wd\] steps=/.test(line));
+        return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
+          writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
+      },logCursor).then(({trace,logCursor:next,...r}) => {
+        logCursor=next;
+        if(trace.length)fs.appendFileSync(stem+'.trace.log',trace.join('\n')+'\n');
+        const row={elapsedMs:Date.now()-started,...r};progress.push(row);
+        fs.appendFileSync(stem+'.progress.jsonl',JSON.stringify(row)+'\n');
+        console.log('progress',JSON.stringify(row));
+      }).catch((e) => errors.push('progress snapshot: '+String(e)))
+        .finally(() => {capturing=false;});
+    }, Math.max(1000,progressInterval)) : null;
+    try {
+      await page.waitForFunction(({early,reasons}) => window.__botwDone === true || (early &&
+        ((window.__nxShaders?.replay?.gpuErrors?.count || 0) > 0 ||
+         reasons.some((reason) =>
+           (window.__nxShaders?.replay?.reasons?.[reason] || 0) > 0))), {early:stopOnError,reasons:replayErrors},
+                                 { timeout: duration + 60000 });
+    } finally {
+      if (timer) clearInterval(timer);
+      await capture;
+    }
     const result = await page.evaluate(() => ({ ...(window.__botw ||
       { logs: window.__nxLogs, shaders: window.__nxShaders }), nvnFirstFrame: window.__nxNvn }));
     const logs = (result.logs || []).join('\n');
@@ -41,7 +77,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
       .map((m) => ({ steps: Number(m[1]), stage: Number(m[2]), task: Number(m[3]) }))
       .filter((x, i, list) => !i || x.stage !== list[i - 1].stage || x.task !== list[i - 1].task);
     const summary = { experiment, duration, elapsedMs: Date.now() - started,
-      error: result.error, errors, replay, transitions, presentRows, nvnFirstFrame: result.nvnFirstFrame,
+      error: result.error, errors, replay, transitions, presentRows, progress, nvnFirstFrame: result.nvnFirstFrame,
       exclusiveWrites: logs.split('\n').filter((l) => l.includes('[d8x]')),
       uniformNotes: logs.split('\n').filter((l) => l.includes('nvn-replay: uniform')) };
     fs.writeFileSync(stem + '.json', JSON.stringify(summary, null, 2));

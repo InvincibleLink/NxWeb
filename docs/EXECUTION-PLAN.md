@@ -3,6 +3,19 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（MapUnit初始化进度取证）
+
+- [x] 写入修复里程碑`7bba823`已提交，旧采样活锁与写入越界已分别闭环；默认150 s仍stage4/task3，标题未验收。
+- [x] 静态确认`0x2775070`路径引用“MapUnitロード開始 過去地形 怨念マージ有効”及MainField。`0x2776b78..0x2776c10`外层按`[resource+0x14]`组数增长w21，内层按`[group+4]`初值逐减x27，步长0x20；调用`0x27a9d10`又逐减x24、步长0x88。结构是有界资源条目处理，实际计数/完成回调仍待新探针验证。
+- [~] 按规范在`tools/lifter/probes.json`追加3个只读`[mu]`探针：group、抽样remaining及complete；每点160/200/160条上限，地址明确runtime VA，不写guest状态。完整三模块重建exit=0，136/136分片重编（revision `8001fbaecf905caa`，旧缓存保留）；日志 `/tmp/nxweb-20261129-mapunit-build.log`。当前源码官方门禁/GPU **21 passed (8.5s)**（以 `/tmp/nxweb-20261129-mapunit-gates.log` 为准）；默认300 s严格`-mapunit300`已启动，每30 s写进度JSONL。不把运行时长当作进展。
+- [~] 首轮`-mapunit300`进程已不可续接，仅保留30..180 s的`.progress.jsonl`，无最终JSON/PNG，按**中断**处理，不计300 s通过；150 s快照已捕获tid36、resource runtime VA `0xb1f4db40`的20组循环完成。注意`[mu] complete`只代表该分组循环出口；静态后继`0x2776c24..0x2776c34`仍会推进外层resource索引，尚非整个MapUnit函数/guest task完成。
+- [x] `-mapunit300r2`已取得关键默认路径证据：`exp=0,swb=0`，tid36在runtime PC **0x2c4aed8写5、0x2c4afb0写6**（实际task物理地址0xb5101430），随后watchdog自然到**stage6/task6**。此前默认stage4等待已经解除，原“必须强制3→1才会完成”的结论不适用于当前CPU修复构建。`[mu]` group160/item200达到上限，complete80未达到上限；只把80条分组循环出口当作该阶段证据，不把抽样条数当完整资源数。
+- [~] 整体严格轮仍**失败**，233.768 s因GPU错误提前结束，不计300 s完成：3350 draws、6700 support、3403 bound、77/77 writes applied、unreflected/upload/write失败0。32³ R8在同pass采样+写mip1导致1条根因及1条级联错误；`renderTarget=63`（BC4）仍有明确待办。证据 `/tmp/nxweb-20261129-c3-default-mapunit300r2.{log,json,png,progress.jsonl,trace.log}`。
+- [~] 下一GPU根因已定位到明确shader数据流：PS `7ae747c2…`唯一纹理引用为`textureSampleLevel`，LOD来自c3 UBO的vec4[15].x；读取view覆盖mip0..5，写附件仅mip1。须取真实UBO LOD与sampler clamp，只有证明读取范围不包含写入mip时才缩小采样view；不复制占位资源或跳过draw。尚未到标题，不勾G3/R6。
+
+
+- [~] 后续性能对照准备（缓存源码候选尚待实际游戏构建）：最小无游戏数据构建夹具复现旧缓存切换OPT时0/3分片重编（应为3/3），日志 `/tmp/nxweb-20261129-build-cache-red.log`。编译器版本/选项与本地头文件内容加入独立对象缓存key，保留所有旧objects；夹具还暴露同秒头文件mtime判断不可靠，改用内容hash，切换/复用/编译器版本/头变更矩阵已通过（`/tmp/nxweb-20261129-build-cache-final.log`），补充头内容恢复后复用的检查。当前实际游戏轮仍使用未改变的-O0 wasm，不以源码中的OPT声明代替已编译产物证据。
+
 ## 继续执行 — 2026-11-29（延迟纹理写入快照与发布）
 
 - [x] CPU位域修复提交`d9351b3`；新默认轮已离开随机采样活锁，但126.499 s发现128×128×1 BC3目标收到64×64×16写入，严格检查失败。当前仍stage4/task3，未到标题。
