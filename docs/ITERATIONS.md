@@ -5,6 +5,15 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Preserve copied sampler-builder values in guest storage
+
+**Date:** 2026-11-30
+**Completed:** A real-dispatcher regression proves that the address-keyed sampler table loses copied builders: minFilter 3 and LOD 2..3 become defaults after copy/Initialize/Register. Store the compact parameters in guest object memory, preserving the builder device and copied values. Builder state occupies 48 of its 96 reserved bytes; initialized sampler state occupies 44 of 48. Getters, comparison/finalization and registration consume owned values; registration freezes its own copy. Parameter snapshot reads use the registration lock. No guest state intervention or lifter change is introduced.
+**Validation:** Eight ASan/UBSan tests pass (17.059 s), including copied-source reuse, parameter readback and a canary after the sampler allocation. Logs: `/tmp/nxweb-20261130-sampler-copy-{red,green}.log`.
+**Build/gates:** Current O1 relink succeeds with 0/136 parts rebuilt (lifter 8001fbaecf905caa, compiler 63bb5ca186165810); the locked snapshot getter passes its focused regression (2.409 s). All 28 browser tests pass (10.5 s). Logs: `/tmp/nxweb-20261130-sampler-{build-final,gates}.log`, `/tmp/nxweb-20261130-sampler-copy-final.log`.
+**Not completed:** Real sampler/array-feedback verification is pending in strict default 240 s `-sampler-copy` (exp=0, 10 s progress, 30 s optional stall limit). The preceding `-array-state` fails at 130.256 s with stage 8/task 6, 8677 draws, 77/77 writes, 22 GPU messages covering the same two array roots. Actual cached samplers remain minFilter 4, LOD 0..32. BC4 targets are explicitly encoded through RGBA16_UINT block views; unsupported norm16 targets remain separate.
+**Next goal:** Verify the new binary, observe actual sampler parameters, and correct the first remaining array-range conflict using that evidence.
+
 ## GPU — Record array-feedback inputs and normalized-16 limits
 
 **Date:** 2026-11-29

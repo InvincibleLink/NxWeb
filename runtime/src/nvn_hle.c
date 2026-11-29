@@ -196,34 +196,99 @@ static void smp_defaults(NvnSmpPar *p) {
   p->reduction = 0;
   p->lod_min = -1000.f; p->lod_max = 1000.f; p->lod_bias = 0.f; p->aniso = 1.f;
 }
-static void smp_from_obj(const NvnObj *o, NvnSmpPar *p) {
-  p->minf = (uint32_t)o->i0; p->magf = (uint32_t)o->i1;
-  p->ws = (uint32_t)o->i2 & 0xFF; p->wt = ((uint32_t)o->i2 >> 8) & 0xFF;
-  p->wr = ((uint32_t)o->i2 >> 16) & 0xFF;
-  p->cmp_mode = (uint32_t)o->i3 & 0xFF; p->cmp_func = ((uint32_t)o->i3 >> 8) & 0xFF;
-  p->reduction = ((uint32_t)o->i3 >> 16) & 0xFF;
-  memcpy(&p->lod_min, &o->e, 4); memcpy(&p->lod_max, (const char *)&o->e + 4, 4);
-  memcpy(&p->lod_bias, &o->d, 4); memcpy(&p->aniso, (const char *)&o->d + 4, 4);
+/* NVN sampler objects are opaque, but the game copies them by value. Keep
+   parameters in guest-owned storage rather than a table keyed by its address.
+   The compact payload fits both 96-byte builders and 48-byte samplers. */
+typedef struct {
+  uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction;
+  float lod_min, lod_max, lod_bias, aniso, border[4];
+} NvnSmpData;
+typedef struct { uint64_t device; NvnSmpData p; } NvnSmpBuilderGuest;
+typedef struct { uint32_t magic; NvnSmpData p; } NvnSamplerGuest;
+_Static_assert(sizeof(NvnSmpBuilderGuest) == 48 && sizeof(NvnSamplerGuest) == 44,
+               "sampler data must fit opaque guest objects");
+#define NVN_SAMPLER_MAGIC 0x00504d53u
+static NvnSmpData *smp_guest(Ctx *c, uint64_t address, int builder) {
+  uint64_t offset = builder ? 8 : 4;
+  return (NvnSmpData *)(nx_mem + nx_g2p(address + offset, sizeof(NvnSmpData), c->pc));
 }
-static void smp_to_obj(NvnObj *o, const NvnSmpPar *p) {
-  o->i0 = (int32_t)p->minf; o->i1 = (int32_t)p->magf;
-  o->i2 = (int32_t)(p->ws | p->wt << 8 | p->wr << 16);
-  o->i3 = (int32_t)(p->cmp_mode | p->cmp_func << 8 | p->reduction << 16);
-  { uint32_t a, b; memcpy(&a, &p->lod_min, 4); memcpy(&b, &p->lod_max, 4);
-    o->e = (uint64_t)a | ((uint64_t)b << 32); }
-  { uint32_t a, b; memcpy(&a, &p->lod_bias, 4); memcpy(&b, &p->aniso, 4);
-    o->d = (uint64_t)a | ((uint64_t)b << 32); }
+static void smp_unpack(const NvnSmpData *s, NvnSmpPar *p) {
+  p->minf=s->minf; p->magf=s->magf; p->ws=s->ws; p->wt=s->wt; p->wr=s->wr;
+  p->cmp_mode=s->cmp_mode; p->cmp_func=s->cmp_func; p->reduction=s->reduction;
+  p->lod_min=s->lod_min; p->lod_max=s->lod_max; p->lod_bias=s->lod_bias; p->aniso=s->aniso;
+}
+static int nvn_sampler_specific(Ctx *c, const char *name) {
+  uint64_t object=c->x[0], a1=c->x[1], a2=c->x[2], a3=c->x[3];
+  if (!strcmp(name,"nvnSamplerPoolInitialize")) { c->x[0]=1; return 1; }
+  if (!strcmp(name,"nvnSamplerPoolRegisterSampler") || !strcmp(name,"nvnSamplerPoolRegisterSamplerBuilder")) {
+    if (a1 < NVN_SMP_MAX) {
+      NvnSmpData data=*smp_guest(c,a2,strstr(name,"Builder")!=NULL);
+      NvnSmpPar parameters; smp_unpack(&data,&parameters);
+      obj_lock(); g_smp_reg[a1]=parameters;
+      g_smp_valid[a1>>5] |= 1u << (a1&31); g_smp_regs++; obj_unlock();
+    }
+    c->x[0]=0; return 1;
+  }
+  if (!strcmp(name,"nvnSamplerInitialize")) {
+    NvnSmpData data=*smp_guest(c,a1,1);
+    NvnSamplerGuest *sampler=(NvnSamplerGuest *)(nx_mem+nx_g2p(object,sizeof *sampler,c->pc));
+    sampler->magic=NVN_SAMPLER_MAGIC; sampler->p=data; c->x[0]=1; return 1;
+  }
+  if (!strcmp(name,"nvnSamplerFinalize")) { nx_st32(c,object,0);c->x[0]=0;return 1; }
+  if (!strcmp(name,"nvnSamplerCompare")) {
+    const NvnSmpData *x=smp_guest(c,object,0), *y=smp_guest(c,a1,0);
+    c->x[0]=!memcmp(x,y,8) && x->lod_min==y->lod_min && x->lod_max==y->lod_max &&
+      x->lod_bias==y->lod_bias && x->aniso==y->aniso && !memcmp(x->border,y->border,16);
+    return 1;
+  }
+  int builder=!strncmp(name,"nvnSamplerBuilder",17);
+  if (!builder && strncmp(name,"nvnSampler",10)) return 0;
+  const char *operation=name+(builder?17:10);
+  if (strcmp(operation,"SetDefaults") && strcmp(operation,"SetDevice") &&
+      strncmp(operation,"Set",3) && strncmp(operation,"Get",3)) return 0;
+  if (builder && !strcmp(operation,"SetDevice")) { nx_st64(c,object,a1);c->x[0]=0;return 1; }
+  if (builder && !strcmp(operation,"GetDevice")) { c->x[0]=nx_ld64(c,object);return 1; }
+  NvnSmpData *p=smp_guest(c,object,builder);
+  if (!strcmp(operation,"SetDefaults")) {
+    memset(p,0,sizeof *p);p->minf=4;p->magf=1;p->ws=p->wt=p->wr=1;p->cmp_func=2;
+    p->lod_min=-1000.f;p->lod_max=1000.f;p->aniso=1.f;
+  } else if (!strcmp(operation,"SetMinMagFilter")) { p->minf=(uint8_t)a1;p->magf=(uint8_t)a2;
+  } else if (!strcmp(operation,"SetMinFilter")) { p->minf=(uint8_t)a1;
+  } else if (!strcmp(operation,"SetMagFilter")) { p->magf=(uint8_t)a1;
+  } else if (!strcmp(operation,"SetWrapMode")) { p->ws=(uint8_t)a1;p->wt=(uint8_t)a2;p->wr=(uint8_t)a3;
+  } else if (!strcmp(operation,"SetCompare")) { p->cmp_mode=(uint8_t)a1;p->cmp_func=(uint8_t)a2;
+  } else if (!strcmp(operation,"SetReductionFilter")) { p->reduction=(uint8_t)a1;
+  } else if (!strcmp(operation,"SetLodClamp")) { p->lod_min=c->v[0].fs[0];p->lod_max=c->v[1].fs[0];
+  } else if (!strcmp(operation,"SetLodBias")) { p->lod_bias=c->v[0].fs[0];
+  } else if (!strcmp(operation,"SetMaxAnisotropy")) { p->aniso=c->v[0].fs[0];
+  } else if (!strcmp(operation,"SetLodSnap")) { /* Backend has no LOD-snap equivalent. */
+  } else if (!strcmp(operation,"SetBorderColor") || !strcmp(operation,"SetBorderColori") || !strcmp(operation,"SetBorderColorui")) {
+    uint64_t source=nx_g2p(a1,16,c->pc);
+    for (unsigned i=0;i<4;i++) {
+      if (!strcmp(operation,"SetBorderColor")) memcpy(p->border+i,nx_mem+source+i*4,4);
+      else if (!strcmp(operation,"SetBorderColori")) { int32_t v;memcpy(&v,nx_mem+source+i*4,4);p->border[i]=(float)v; }
+      else { uint32_t v;memcpy(&v,nx_mem+source+i*4,4);p->border[i]=(float)v; }
+    }
+  } else if (!strcmp(operation,"GetMinMagFilter")) { nx_st32(c,a1,p->minf);nx_st32(c,a2,p->magf);
+  } else if (!strcmp(operation,"GetWrapMode")) { nx_st32(c,a1,p->ws);nx_st32(c,a2,p->wt);nx_st32(c,a3,p->wr);
+  } else if (!strcmp(operation,"GetLodClamp")) {
+    uint32_t lo,hi;memcpy(&lo,&p->lod_min,4);memcpy(&hi,&p->lod_max,4);nx_st32(c,a1,lo);nx_st32(c,a2,hi);
+  } else if (!strcmp(operation,"GetCompare")) { nx_st32(c,a1,p->cmp_mode);nx_st32(c,a2,p->cmp_func);
+  } else if (!strcmp(operation,"GetLodBias") || !strcmp(operation,"GetMaxAnisotropy") || !strcmp(operation,"GetLodSnap")) {
+    c->v[0].fs[0]=!strcmp(operation,"GetLodBias")?p->lod_bias:!strcmp(operation,"GetMaxAnisotropy")?p->aniso:0;
+  } else if (!strcmp(operation,"GetReductionFilter")) { c->x[0]=p->reduction;return 1;
+  } else if (!strcmp(operation,"GetBorderColor") || !strcmp(operation,"GetBorderColori") || !strcmp(operation,"GetBorderColorui")) {
+    for (unsigned i=0;i<4;i++) {
+      uint32_t value;
+      if (!strcmp(operation,"GetBorderColor")) memcpy(&value,p->border+i,4);
+      else if (!strcmp(operation,"GetBorderColori")) value=(uint32_t)(int32_t)p->border[i];
+      else value=(uint32_t)p->border[i];
+      nx_st32(c,a1+i*4,value);
+    }
+  } else return 0;
+  c->x[0]=0;return 1;
 }
 static NvnObj *nvn_obj(uint64_t key, int kind, int create);
-static NvnObj *smp_builder(uint64_t key) {   /* builder with defaults on first use */
-  NvnObj *o = nvn_obj(key, O_SAMPLERB, 1);
-  if (o && !o->c) { NvnSmpPar d; smp_defaults(&d); smp_to_obj(o, &d); o->c = 1; }
-  return o;
-}
-static NvnObj *smp_builder_lookup(uint64_t key) {   /* builder or already-initialized sampler */
-  NvnObj *o = nvn_obj(key, O_SAMPLERB, 0);
-  return o ? o : nvn_obj(key, O_SAMPLER, 0);
-}
 static inline uint32_t obj_hash(uint64_t key, int kind) {
   uint64_t h = key * 0x9E3779B97F4A7C15ull + (uint64_t)kind * 0xC2B2AE3D27D4EB4Full;
   h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 32;
@@ -1294,75 +1359,7 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
                      strided ? (int64_t)a4 : 0, strided ? (int64_t)a5 : 0, strided);
     c->x[0] = 0; return 1;
   }
-  if (name_is(n, "nvnSamplerBuilderSetDefaults")) {
-    NvnObj *o = nvn_obj(a0, O_SAMPLERB, 1);
-    NvnSmpPar d; smp_defaults(&d);
-    if (o) { uint64_t k = o->key; memset(o, 0, sizeof *o); o->key = k; o->kind = O_SAMPLERB;
-             smp_to_obj(o, &d); o->c = 1; }
-    c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnSamplerBuilderSetMinMagFilter") || name_is(n, "nvnSamplerBuilderSetMinFilter") ||
-      name_is(n, "nvnSamplerBuilderSetMagFilter")) {
-    NvnObj *o = smp_builder(a0);
-    if (o) {
-      if (name_is(n, "nvnSamplerBuilderSetMinFilter")) o->i0 = (int32_t)a1;
-      else if (name_is(n, "nvnSamplerBuilderSetMagFilter")) o->i1 = (int32_t)a1;
-      else { o->i0 = (int32_t)a1; o->i1 = (int32_t)a2; }
-    }
-    c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnSamplerBuilderSetWrapMode")) {
-    NvnObj *o = smp_builder(a0);
-    if (o) o->i2 = (int32_t)(((uint32_t)a1 & 0xFF) | (((uint32_t)a2 & 0xFF) << 8) | (((uint32_t)a3 & 0xFF) << 16));
-    c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnSamplerBuilderSetCompare")) {
-    NvnObj *o = smp_builder(a0);
-    if (o) o->i3 = (int32_t)(((uint32_t)a1 & 0xFF) | (((uint32_t)a2 & 0xFF) << 8) | ((uint32_t)o->i3 & 0xFF0000u));
-    c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnSamplerBuilderSetReductionFilter")) {
-    NvnObj *o = smp_builder(a0);
-    if (o) o->i3 = (int32_t)(((uint32_t)o->i3 & 0xFFFFu) | (((uint32_t)a1 & 0xFF) << 16));
-    c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnSamplerBuilderSetLodClamp")) {
-    NvnObj *o = smp_builder(a0);
-    if (o) {
-      uint32_t lo, hi;
-      memcpy(&lo, &c->v[0].fs[0], 4); memcpy(&hi, &c->v[1].fs[0], 4);
-      o->e = (uint64_t)lo | ((uint64_t)hi << 32);
-    }
-    c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnSamplerBuilderSetLodBias") || name_is(n, "nvnSamplerBuilderSetMaxAnisotropy")) {
-    NvnObj *o = smp_builder(a0);
-    if (o) {
-      uint32_t bits; memcpy(&bits, &c->v[0].fs[0], 4);
-      if (name_is(n, "nvnSamplerBuilderSetLodBias"))
-        o->d = (o->d & 0xFFFFFFFF00000000ull) | (uint64_t)bits;
-      else
-        o->d = (o->d & 0xFFFFFFFFull) | ((uint64_t)bits << 32);
-    }
-    c->x[0] = 0; return 1;
-  }
-  if (name_is(n, "nvnSamplerInitialize")) {
-    NvnObj *b = smp_builder_lookup(a1), *o = nvn_obj(a0, O_SAMPLER, 1);
-    if (o) { if (b) *o = *b, o->kind = O_SAMPLER, o->key = a0; else memset(o, 0, sizeof *o), o->key = a0, o->kind = O_SAMPLER; }
-    c->x[0] = 1; return 1;
-  }
-  if (name_is(n, "nvnSamplerPoolInitialize")) { c->x[0] = 1; return 1; }
-  if (name_is(n, "nvnSamplerPoolRegisterSampler") || name_is(n, "nvnSamplerPoolRegisterSamplerBuilder")) {
-    uint64_t id = a1, src = a2;
-    NvnObj *o = src ? nvn_obj(src, name_is(n, "nvnSamplerPoolRegisterSamplerBuilder") ? O_SAMPLERB : O_SAMPLER, 0) : NULL;
-    if (id < NVN_SMP_MAX) {
-      NvnSmpPar p; smp_defaults(&p);
-      if (o) smp_from_obj(o, &p);
-      g_smp_reg[id] = p;
-      g_smp_valid[id >> 5] |= 1u << (id & 31);
-    }
-    c->x[0] = 0; return 1;
-  }
+  if (nvn_sampler_specific(c,n)) return 1;
   if (name_is(n, "nvnDeviceGetSeparateSamplerHandle")) {
     c->x[0] = ((uint64_t)a1 & 0xFFFu) << 20; return 1;
   }
@@ -2340,12 +2337,14 @@ __attribute__((used)) uint32_t nx_nvn_smp_regs(void) { return g_smp_regs; }
 __attribute__((used)) int nx_nvn_smp_desc(uint32_t id) {
   NvnSmpPar p;
   int ok = 0;
+  obj_lock();
   if (id < NVN_SMP_MAX && (g_smp_valid[id >> 5] & (1u << (id & 31)))) {
     p = g_smp_reg[id];
     ok = 1;
   } else {
     smp_defaults(&p);
   }
+  obj_unlock();
   uint32_t *w = g_smp_desc;
   w[0] = p.minf; w[1] = p.magf;
   w[2] = p.ws; w[3] = p.wt; w[4] = p.wr;

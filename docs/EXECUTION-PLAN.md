@@ -3,12 +3,20 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-30（Sampler对象按值复制）
+
+- [x] 原生dispatcher回归复现：builder设为minFilter3、LOD2..3，复制到新地址再Initialize/Register后，旧实现读回默认值；源builder复用进一步证明旁表不代表对象值。日志 `/tmp/nxweb-20261130-sampler-copy-red.log`。
+- [x] 参数改为guest对象内紧凑存储，builder48字节≤预留96、sampler44字节≤预留48，保留device与copied/initialized值；补齐参数读回、compare/finalize，注册时再冻结参数。CPU浮点参数来自v0/v1，未改lifter/guest状态机。
+- [x] 包括48字节sampler尾部canary在内，**8项ASan/UBSan全部通过（17.059 s）**，日志 `/tmp/nxweb-20261130-sampler-copy-green.log`。
+- [x] -O1增量重链接成功，0/136重编，lifter8001fbaecf905caa / compiler63bb5ca186165810；注册快照getter与writer共用锁，补测sampler回归通过（2.409 s）。全部 **28 browser tests passed (10.5 s)**，日志 `/tmp/nxweb-20261130-sampler-{build-final,gates}.log`、`/tmp/nxweb-20261130-sampler-copy-final.log`。
+- [~] 默认240 s严格`-sampler-copy`已启动，exp=0，10 s进度/30 s停滞检测；检查实际sampler参数、数组反馈和stage推进，尚不把复制回归等同真实游戏根因解除。
+
 ## 继续执行 — 2026-11-29（数组反馈取证与norm16能力边界）
 
 - [x] 旧R8 volume/1D维度错误本轮已解除，当前2类根因均为array资源读写scope；追加实际已创建sampler的min/mag/mip/LOD模式快照，以及最多8条失败RT descriptor/view诊断，避免从NVN ID猜参数。
 - [~] `fmt2a`不能仅启用tier1后直接绑定现有filtering布局：本机adapter广告`texture-formats-tier1`，但RGBA16_UNORM仅支持unfilterable-float。旧设备配置回归先失败于feature未启用，尝试原格式接入后真实GPU复现Float/UnfilterableFloat不匹配；已撤回未通过的生产映射，保留fmt2a显式计数，后续需要精确保真且支持过滤的表示方案。
 - [x] 独立capability夹具通过：raw upload读回[255,128,64,255]，同原格式附件clear后读回[64,128,255,255]；filtering布局拒绝由error scope捕获并断言。全套 **28 browser tests passed (9.9 s)**。证据 `/tmp/nxweb-20261129-norm16-{red,mapping-failed,capabilities}.log`、`/tmp/nxweb-20261129-array-diagnostics-gates.log`。
-- [~] 使用同一d20ae96原生wasm启动默认严格`-array-state`，exp=0、10 s进度/30 s停滞检测；只增加有界sampler/RT取证，不声称解除数组反馈或fmt2a。
+- [x] `-array-state`已取证，130.256 s严格失败，自然stage8/task6，GPU22条、仍为2类数组scope根因。相关sampler实际缓存参数均为NVN minFilter4、LOD0..32。fmt49实际是BC4 32³六mip，通过format0x2c RGBA16_UINT view写block；须实现真实block shadow与回拷，不能直接跳过。fmt2a为256²×8数组及64²线性2D。证据 `/tmp/nxweb-20261129-c3-default-array-state.{log,json,png,progress.jsonl,trace.log}`。
 
 ## 继续执行 — 2026-11-29（快照锁与日志代理重入）
 

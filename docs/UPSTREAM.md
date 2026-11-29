@@ -94,6 +94,16 @@ raw uploads, but rejects the replay's filtering texture binding. No production
 mapping is enabled by the capability fixture; a filterable representation with
 correct normalized rendering semantics remains required for NVN format 0x2a.
 
+## Sampler object values (2026-11-30)
+
+Local `nvn_obj.h` and `nvn.h` define compact sampler parameters fitting a
+96-byte builder and a 48-byte sampler. The local implementation keeps a
+40-byte parameter payload in guest storage (48-byte builder prefix including
+device, 44-byte sampler including magic), so copying opaque objects preserves
+values. This follows the native API behavior of initializing/registering from
+object contents and reading back parameters; the host address table is not the
+sampler value. Registration and replay parameter reads share the object lock.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |
