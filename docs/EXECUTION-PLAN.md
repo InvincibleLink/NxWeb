@@ -3,13 +3,20 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（快照锁与日志代理重入）
+
+- [x] `-inline`120..210 s无进展后主动中断（exit130），仅progress/trace，无最终JSON/PNG；不计240 s运行通过。记录时持锁的stdio代理与主worker快照读取存在互等。
+- [x] 新最小回归用日志回调重入真实draw_uniform_read：旧提交b1d9548在3 s超时（`inline-lock-red.log`），新代码在锁内复制diagnostic packet、发布draw并释放锁，再记录日志；回调可读到正确快照。7项ASan/UBSan通过（13.410 s）。
+- [x] -O1重链接成功，0/136重编，**27 browser tests passed (9.4 s)**；证据 `/tmp/nxweb-20261129-inline-lock-{red,native,build,gates}.log`。
+- [~] 默认240 s严格`-inline-lock`已启动，每10 s进度留证；新增可选30 s停滞检测，若watchdog/draw/write均不变，保存JSON/PNG并明确失败。仍待真实LOD及后段GPU验证。
+
 ## 继续执行 — 2026-11-29（Inline uniform按draw版本保留）
 
 - [x] 长度修复默认`-uniform-length`仍失败（132.202 s）：stage7/task3，3233 draws，77/77 writes，2条GPU错误（R8 volume feedback+级联）。关键因果证据：draw端LOD已正确为mip1..5对应0/1/2/3/4，但异步上传全部变为最后值4，keys一致。长度修复有效，尚缺版本生命周期。
 - [x] 为inline更新后的UBO建立不可变版本，每draw保留当时版本；256字节共享页减少64KiB反复复制，draw前也刷新CPU直接改写页。JS扫描通过加锁导出复制到自有数据，以版本区分上传缓存；不改变draw packet ABI，新增导出保留旧module兼容。普通CPU buffer/secondary命令继承生命周期仍另待核验，不跳过draw。
 - [x] 实际GPU回归旧JS将两draw均读为191，新JS正确读回64、128；保留同地址与同batch缓存条件。原生验证旧版本、Finalize后保留、跨页subrange、CPU直接写入刷新、2048槽wrap拒绝旧sequence及未变页共享。7项ASan/UBSan通过（13.252 s）；日志 `/tmp/nxweb-20261129-inline-{red,green,native-final}.log`。
 - [x] -O1重链接成功，0/136分片重编，revision8001fbaecf905caa / compiler63bb5ca186165810；全部 **27 browser tests passed (9.5 s)**，日志 `/tmp/nxweb-20261129-inline-{build,gates}.log`。
-- [~] 默认240 s严格`-inline`已启动，exp=0，10 s进度留证；真实LOD必须按draw保持0/1/2/3/4才算该根因解除。
+- [~] 默认`-inline`发生新停滞：120..150 s固定stage5/task6、guest draws2132、replay1813，GPU0；无真实LOD反馈数据，不计通过。已定位新日志位于obj_lock内，wasm pthread fprintf可能代理主worker，主worker同时读快照自旋取锁形成互等（native测试不经过该代理）。终止该轮并把diagnostic packet复制到栈、释放锁后才记录，重链接/复验待进行。
 - [x] NVN1D→高度一的2D有本地原生实现及全部shader类型统计支持；独立GPU回归旧代码复现1D/2D错误，日志 `/tmp/nxweb-20261129-one-row-red.log`。表示修复已随27项门禁通过，后段真实绑定结果待验证。
 
 ## 继续执行 — 2026-11-29（Uniform更新长度ABI）

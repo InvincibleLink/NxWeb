@@ -13,6 +13,7 @@ const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
 const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
   'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError'];
+const stallMs = Number(process.env.NXWEB_SCENE_STOP_ON_STALL_MS) || 0;
 const progressInterval = Number(process.env.NXWEB_SCENE_PROGRESS_INTERVAL_MS) || 0;
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
   .filter(([name]) => !filter || name === filter)
@@ -26,6 +27,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}`);
     const progress = [];
     let capturing = false, capture = Promise.resolve(), logCursor = 0;
+    let stalled = false, activityKey = '', activityAt = Date.now();
     if (progressInterval > 0) {
       fs.writeFileSync(stem + '.progress.jsonl','');
       fs.writeFileSync(stem + '.trace.log','');
@@ -45,17 +47,24 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
           /\[(?:mu|tg|tx|tx2|bt|tex-feedback|tex-write|tex-binding|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
         return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
           writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
-      },logCursor).then(({trace,logCursor:next,...r}) => {
+      },logCursor).then(async({trace,logCursor:next,...r}) => {
         logCursor=next;
         if(trace.length)fs.appendFileSync(stem+'.trace.log',trace.join('\n')+'\n');
         const row={elapsedMs:Date.now()-started,...r};progress.push(row);
         fs.appendFileSync(stem+'.progress.jsonl',JSON.stringify(row)+'\n');
         console.log('progress',JSON.stringify(row));
+        if (stallMs && r.watchdog) {
+          const key=r.watchdog+':'+r.draws+':'+r.writes;
+          if (key!==activityKey) {activityKey=key;activityAt=Date.now();}
+          else if (Date.now()-activityAt>=stallMs) {
+            stalled=true;await page.evaluate(()=>{window.__nxSceneStalled=true;});
+          }
+        }
       }).catch((e) => errors.push('progress snapshot: '+String(e)))
         .finally(() => {capturing=false;});
     }, Math.max(1000,progressInterval)) : null;
     try {
-      await page.waitForFunction(({early,reasons}) => window.__botwDone === true || (early &&
+      await page.waitForFunction(({early,reasons}) => window.__botwDone === true || window.__nxSceneStalled === true || (early &&
         ((window.__nxShaders?.replay?.gpuErrors?.count || 0) > 0 ||
          reasons.some((reason) =>
            (window.__nxShaders?.replay?.reasons?.[reason] || 0) > 0))), {early:stopOnError,reasons:replayErrors},
@@ -76,13 +85,14 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     const transitions = [...logs.matchAll(/\[wd\].*?steps=(\d+) st=(\d+) d40=(\d+)/g)]
       .map((m) => ({ steps: Number(m[1]), stage: Number(m[2]), task: Number(m[3]) }))
       .filter((x, i, list) => !i || x.stage !== list[i - 1].stage || x.task !== list[i - 1].task);
-    const summary = { experiment, duration, elapsedMs: Date.now() - started,
+    const summary = { experiment, duration, elapsedMs: Date.now() - started, stalled,
       error: result.error, errors, replay, transitions, presentRows, progress, nvnFirstFrame: result.nvnFirstFrame,
       exclusiveWrites: logs.split('\n').filter((l) => l.includes('[d8x]')),
       uniformNotes: logs.split('\n').filter((l) => l.includes('nvn-replay: uniform')) };
     fs.writeFileSync(stem + '.json', JSON.stringify(summary, null, 2));
     console.log(name, JSON.stringify({ uniforms: replay.uniforms, draws: replay.draws,
                                      transitions, exclusiveWrites: summary.exclusiveWrites }));
+    expect(stalled,'scene activity unchanged beyond optional stall limit').toBe(false);
     expect(errors).toEqual([]);
     expect(result.error || '').toBe('');
     expect(logs).not.toMatch(/unlifted target|guest memory fault|ABORT|RuntimeError/);

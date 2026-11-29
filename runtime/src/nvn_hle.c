@@ -507,9 +507,12 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   memcpy(d->sc, s->sc, sizeof d->sc);
   d->color_state = s->color_state;
   d->blend_state = s->blend_state;
-  nvn_log_draw_inputs(d, slot + 1);
+  NvnDrawPacket diagnostic = *d;
   __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
   obj_unlock();
+  // pthread stdio may proxy to the JS worker, which also reads snapshots.
+  // Never hold obj_lock while logging or waiting for that proxy.
+  nvn_log_draw_inputs(&diagnostic, slot + 1);
 }
 /* The guest's latest clear colour and the swapchain cursor. The queue executes
    synchronously on this host, so fences are complete as soon as the guest can
@@ -545,7 +548,7 @@ static uint32_t g_shader_key_seq;
 static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence) {
   uint32_t target[24];
   static unsigned count;
-  if (count >= 64 || !tex_snap_read_locked(d->rtsnap[0], target) ||
+  if (count >= 64 || !tex_snap_read(d->rtsnap[0], target) ||
       target[5] != 2 || target[9] < 2 || target[15] == 0) return;
   count++;
   uint64_t guest = d->ub_addr[1][0], physical = 0;

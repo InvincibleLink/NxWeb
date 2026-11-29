@@ -5,13 +5,22 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Release snapshot locks before proxied logging
+
+**Date:** 2026-11-29
+**Completed:** Preserve a stack copy of the diagnostic draw packet, publish/release the reference lock, then log. Pthread stdio can proxy to the JS worker; its snapshot reader must be able to acquire the lock while servicing that callback. A real-reader reentry regression times out after 3 s on b1d9548 and passes after the fix. The diagnostic scene can optionally stop and record a failure when watchdog/draw/write activity remains unchanged for 30 s.
+**Validation:** Seven native ASan/UBSan tests pass (13.410 s), the current O1 wasm relinks with 0/136 parts rebuilt, and 27 browser tests pass (9.4 s). Logs: `/tmp/nxweb-20261129-inline-lock-{red,native,build,gates}.log`.
+**Not completed:** The original `-inline` run is explicitly interrupted (exit 130): only 10..210 s progress/trace survive, no final JSON/PNG. Its unchanged stage 5/task 6 and draw counts from 120 s do not validate uniform sampling. New default `-inline-lock` is active with optional stall capture; actual per-draw LOD and title acceptance await results.
+**Next goal:** Verify the repaired default path beyond the previous lock stall, then isolate remaining resource-usage failures.
+
 ## Runtime/GPU — Preserve inline uniform versions for each draw
 
 **Date:** 2026-11-29
 **Evidence before fix:** Strict default `-uniform-length` fails at 132.202 s, stage 7/task 3, 3233 draws, 77/77 writes, two GPU messages for the R8 volume overlap and cascade. After the byte-count fix, capture-time LODs for mips 1..5 are exactly 0/1/2/3/4, while asynchronous replay uploads the final 4 for every draw. Shader keys match. This proves ordered update lifetime, independently of the already corrected ABI.
 **Completed:** Immutable inline UBO images share 256-byte pages. Draw slots retain the current version; Finalize and ring reuse release references. Changed CPU pages refresh before capture too. A locked export copies a retained draw's uniform to scratch; JS owns a detached copy before replay and includes its version in the upload-cache key. Packet layout stays unchanged; new exports are additive and old modules remain supported. Draw reservation/publication now checks the exact expected sequence. Ordinary CPU-only buffers and inherited secondary command streams remain separate scope.
 **Validation:** Old replay reads 191 for both same-address draws; the new actual-GPU test reads 64 then 128 in one pass/cache. Seven native ASan/UBSan fixtures pass (13.252 s), covering retained versions after Finalize, subranges crossing pages, CPU writes, 2048-slot wrap, stale-sequence rejection and page sharing. NVN 1D lookup storage is separately represented as height-one 2D, matching the local native backend and translated shader declarations; its pixel regression fails before and passes after the change.
-**Build/gates:** O1 relink succeeds with 0/136 parts recompiled (lifter 8001fbaecf905caa, compiler 63bb5ca186165810). All 27 browser tests pass (9.5 s). Strict default 240 s run `-inline` is active with 10 s progress capture. 
+**Build/gates:** O1 relink succeeds with 0/136 parts recompiled (lifter 8001fbaecf905caa, compiler 63bb5ca186165810). All 27 browser tests pass (9.5 s). Strict default 240 s run `-inline` is active with 10 s progress capture.
+**Actual run:** `-inline` stalls at stage 5/task 6 with unchanged guest draw count 2132 and replay draws 1813 from 120 s onward. No LOD feedback is captured, so GPU-error count zero is not acceptance. New draw logging holds obj_lock while wasm pthread stdio can proxy to the JS worker; a concurrent snapshot export spins on that lock, preventing proxy service. Native tests do not exercise that proxy. Preserve this failed/interrupted run, copy the diagnostic packet under the lock, then release the lock before logging and rerun.
 **Not completed:** Actual LOD/presentation verification and title acceptance remain open.
 **Next goal:** Verify per-draw LODs in the default run, then isolate the next actual GPU usage failure.
 **Evidence:** `/tmp/nxweb-20261129-inline-{red,green,native-final,build}.log`, `/tmp/nxweb-20261129-one-row-{red,green}.log`, `/tmp/nxweb-20261129-c3-default-uniform-length.{log,json,png}`.
