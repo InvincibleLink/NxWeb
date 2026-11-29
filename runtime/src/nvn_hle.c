@@ -142,9 +142,12 @@ static uint32_t g_smp_regs;
 typedef struct {
   uint32_t seq, tex, level, layer, flags;
   int32_t x, y, z, w, h, d;
+  uint32_t snapshot; /* former padding; v2 freezes the write-time descriptor */
   uint64_t src;
   int64_t row, img;
 } NvnWriteTexels;
+_Static_assert(sizeof(NvnWriteTexels) == 72 && offsetof(NvnWriteTexels, snapshot) == 44,
+               "texture write ring ABI");
 #define NVN_WRITE_LOG 4096
 static NvnWriteTexels g_tex_writes[NVN_WRITE_LOG];
 static uint32_t g_tex_write_seq;
@@ -162,7 +165,9 @@ static void tex_write_record(Ctx *c, uint64_t tex, uint64_t view, uint64_t regio
                              uint64_t src, int64_t row, int64_t img, uint32_t strided) {
   uint32_t li = __atomic_fetch_add(&g_tex_write_seq, 1, __ATOMIC_RELAXED);
   NvnWriteTexels *W = &g_tex_writes[li % NVN_WRITE_LOG];
-  W->seq = li; W->tex = (uint32_t)tex; W->level = 0; W->layer = 0;
+  __atomic_store_n(&W->seq, 0, __ATOMIC_RELEASE);
+  W->tex = (uint32_t)tex; W->level = 0; W->layer = 0;
+  W->snapshot = tex_snap_intern_view(c, tex, view);
   W->flags = strided; W->x = W->y = W->z = 0; W->w = W->h = W->d = 0;
   W->src = src; W->row = row; W->img = img;
   if (region) {
@@ -174,15 +179,12 @@ static void tex_write_record(Ctx *c, uint64_t tex, uint64_t view, uint64_t regio
       W->w = r[3]; W->h = r[4]; W->d = r[5];
     }
   }
-  if (view) {
-    uint64_t p = nx_g2p(view, 16, c->pc);
-    if (p + 16 <= nx_mem_size) {
-      const uint8_t *v = nx_mem + p;
-      uint8_t bits = v[0];
-      if (bits & 1) W->level = v[1];
-      if (bits & 2) W->layer = (uint32_t)v[4] | ((uint32_t)v[5] << 8);
-    }
+  uint32_t words[24];
+  if (tex_snap_read(W->snapshot, words)) {
+    W->level = words[15]; W->layer = words[17];
   }
+  /* The reservation count may already be visible to the replay worker. */
+  __atomic_store_n(&W->seq, li + 1, __ATOMIC_RELEASE);
 }
 
 static void smp_defaults(NvnSmpPar *p) {
@@ -2152,6 +2154,7 @@ __attribute__((used)) uint32_t nx_nvn_tex_small_cap(void) { return NVN_TEX_LOG; 
 __attribute__((used)) uint32_t nx_nvn_tex_write_addr(void) { return (uint32_t)(uintptr_t)g_tex_writes; }
 __attribute__((used)) uint32_t nx_nvn_tex_write_count(void) { return __atomic_load_n(&g_tex_write_seq, __ATOMIC_ACQUIRE); }
 __attribute__((used)) uint32_t nx_nvn_tex_write_size(void) { return (uint32_t)sizeof(NvnWriteTexels); }
+__attribute__((used)) uint32_t nx_nvn_tex_write_version(void) { return 2; }
 __attribute__((used)) uint32_t nx_nvn_tex_write_cap(void) { return NVN_WRITE_LOG; }
 __attribute__((used)) uint32_t nx_nvn_tex_copy_addr(void) { return (uint32_t)(uintptr_t)g_tex_copies; }
 __attribute__((used)) uint32_t nx_nvn_tex_copy_count(void) { return __atomic_load_n(&g_tex_copy_seq, __ATOMIC_ACQUIRE); }

@@ -659,6 +659,8 @@ function shaderSnapshot() {
                                  pipelineErrors: nvnReplay.pipelineErrors,
                                  bindingDiagnostics: nvnReplay.bindingDiagnostics,
                                  feedbackDiagnostics: nvnReplay.feedbackDiagnostics,
+                                 writeDiagnostics: nvnReplay.writeDiagnostics || [],
+                                 writeHistory: nvnReplay.writeHistory || [],
                                  textureViewFits: nvnReplay.textureViewFits,
                                  skipped: nvnReplay.skipped, reasons: nvnReplay.reasons,
                                  pending: nvnReplay.pending.length,

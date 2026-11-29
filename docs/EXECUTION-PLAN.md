@@ -3,6 +3,21 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-11-29（延迟纹理写入快照与发布）
+
+- [x] CPU位域修复提交`d9351b3`；新默认轮已离开随机采样活锁，但126.499 s发现128×128×1 BC3目标收到64×64×16写入，严格检查失败。当前仍stage4/task3，未到标题。
+- [x] 新最小回归先复现旧源码同类越界：记录数组纹理写入后复用guest对象，旧drain解析成128×128×1二维纹理；同时原生真实dispatcher回归失败于view字段。日志 `/tmp/nxweb-20261129-write-{red,native-red}.log`。
+- [x] 写入ring保持72字节，用原padding字保存descriptor serial；写入时冻结完整descriptor/view，level/layer复用公共view解码。v2按record seq=reservation+1 release发布，JS遇到未完成slot等待，避免count先增导致半写记录。新增导出版本号，旧module保留明确兼容路径；v2缺少serial不退回可复用指针。
+- [x] JS统一写入/复制存储创建的真实target/depth/mips，并把dimension/depth/mips加入资源key，避免同storage/宽高/格式的二维与数组/3D资源碰撞；image stride逐block row重排，保留任意padding、mip/layer与压缩块布局。非法region/data显式计数并输出最多8条诊断，严格启动测试拒绝这些原因，不缩小区域或静默跳过。
+- [x] 首轮新源码原生ASan/UBSan **4 tests passed (8.015s)**，包括write快照/view、窗口、六面view及233组布局；GPU相关6项通过（2.0s）。扩展后的GPU回归覆盖未发布slot、同地址不同extent，以及BC3数组与非整行image padding。当前源码 **20 passed (9.4s)**，日志 `/tmp/nxweb-20261129-write-gates.log`；原生合法array/view fixture重测通过（2.003s）。
+- [x] 当前revision `d5aa58438ca5d552`重链接成功、0/136分片复用，日志 `/tmp/nxweb-20261129-write-build.log`，新增write版本导出已包含。
+- [x] `-writes`严格新轮**失败**，89.585 s提前停止：GPU错误0，但写入2/12明确报`textureWriteTarget`，均为target3一维数组（4×1、format37）；37条记录中35条上传，未把拦截非法上传计成通过。最近8条快照显示3D R8 32³等原始对象身份已保留；证据 `/tmp/nxweb-20261129-c3-default-writes.{log,json,png}`。
+- [x] 核对本地参考`nvn_mtl.m::tex_desc`与`nvn_tex.c::shape`：target3按height为层数、物理height=1创建二维数组。补齐相同表示及decode输出高度，多层GPU回归要求形状[4,1,3]与蓝通道[30,60,90]；当前源码全门禁/GPU **21 passed (9.7s)**，日志 `/tmp/nxweb-20261129-write-array-gates.log`；默认150 s严格`-write-array`已完成，guest state实验关闭（结果如下）。
+
+- [x] `-write-array`完整152.638 s：1803 draws、3606 support、1803 bound，**76/76写入应用**，GPU/pipeline/unreflected/upload/写入失败均0、reasons={}，真实present与尺寸断言通过。旧BC3越界和target3缺口本轮未再出现。证据 `/tmp/nxweb-20261129-c3-default-write-array.{log,json,png}`。
+- [~] 整体加载验收仍**失败**：stage4/task3，截图仍黑，不勾R6/G3。tid36已进入后续资源初始化，后段PC分布`0x27ac7a4/0x27ae9ec/0x27aa640/0x2a04520/0x27af98c/0x27add9c`，`wait=0`，等待地址随资源变化；`[bt]`含`0x27a9db4→0x2776be8→0x1f5cea4→0x1e16138`。下一步静态核对该循环边界与进度字段，再做有进度快照的后段默认轮，不把延长运行本身算进展。
+- [x] 本节点按纹理写入修复提交，保留stage4负面证据、source字节生命周期后续核验项及所有原有未提交诊断；无游戏数据/日志/截图入库。
+
 ## 继续执行 — 2026-11-29（BFXIL位域与默认加载任务）
 
 - [x] 复核最新默认`-window-submit`日志：标题job tid36已通过unit就绪轮询（`[tx]`/`[tx2]`各1次），之后持续活跃于runtime VA `0x29ec620..0x29ec9c0`及其调用者`0x29eae34`，`wait=0`；此前“仍卡在LightEvent等待”的推断不适用于当前构建。

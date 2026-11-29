@@ -5,6 +5,19 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Freeze deferred texel-write descriptors and publish complete records
+
+**Date:** 2026-11-29
+**Goal:** Resolve the asynchronous WriteTexture extent error exposed after the CPU sampling-loop fix.
+
+**Completed:** A minimal old-source regression reproduces a deferred array write resolving a reused guest object as an unrelated 128x128 single-layer texture. The real-dispatcher native fixture also rejects the old view-field decoding. Write records now retain immutable descriptor serials in their former padding word, keeping the 72-byte layout. Version 2 uses a release-published per-slot sequence; the JS reader waits for completion and never resolves a missing v2 serial through a reused pointer. View mip/layer decoding shares the existing canonical decoder. Texture-store identity and creation retain physical dimension, depth and mip count. Per-block-row repacking preserves independent image padding, with existing format conversion reused. Invalid descriptors/regions/data get bounded diagnostics and fail strict scene checks; regions are never clipped to hide a mismatch.
+
+**Validation so far:** Real dispatcher/window/view/allocation fixtures pass **4 tests under ASan/UBSan (8.015 s)**; the first six related browser regressions pass (2.0 s). Additional GPU coverage checks incomplete publication, storage shape collisions, array mip/layer pixels and BC3 block rows with image padding that is not an integer multiple of row stride. Relink succeeds with revision `d5aa58438ca5d552` and 0/136 parts recompiled; current browser gates/regressions pass **20 tests (9.4 s)** (`/tmp/nxweb-20261129-write-gates.log`). The updated legal array/view native fixture passes again (2.003 s). The strict default `-writes` run fails early at 89.585 s with GPU errors=0 but two explicit `textureWriteTarget` failures, both NVN 1D arrays (target 3). 35/37 writes applied; the failure is not hidden. The pinned native backend represents these as one-row 2D arrays with layer count in the NVN height. Added that representation, corrected decoded height, and added a three-layer GPU readback case. Current full gates/GPU regressions pass **21 tests (9.7 s)** (`/tmp/nxweb-20261129-write-array-gates.log`); the strict default `-write-array` run completes 152.638 s: 1803 draws, support 3606, bound 1803; **76/76 writes applied**, no GPU/pipeline/unreflected/upload/write errors or skip reasons. Real-present and target-dimension checks pass. Overall scene acceptance still **fails** at stage 4 / task 3 with a black screenshot. Tid36 has progressed into resource initialization, active at 0x27ac7a4 / 0x27ae9ec / 0x27aa640 / 0x2a04520 / 0x27af98c / 0x27add9c; stack samples include 0x27a9db4 -> 0x2776be8 -> 0x1f5cea4 -> 0x1e16138. Evidence: `/tmp/nxweb-20261129-c3-default-write-array.{log,json,png}`.
+
+**Not completed:** Complete loading/title acceptance. Deferred source-byte lifetime still needs separate verification if callers reuse source buffers before the replay consumes them.
+**Next goal:** Commit the validated write milestone with the negative scene result, then inspect the resource-initialization loop bounds and progress fields before a later default run with progress snapshots. Elapsed time alone remains insufficient evidence.
+**Evidence:** `/tmp/nxweb-20261129-write-{red,native-red,green,native-green}.log`; `tests/browser/texture-write-snapshots.spec.mjs`.
+
 ## A17 — Correct BFXIL destination bits in the active random-sampling loop
 
 **Date:** 2026-11-29

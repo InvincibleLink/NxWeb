@@ -11,6 +11,8 @@ const requireTargetDims = process.env.NXWEB_SCENE_REQUIRE_TARGET_DIMS === '1' ||
   process.env.NXWEB_SCENE_REQUIRE_WINDOW_DIMS === '1'; // legacy diagnostic option
 const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
+const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
+  'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError'];
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
   .filter(([name]) => !filter || name === filter)
   .map(([name, duration, exp]) => [name, Number(process.env.NXWEB_SCENE_DURATION_MS) || duration, exp])) {
@@ -21,10 +23,10 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     page.on('pageerror', (e) => errors.push(String(e)));
     const stem = `${prefix}-${name}${suffix}`;
     await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}`);
-    await page.waitForFunction((early) => window.__botwDone === true || (early &&
+    await page.waitForFunction(({early,reasons}) => window.__botwDone === true || (early &&
       ((window.__nxShaders?.replay?.gpuErrors?.count || 0) > 0 ||
-       ['pipelineError', 'bindGroup', 'frameError'].some((reason) =>
-         (window.__nxShaders?.replay?.reasons?.[reason] || 0) > 0))), stopOnError,
+       reasons.some((reason) =>
+         (window.__nxShaders?.replay?.reasons?.[reason] || 0) > 0))), {early:stopOnError,reasons:replayErrors},
                                { timeout: duration + 60000 });
     const result = await page.evaluate(() => ({ ...(window.__botw ||
       { logs: window.__nxLogs, shaders: window.__nxShaders }), nvnFirstFrame: window.__nxNvn }));
@@ -52,11 +54,6 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     expect(replay.draws).toBeGreaterThan(0);
     expect(replay.uniforms?.bound).toBeGreaterThan(0);
     expect(replay.uniforms?.uploadFailed).toBe(0);
-    if (requireLoadProgress) {
-      expect(experiment, 'load progression acceptance requires default guest state').toBe(0);
-      expect(transitions.some((t) => t.stage > 4),
-             'default loading must advance beyond the stage 4 gate').toBe(true);
-    }
     if (requireTargetDims) {
       const targets = replay.initHistory?.tgt || [];
       expect(targets.length, 'tracked target initialization evidence').toBeGreaterThan(0);
@@ -86,7 +83,12 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
       }
     }
     expect(replay.gpuErrors?.count, JSON.stringify(replay.gpuErrors?.messages)).toBe(0);
-    for (const reason of ['pipelineError', 'bindGroup', 'frameError'])
+    for (const reason of replayErrors)
       expect(replay.reasons?.[reason] || 0).toBe(0);
+    if (requireLoadProgress) {
+      expect(experiment, 'load progression acceptance requires default guest state').toBe(0);
+      expect(transitions.some((t) => t.stage > 4),
+             'default loading must advance beyond the stage 4 gate').toBe(true);
+    }
   });
 }

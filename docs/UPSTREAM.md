@@ -54,6 +54,14 @@ for present identity. `include/nvn.h` defines Window/Queue Acquire SUCCESS=0
 and NATIVE_ERROR=1; both paths now preserve those values. Vsync pacing and
 other incomplete window operations are separate from this identity repair.
 
+## Deferred texture writes (2026-11-29)
+
+Deferred texel writes reuse the canonical view decoder and block-row format
+conversion. The one-row 2D-array representation of NVN target 3 follows
+`nvn_mtl.m::tex_desc` in the pinned engine; its layer count is the NVN height,
+as in `nvn_tex.c::shape`. Local write-ring v2 stores an immutable descriptor
+serial in the former padding word and publishes each complete slot by sequence.
+
 ## Toolchain (record exact versions after bootstrap)
 
 | Tool | Version | Notes |

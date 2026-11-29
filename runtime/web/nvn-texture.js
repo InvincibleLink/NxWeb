@@ -318,7 +318,7 @@ function f16bits(v) {
   return s | (exp << 10) | man;
 }
 
-function convertRow(kind, src, srcOff, w, dst, dstOff, littleEndian) {
+export function convertRow(kind, src, srcOff, w, dst, dstOff, littleEndian) {
   const dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
   switch (kind) {
     case 'rgba8':
@@ -404,11 +404,14 @@ function viewDimension(desc) {
   switch (desc.target) {
     case 0: return { dimension: '1d', view: '1d' };
     case 2: return { dimension: '3d', view: '3d' };
+    // NVN stores a 1D array's layer count in height. WebGPU represents
+    // these rows with a height-one 2D array (as in the native backend).
+    case 3: return { dimension: '2d', view: '2d-array' };
     case 4: case 6: return { dimension: '2d', view: '2d-array' };
     case 8: return { dimension: '2d', view: 'cube' };
     case 9: return { dimension: '2d', view: 'cube-array' };
     case 1: case 7: return { dimension: '2d', view: '2d' };
-    default: return null;                         /* MSAA, arrays of 1D, buffer */
+    default: return null;                         /* MSAA, buffer */
   }
 }
 
@@ -440,7 +443,7 @@ export function decodeTexture(desc, layout, heap, hostBase) {
   if (hostBase < 0 || hostBase + layout.size > heap.length) return null;
   const levels = layout.levels;
   const is3d = desc.target === 2;
-  const width = desc.width, height = desc.target === 0 ? 1 : desc.height;
+  const width = desc.width, height = desc.target === 0 || desc.target === 3 ? 1 : desc.height;
   const depthOrArrayLayers = is3d ? (desc.depth || 1) : layout.layers;
   if (!width || !height) return null;
   if (width > 8192 || height > 8192) return null;

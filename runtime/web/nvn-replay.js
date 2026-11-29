@@ -13,7 +13,7 @@
 
 import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
-import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString } from './nvn-texture.js';
+import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString, convertRow } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
    24-bit packed formats have no WebGPU equivalent and are omitted; an attribute
@@ -186,7 +186,10 @@ export class NvnReplayer {
      texture that name the same storage are the same image; looking the store
      up first is also what keeps sampling a just-rendered target correct. */
   storageKey(desc, wgsl) {
-    return desc.guest + ':' + desc.width + 'x' + desc.height + ':' + wgsl;
+    const extent = textureExtent(desc);
+    return desc.guest + ':' + desc.width + 'x' + desc.height + ':' + wgsl + ':' +
+      (extent ? extent.dimension + ':' + extent.size[2] : desc.target + ':' + desc.depth) +
+      ':' + Math.max(1, desc.levels || 1);
   }
 
   /* Storage address -> first uploaded texture (see the present handler). */
@@ -330,7 +333,7 @@ export class NvnReplayer {
         size: extent.size, dimension: extent.dimension, format: fb.wgsl,
         mipLevelCount: Math.max(1, desc.levels || 1),
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
-               GPUTextureUsage.COPY_SRC,
+               GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
       });
       const entry = { tex, view: tex.createView({ dimension: extent.viewDimension }), format: fb.wgsl,
                       width: desc.width, height: desc.height, rt: true };
@@ -400,31 +403,35 @@ export class NvnReplayer {
   }
 
   /* Descriptor from an NVNtexture pointer into a plain object. */
-  descFromPtr(ptr) {
+  descFromPtr(ptr, snapshot = 0) {
     const m = this.getModule();
-    if (!m || !ptr || typeof m._nx_nvn_tex_ptr_desc !== 'function') return null;
-    if (!m._nx_nvn_tex_ptr_desc(ptr, 0)) return null;
+    if (!m || !ptr) return null;
+    if (snapshot ? !m._nx_nvn_tex_snap?.(snapshot) : !m._nx_nvn_tex_ptr_desc?.(ptr, 0)) return null;
     const sc = Number(m._nx_nvn_tex_scratch()) >>> 0;
     const w = new Uint32Array(m.HEAPU8.buffer, sc, 24);
     const fb = formatBinding(w[4]);
     if (!fb) return null;
-    return { storage: w[0] + w[1] * 4294967296, width: w[6], height: w[7],
+    const storage = w[0] + w[1] * 4294967296;
+    return { storage, guest: storage, width: w[6], height: w[7], depth: w[8], target: w[5],
              levels: Math.max(1, w[9]), format: w[4], wgsl: fb.wgsl };
   }
 
   /* Create/lookup a texture for a descriptor without uploading guest bytes. */
   ensureStoreTexture(device, d) {
     if (!d || !d.width || !d.height) return null;
-    const key = d.storage + ':' + d.width + 'x' + d.height + ':' + d.wgsl;
+    const key = this.storageKey(d, d.wgsl);
     const hit = this.store.get(key);
     if (hit) return hit;
     try {
+      const extent = textureExtent(d), fb = formatBinding(d.format);
+      if (!extent) return null;
       const tex = device.createTexture({
-        size: [d.width, d.height, 1], format: d.wgsl, mipLevelCount: d.levels,
+        size: extent.size, dimension: extent.dimension, format: d.wgsl, mipLevelCount: d.levels,
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-               GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
+               GPUTextureUsage.COPY_SRC |
+               (fb.block || d.wgsl === 'rgb9e5ufloat' || extent.dimension === '1d' ? 0 : GPUTextureUsage.RENDER_ATTACHMENT),
       });
-      const e = { tex, view: tex.createView(), format: d.wgsl,
+      const e = { tex, view: tex.createView({ dimension: extent.viewDimension }), format: d.wgsl,
                   width: d.width, height: d.height };
       this.store.set(key, e);
       return e;
@@ -481,72 +488,84 @@ export class NvnReplayer {
     const count = Number(m._nx_nvn_tex_write_count()) >>> 0;
     const size = Number(m._nx_nvn_tex_write_size()) >>> 0;
     const cap = Number(m._nx_nvn_tex_write_cap()) >>> 0;
-    if (!addr || !size || !count) { this.writesSeen = count; return; }
+    const version = m._nx_nvn_tex_write_version?.() || 1;
+    if (!addr || !size || !cap || !count) { this.writesSeen = count; return; }
     if (this.writesSeen === undefined || count - this.writesSeen > cap)
       this.writesSeen = Math.max(0, count - cap);
     if (count === this.writesSeen) return;
     const u = new Uint32Array(m.HEAPU8.buffer, addr, (cap * size) / 4);
     const heap = m.HEAPU8;
-    let applied = 0;
+    let applied = 0, seen = this.writesSeen;
     for (let i = this.writesSeen; i < count; i++) {
       const o = ((i % cap) * size) / 4;
-      const texPtr = u[o + 1];
-      if (!texPtr || !m._nx_nvn_tex_ptr_desc(texPtr, 0)) continue;
-      const sc = Number(m._nx_nvn_tex_scratch()) >>> 0;
-      const w = new Uint32Array(m.HEAPU8.buffer, sc, 24);
-      const fmt = w[4], dW = w[6], dH = w[7], levels = Math.max(1, w[9]);
-      const storage = w[0] + w[1] * 4294967296;
-      const fb = formatBinding(fmt);
-      if (!fb || !dW || !dH) continue;
-      const key = storage + ':' + dW + 'x' + dH + ':' + fb.wgsl;
-      let e = this.store.get(key);
-      if (!e) {
-        try {
-          const extent = textureExtent({ target: w[5], width: dW, height: dH, depth: w[8] });
-          if (!extent) {
-            this.skip('textureWriteTarget');
-            if (this.reasons.textureWriteTarget === 1)
-              this.push('nvn-replay: unsupported texture write target=' + w[5]);
-            continue;
-          }
-          const tex = device.createTexture({
-            size: extent.size, dimension: extent.dimension,
-            format: fb.wgsl, mipLevelCount: levels,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-                   (fb.block || fb.wgsl === 'rgb9e5ufloat' ? 0 : GPUTextureUsage.RENDER_ATTACHMENT) |
-                   GPUTextureUsage.COPY_SRC,
-          });
-          e = { tex, view: tex.createView({ dimension: extent.viewDimension }),
-                format: fb.wgsl, width: dW, height: dH };
-          this.store.set(key, e);
-          this.texWritten = (this.texWritten || 0) + 1;
-          if (this.texWritten === 1)
-            this.push('nvn-replay: first texel write ' + dW + 'x' + dH + ' ' + fb.wgsl);
-        } catch (err) { continue; }
+      // The count reserves a slot; its release-published sequence commits it.
+      if (version >= 2 && Atomics.load(u, o) !== ((i + 1) >>> 0)) break;
+      const r = u.slice(o, o + size / 4);
+      if (version >= 2 && Atomics.load(u, o) !== r[0]) break;
+      seen = i + 1;
+      const texPtr = r[1], snapshot = version >= 2 ? r[11] : 0;
+      const d = version >= 2 && !snapshot ? null : this.descFromPtr(texPtr, snapshot);
+      const note = { sequence: i + 1, texture: texPtr, snapshot,
+        target: d?.target, format: d?.format, width: d?.width, height: d?.height, depth: d?.depth,
+        level: r[2], layer: r[3], region: [...r.slice(5,11)].map((v) => v | 0) };
+      this.writeHistory ||= [];
+      this.writeHistory.push(note);
+      if (this.writeHistory.length > 8) this.writeHistory.shift();
+      const fail = (reason) => {
+        this.skip(reason);
+        this.writeDiagnostics ||= [];
+        if (this.writeDiagnostics.length < 8) {
+          this.writeDiagnostics.push({...note,reason});
+          this.push('[tex-write] ' + JSON.stringify({...note,reason}));
+        }
+      };
+      if (!d) { fail('textureWriteDescriptor'); continue; }
+      const e = this.ensureStoreTexture(device, d);
+      if (!e) { fail('textureWriteTarget'); continue; }
+      const level = r[2], layer = r[3];
+      const [x,y,z,cw,ch,cd] = note.region;
+      const mw = Math.max(1,e.tex.width >> level), mh = Math.max(1,e.tex.height >> level);
+      const md = e.tex.dimension === '3d' ? Math.max(1,e.tex.depthOrArrayLayers >> level) : e.tex.depthOrArrayLayers;
+      if (level >= e.tex.mipLevelCount || x < 0 || y < 0 || z < 0 || cw <= 0 || ch <= 0 || cd <= 0 ||
+          x + cw > mw || y + ch > mh || layer + z + cd > md) {
+        fail('textureWriteRegion'); continue;
       }
-      const level = u[o + 2], layer = u[o + 3];
-      const x = u[o + 5] | 0, y = u[o + 6] | 0, z = u[o + 7] | 0;
-      const cw = u[o + 8] | 0, ch = u[o + 9] | 0, cd = Math.max(1, u[o + 10] | 0);
-      if (!cw || !ch) continue;
-      const info = fmtInfo(fmt);
-      const bpb = info.bpb || 4;
-      const strideRow = (u[o + 14] || u[o + 15]) ? u[o + 14] + u[o + 15] * 4294967296 : cw * bpb;
-      const strideImg = (u[o + 16] || u[o + 17]) ? u[o + 16] + u[o + 17] * 4294967296 : strideRow * ch;
-      const src = u[o + 12] + u[o + 13] * 4294967296;
+      const info = fmtInfo(d.format), fb = formatBinding(d.format);
+      const rowBytes = Math.ceil(cw / info.bw) * info.bpb, rows = Math.ceil(ch / info.bh);
+      if (!info.bpb || x % info.bw || y % info.bh ||
+          (cw % info.bw && x + cw !== mw) || (ch % info.bh && y + ch !== mh)) {
+        fail('textureWriteRegion'); continue;
+      }
+      const signed64 = (index) => Number(BigInt.asIntN(64, BigInt(r[index]) | BigInt(r[index+1]) << 32n));
+      const strideRow = signed64(14) || rowBytes, strideImg = signed64(16) || strideRow * rows;
+      const src = r[12] + r[13] * 4294967296;
       const host = this.hostOffset(src);
-      if (host < 0) continue;
-      const total = Math.min(strideImg * (cd - 1) + strideRow * ch, heap.length - host);
-      if (total <= 0) continue;
+      const raw = ['raw','copy','rgba16f'].includes(fb.kind);
+      const outRow = raw ? rowBytes : cw * (['r16','f32r16'].includes(fb.kind) ? 2 : 4);
+      const bytes = outRow * rows * cd;
+      if (host < 0 || !Number.isSafeInteger(bytes) || bytes > heap.length) {
+        fail('textureWriteData'); continue;
+      }
+      // Repack block rows/slices: NVN image stride can include arbitrary padding
+      // (or be negative), while WebGPU expresses it as a whole row count.
+      const data = new Uint8Array(bytes);
+      let valid = true;
+      for (let slice = 0; slice < cd && valid; slice++) for (let row = 0; row < rows; row++) {
+        const offset = host + slice * strideImg + row * strideRow;
+        const dest = (slice * rows + row) * outRow;
+        if (offset < 0 || offset + rowBytes > heap.length) { valid = false; break; }
+        if (raw) data.set(heap.subarray(offset,offset + rowBytes),dest);
+        else if (!convertRow(fb.kind,heap,offset,cw,data,dest,true)) { valid = false; break; }
+      }
+      if (!valid) { fail('textureWriteData'); continue; }
       try {
-        device.queue.writeTexture(
-          { texture: e.tex, mipLevel: Math.min(level, levels - 1), origin: [x, y, layer + z] },
-          heap.subarray(host, host + total),
-          { bytesPerRow: strideRow, rowsPerImage: ch },
-          { width: cw, height: ch, depthOrArrayLayers: cd });
+        device.queue.writeTexture({ texture:e.tex, mipLevel:level, origin:[x,y,layer+z] }, data,
+          { bytesPerRow:outRow, rowsPerImage:rows },
+          { width:Math.ceil(cw/info.bw)*info.bw, height:rows*info.bh, depthOrArrayLayers:cd });
         applied++;
-      } catch (err) { /* region outside the texture */ }
+      } catch (err) { fail('textureWriteError'); }
     }
-    this.writesSeen = count;
+    this.writesSeen = seen;
     this.writesApplied = (this.writesApplied || 0) + applied;
   }
 
