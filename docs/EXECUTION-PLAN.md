@@ -6,10 +6,10 @@
 ## 继续执行 — 2026-12-05（恢复producer指针图取证）
 
 - [x] 复核HEAD f81e6a6及保留工作树；341 MiB wasm仍在，旧/tmp证据已不存在。此前producer-graph缺少当前可验证的最终产物，按中断/待复验处理，不计通过。
-- [x] 只读接口当前源码重新验证：3项浏览器用例通过（7.1 s），日志 `/tmp/nxweb-20261205-readback-check.log`。
+- [x] 只读接口当前源码重新验证：3项浏览器用例通过（7.1 s），日志 `/tmp/nxweb-20261205-readback-check.log`。首轮全门禁35通过、R1因RomFS 30 s读取超时失败；相同代码R1单独重跑通过（892 ms），未调超时，相同代码全门禁重跑 **36/36 passed (11.6 s)**，日志 `/tmp/nxweb-20261205-readback-gates-r2.log`。
 - [x] 默认200 s `-producer-graph`已完成，exp0，实际24节点全部回读成功；自然stage11/task6、27935 replay draws、GPU0、77/77 writes，后台子集通过，标题仍未验收。证据前缀 `/tmp/nxweb-20261205-c3-default-producer-graph`。
 - [x] 实际delegate位于0xb9a0b4c0，包含PlacementMgr=this0xb9a0b380、直接回调0x2c2fba0。对象+0x198为0，+0x1a0线程heap为0xb9a37830；本地指令0x2c3191c把+0x198传给模型创建，不能仅归为Thread TLS问题。
-- [x] 静态继续定位0x2c3790c调用heap创建0x2a52160，请求三选一0x14800000/0x0da00000/0x08f00000；0x2c37910写入PlacementMgr+0x198，0x2c37944再写ModelMgr+0x10。下一步验证此路径实际是否执行、返回值与parent heap，尚不能直接断言OOM。
+- [x] 静态继续定位0x2c3790c调用heap创建0x2a52160，请求三选一0x14800000/0x0da00000/0x08f00000；0x2c37910写入PlacementMgr+0x198，0x2c37944再写ModelMgr+0x10。下一步验证此路径实际是否执行、返回值与parent heap，尚不能直接断言OOM。正式probes追加request/result/forward三点，每点12条上限，完整重建已启动（revision 19b2d1c2debbd372，上一可验证wasm为b0d307db9b00cb9a）；后续全门禁及200 s默认实测通过脚本严格串行执行，任一步失败立即停止后继步骤。日志 `/tmp/nxweb-20261205-placement-heap-{build,gates,scene}.log`；新增request日志也会触发parent heap只读指针图，与Thread图共用最多4根上限。不修改已生成C。
 
 ## 继续执行 — 2026-11-30（producer当前heap生命周期）
 
