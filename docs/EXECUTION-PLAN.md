@@ -3,13 +3,24 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-05（RomFS缓存预算根因修复）
+
+- [x] 新只读启动快照定位SystemManagers64.0016 MiB来自FileDeviceMgr64.0007 MiB；本地HLE `nx_fs_query_rom_cache`固定返回64 MiB，但`nx_fs_mount_rom`从未使用guest cache，RomFS index/Range读取由宿主维护。公开sead FileDeviceMgr源码只作调用语义参考，本地实际构造/快照确认游戏按查询值分配并长期保留。不能通过改guest堆大小绕过。
+- [x] 新ASan/UBSan最小回归在旧实现明确失败（64位cache query值断言），修复只将ROM缓存需求报告为宿主实际需要的0；覆盖输出canary、零缓存挂载、真实HLE open/size/read/close及不存在路径/ROM写入拒绝。修复后通过（0.925 s）。日志 `/tmp/nxweb-20261205-rom-cache-{red,green}.log`。AOC未支持路径不在本改动范围。
+- [x] 同lifter19b2d1c2debbd372 / -O1增量构建完成，36项门禁全部通过（12.1 s）；日志 `/tmp/nxweb-20261205-rom-cache-{build,gates}.log`。
+- [x] 新默认轮149.271 s严格失败，但**自然进入stage12/task6**；FileDeviceMgr降至0.000740 MiB，328 MiB模型堆返回有效0xb5a37830，11次节点分配均非空、无no-heap/iterate-null。26644 replay draws、GPU0、77/77 writes。新失败为present invalid及2个pipeline根因（vertex offset/stride、interstage interpolation），PNG仍黑，不计标题/300 s通过。证据 `/tmp/nxweb-20261205-c3-default-rom-cache.{json,log,png,heap.json}`。
+- [~] 已定位present新失败：原TLS0x0e000000位于guest堆内，先前被未使用缓存遮掩；新布局window0xe2ad1e0，日志109508新线程TLS0xe2ad000清零后109545开始present invalid。TLS单调递增还会越过异常上下文0xe300000。下一步迁入模块/栈之间的独立保留区、按已join才回收的线程slot复用；shader两项另立待办，不掩盖新错误。
+
 ## 继续执行 — 2026-12-05（heap探针构建续接）
 
 - [x] 核实上一19b2d1c2debbd372构建在main提升阶段中断，manifest尚未生成、无在运行进程，门禁/场景日志未生成；不计构建或复验完成。旧日志保留为`/tmp/nxweb-20261205-placement-heap-build-interrupted.log`。
 - [x] 同源码完整构建完成（19b2d1c2debbd372 / -O1 / 136分片），36项门禁全部通过（13.0 s）；日志 `/tmp/nxweb-20261205-placement-heap-{build,gates}.log`。
 - [x] 默认场景完整202.705 s，exp0，自然stage11/task6，24146 replay draws、GPU0、77/77 writes；后台子集PASS，PNG实看仍黑，标题未验收。证据 `/tmp/nxweb-20261205-c3-default-placement-heap.{log,json,png,heap.json,trace.log}`。
 - [x] request/result/forward各1条：PlacementMgr0xb9a0b380向OpenWorldStage父堆0xb9a0b250请求0x14800000（328 MiB），返回NULL并传给ModelMgr0xb0fb1d88。之后再次11次no-heap/NULL insert，calc不退出。父堆对象+0x40的size为0x135f4db0（309.956 MiB），其父GameScene size为0x17f405c0（383.251 MiB）；本地构造0x225e0c8确认+0x40存size。因此请求已超过父堆总容量，不能归因于TLS丢值或仅碎片化。上游为何给出过小预算尚待验证。
-- [~] 下一步沿实际parent链取各级堆容量/空闲块，定位GameScene/OpenWorldStage预算来源；不硬增内存、不改guest请求大小。
+- [x] 已提交取证里程碑`ff85ad8`，原有未提交工作完整保留。
+- [x] 同wasm串行 `-heap-ancestors`完成204.675 s：stage11/task6、24019 replay draws、GPU0、77/77 writes，后台子集PASS。已回读6级祖先：RootHeap3088 MiB→TaskMgr2988.102→RootTask2988.026→System383.254→GameScene383.251→OpenWorldStage309.956。OpenWorldStage free block283.031 MiB。证据 `/tmp/nxweb-20261205-c3-default-heap-ancestors.{json,log,heap.json,png}`。
+- [x] `-heap-children`完整201.649 s：stage11/task6、26215 replay draws、GPU0、77/77 writes，后台子集PASS。六级child prefix全部读取成功；RootTask的KingSystem子堆2604.340 MiB是主要占用，另有System383.254 MiB。GameScene其余子堆含Terrain25、Ui28、MemoryResidentActor10、ForBaseProcDual8 MiB。free list已从next(+0xe8)遍历；此前从prev起只能读末块的诊断限制已修正。证据 `/tmp/nxweb-20261205-c3-default-heap-children.{json,log,heap.json,png}`。
+- [~] 同wasm串行200 s `-heap-reservations`继续检查KingSystem大额子堆：祖先及>1 GiB分支共享最多12堆，每堆32 free/child上限，无guest写入。日志 `/tmp/nxweb-20261205-heap-reservations-scene.log`。静态已确认guest自身固定调用SetMemoryHeapSize(0xc3000000)，不能假设提高HLE pool就能改变此预算。
 
 ## 继续执行 — 2026-12-05（恢复producer指针图取证）
 

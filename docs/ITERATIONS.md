@@ -5,6 +5,22 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## FS — Report the actual host RomFS cache requirement
+
+**Date:** 2026-12-05
+**Root cause found:** Bounded heap snapshots identify FileDeviceMgr retaining 64.0007 MiB. The HLE cache-size query advertises a fixed 64 MiB, although its MountRom implementation only records mount names and all index/Range I/O uses host storage. The guest allocates the advertised bytes and keeps them in an adjusted heap. Public sead source corroborates the query→allocate→mount contract; local code/snapshots establish the actual behavior.
+**Change:** Report zero required guest cache for this host backend. No guest heap/request or task/list state is changed. AOC support remains separate.
+**Validation:** The new ASan/UBSan fixture fails on the old query and passes after the fix (0.925 s). It checks the 64-bit output and surrounding canaries, mounts with no cache, opens/reads/closes a synthetic RomFS file through the real HLE, and verifies missing-file/ROM-write errors. Incremental O1 build and 36/36 browser gates (12.1 s) pass; a serial strict 300 s default scene is active, including a bounded startup heap snapshot. The strict scene stops at 149.271 s on new present/pipeline errors, but naturally reaches stage 12/task 6. FileDeviceMgr is 0.000740 MiB, the 328 MiB model heap returns 0xb5a37830, and all eleven node allocations are nonnull (zero no-heap/null-iterate records). 26644 replay draws, GPU errors zero, 77/77 writes. PNG remains black. This validates the cache/heap fix, not title or 300 s acceptance. New present corruption is traced to old TLS pages inside the guest heap: thread TLS 0xe2ad000 is cleared immediately before window 0xe2ad1e0 becomes invalid. TLS relocation/reuse and two shader pipeline errors are next.
+**Evidence:** `/tmp/nxweb-20261205-rom-cache-{red,green,build,gates,scene}.log`.
+
+## Diagnostics — Bound ancestor, free-list and child-heap snapshots
+
+**Date:** 2026-12-05
+**Completed:** Optional readback records up to twelve ancestor/large-reservation heaps, at most 32 free-block headers and 32 child prefixes per heap, plus the existing bounded pointer graph. Layout offsets are verified against this binary's constructors. ExpHeap free lists are restricted to the verified vtable and start at next, not previous. Startup-root readback is opt-in with an aligned validated guest VA; no guest writes.
+**Actual evidence:** Serial same-wasm ancestors (204.675 s) and children (201.649 s) runs both pass backend checks, reach natural stage 11/task 6, write 77/77 textures and report zero GPU errors. The children run records 26215 replay draws. RootHeap3088 MiB→TaskMgr2988.102→RootTask2988.026→System383.254→GameScene383.251→OpenWorldStage309.956. KingSystem2604.340 MiB holds ResourceMgrTask1619.089 MiB and OverlayArena375.091 MiB among other reservations. The thirty-two-child cap means the KingSystem child list is partial. These numbers do not establish that its resource budgets are wrong.
+**Narrowing:** The 60 s startup run (backend subset passes) reads SystemManagers→FileDeviceMgr, identifying the unused 64 MiB cache advertised by the host HLE. The inspected final reservations PNG remains black; no title acceptance.
+**Evidence:** `/tmp/nxweb-20261205-c3-default-{heap-ancestors,heap-children,heap-reservations,system-managers}.{json,log,png,heap.json}`.
+
 ## Runtime investigation — Placement heap request exceeds its parent
 
 **Date:** 2026-12-05

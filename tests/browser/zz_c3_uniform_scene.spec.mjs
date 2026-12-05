@@ -14,6 +14,9 @@ const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1
 const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
   'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError'];
 const captureHeapEvidence = process.env.NXWEB_SCENE_HEAP_EVIDENCE === '1';
+const startupHeapRoot = Number(process.env.NXWEB_SCENE_HEAP_STARTUP_ROOT) || 0;
+if(startupHeapRoot&&(!Number.isSafeInteger(startupHeapRoot)||startupHeapRoot<0x1000||startupHeapRoot>0xffffffff||startupHeapRoot%8))
+  throw new Error('NXWEB_SCENE_HEAP_STARTUP_ROOT must be an aligned guest VA');
 const traceLateStacks = process.env.NXWEB_SCENE_TRACE_STACKS === '1';
 const stallMs = Number(process.env.NXWEB_SCENE_STOP_ON_STALL_MS) || 0;
 const progressInterval = Number(process.env.NXWEB_SCENE_PROGRESS_INTERVAL_MS) || 0;
@@ -52,10 +55,12 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
           writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
       },logCursor).then(async({trace,logCursor:next,...r}) => {
         logCursor=next;
+        if(captureHeapEvidence&&startupHeapRoot&&!heapCells.has('0x'+startupHeapRoot.toString(16)))
+          trace.unshift(`[heap-budget] request startup_u32=1 parent_va=0x${startupHeapRoot.toString(16)}`);
         if(trace.length)fs.appendFileSync(stem+'.trace.log',trace.join('\n')+'\n');
         if(captureHeapEvidence)for(const line of trace){
           const thread=line.match(/\[calc-node\] no-heap .*tls_heap_cell_va=(0x[0-9a-f]+)/);
-          const parent=line.match(/\[placement-heap\] request .*parent_va=(0x[0-9a-f]+)/);
+          const parent=line.match(/\[(?:placement-heap|heap-budget)\] request .*parent_va=(0x[0-9a-f]+)/);
           const match=thread||parent,kind=thread?'thread':'parent-heap';
           if(!match||heapCells.has(match[1])||heapCells.size>=4)continue;
           heapCells.add(match[1]);
@@ -79,8 +84,50 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
             }
             return nodes;
           },off);
+          const ancestors=parent?await page.evaluate(async root=>{
+            // Heap ABI is inferred from this binary's constructors, not a
+            // portable sead layout. Keep raw prefixes for offline verification.
+            const heaps=[],seen=new Set(),pending=[];let address=root;
+            for(let depth=0;depth<12;depth++){
+              while((address<0x1000||seen.has(address))&&pending.length)address=pending.shift();
+              if(address<0x1000||seen.has(address))break;
+              seen.add(address);
+              const dump=await window.__nxDump(address,512);
+              const heap={off:address,dump,freeBlocks:[],children:[]};heaps.push(heap);
+              if(dump.error)break;
+              const bytes=Uint8Array.from(dump.hex.match(/../g),x=>parseInt(x,16));
+              const view=new DataView(bytes.buffer),u64=i=>view.getBigUint64(i,true);
+              // ExpHeap's free-list node offset is stored at +0xf4. Read each
+              // block header only; never walk user allocation payloads.
+              const sentinel=address+0xe0,offset=view.getInt32(0xf4,true);
+              let node=Number(u64(0xe8));const blocks=new Set();
+              for(let n=0;u64(0)===0x3bb3cf8n&&n<32&&node!==sentinel&&node>=0x1000&&node<=0xffffffff&&!blocks.has(node);n++){
+                blocks.add(node);const block=node-offset;
+                if(!Number.isSafeInteger(block)||block<0x1000||block>0xffffffff)break;
+                const raw=await window.__nxDump(block,32);heap.freeBlocks.push({off:block,dump:raw});
+                if(raw.error||offset<0||offset+16>32)break;
+                const b=Uint8Array.from(raw.hex.match(/../g),x=>parseInt(x,16));
+                node=Number(new DataView(b.buffer).getBigUint64(offset+8,true));
+              }
+              const childOffset=view.getInt32(0x64,true),childSentinel=address+0x50;
+              node=Number(u64(0x58));const children=new Set();
+              for(let n=0;childOffset===0x68&&n<32&&node!==childSentinel&&node>=0x1000&&node<=0xffffffff&&!children.has(node);n++){
+                children.add(node);const child=node-childOffset;
+                const raw=await window.__nxDump(child,128);heap.children.push({off:child,dump:raw});
+                if(raw.error)break;
+                const b=Uint8Array.from(raw.hex.match(/../g),x=>parseInt(x,16));
+                const childView=new DataView(b.buffer);
+                // After ancestors, inspect large sibling reservations too.
+                // The shared twelve-heap bound still limits all traversal.
+                if(childView.getBigUint64(0x40,true)>0x2000000n&&!seen.has(child)&&pending.length<32)pending.push(child);
+                node=Number(childView.getBigUint64(childOffset+8,true));
+              }
+              const next=u64(8);if(next>0xffffffffn||next%8n)break;address=Number(next);
+            }
+            return heaps;
+          },off):[];
           const dump=graph[0]?.dump||{error:'no graph root'};
-          const evidence={kind,line,off,dump,graph};heapEvidence.push(evidence);
+          const evidence={kind,line,off,dump,graph,ancestors};heapEvidence.push(evidence);
           fs.writeFileSync(stem+'.heap.json',JSON.stringify(heapEvidence,null,2));
           console.log('heap evidence',JSON.stringify({cell:match[1],off,len:dump.len,error:dump.error}));
         }

@@ -154,3 +154,7 @@ the fixture requests it with the base BC feature only when advertised.
 ## Thread heap investigation references (2026-12-05)
 
 The public [sead Thread implementation](https://github.com/open-ead/sead/blob/master/modules/src/thread/nin/seadThreadNin.cpp) documents installing the Thread pointer in TLS before running the task. The public [PlacementMgr source](https://github.com/zeldaret/botw/blob/master/src/KingSystem/Map/mapPlacementMgr.cpp) identifies its DelegateThread construction and thread-heap argument. These are naming/control-flow references only; the inspected local 1.6.0 instructions and read-only snapshots determine actual layouts and behavior. No upstream game/decompilation source is copied into this repository.
+
+## RomFS mount-cache contract (2026-12-05)
+
+The public [sead FileDeviceMgr](https://github.com/open-ead/sead/blob/master/modules/src/filedevice/seadFileDeviceMgr.cpp) calls QueryMountRomCacheSize, allocates the reported bytes, and passes that allocation to MountRom. This is an API-flow reference, not a claim of matching binary layout. NxWeb's existing host index/Range backend does not use that guest buffer, so its query now reports zero required guest cache instead of an unused fixed 64 MiB. The implementation and synthetic regression are local; no upstream source is copied.

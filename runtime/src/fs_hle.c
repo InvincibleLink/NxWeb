@@ -128,7 +128,11 @@ static int vfile_resize(FsFile *f, uint64_t size) {
 
 /* ---------- mount / query ---------- */
 void nx_fs_query_rom_cache(Ctx *c) {
-  if (c->x[0]) nx_st64(c, c->x[0], 0x4000000ull);
+  /* The Range backend owns its index/cache on the host. MountRom below does
+     not consume the SDK's guest cache buffer, so its required size is zero.
+     Advertising a placeholder 64 MiB made FileDeviceMgr retain that unused
+     allocation and starved the later scene/model heaps. */
+  if (c->x[0]) nx_st64(c, c->x[0], 0);
   c->x[0] = 0;
 }
 void nx_fs_query_aoc_cache(Ctx *c) {
