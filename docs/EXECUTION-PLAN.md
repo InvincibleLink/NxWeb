@@ -3,6 +3,14 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-05（heap探针构建续接）
+
+- [x] 核实上一19b2d1c2debbd372构建在main提升阶段中断，manifest尚未生成、无在运行进程，门禁/场景日志未生成；不计构建或复验完成。旧日志保留为`/tmp/nxweb-20261205-placement-heap-build-interrupted.log`。
+- [x] 同源码完整构建完成（19b2d1c2debbd372 / -O1 / 136分片），36项门禁全部通过（13.0 s）；日志 `/tmp/nxweb-20261205-placement-heap-{build,gates}.log`。
+- [x] 默认场景完整202.705 s，exp0，自然stage11/task6，24146 replay draws、GPU0、77/77 writes；后台子集PASS，PNG实看仍黑，标题未验收。证据 `/tmp/nxweb-20261205-c3-default-placement-heap.{log,json,png,heap.json,trace.log}`。
+- [x] request/result/forward各1条：PlacementMgr0xb9a0b380向OpenWorldStage父堆0xb9a0b250请求0x14800000（328 MiB），返回NULL并传给ModelMgr0xb0fb1d88。之后再次11次no-heap/NULL insert，calc不退出。父堆对象+0x40的size为0x135f4db0（309.956 MiB），其父GameScene size为0x17f405c0（383.251 MiB）；本地构造0x225e0c8确认+0x40存size。因此请求已超过父堆总容量，不能归因于TLS丢值或仅碎片化。上游为何给出过小预算尚待验证。
+- [~] 下一步沿实际parent链取各级堆容量/空闲块，定位GameScene/OpenWorldStage预算来源；不硬增内存、不改guest请求大小。
+
 ## 继续执行 — 2026-12-05（恢复producer指针图取证）
 
 - [x] 复核HEAD f81e6a6及保留工作树；341 MiB wasm仍在，旧/tmp证据已不存在。此前producer-graph缺少当前可验证的最终产物，按中断/待复验处理，不计通过。

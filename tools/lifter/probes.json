@@ -173,6 +173,43 @@
       ],
       "limit": 8,
       "if": "c->x[9] == 0"
+    },
+    {
+      "va": "0x02c3790c",
+      "fmt": "[placement-heap] request placement_va=%#llx size_u64=%#llx parent_va=%#llx direction_u64=%#llx lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[19])",
+        "(unsigned long long)(c->x[0])",
+        "(unsigned long long)(c->x[2])",
+        "(unsigned long long)(c->x[4])",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 12
+    },
+    {
+      "va": "0x02c37910",
+      "fmt": "[placement-heap] result placement_va=%#llx heap_va=%#llx parent_va=%#llx lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[19])",
+        "(unsigned long long)(c->x[0])",
+        "(unsigned long long)(c->x[21])",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 12
+    },
+    {
+      "va": "0x02c37944",
+      "fmt": "[placement-heap] forward placement_va=%#llx model_mgr_va=%#llx heap_va=%#llx lr_va=%#llx tid_u32=%u\n",
+      "args": [
+        "(unsigned long long)(c->x[19])",
+        "(unsigned long long)(c->x[9])",
+        "(unsigned long long)(c->x[8])",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 12
     }
   ]
 }

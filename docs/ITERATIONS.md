@@ -5,6 +5,14 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime investigation — Placement heap request exceeds its parent
+
+**Date:** 2026-12-05
+**Verified:** Full revision 19b2d1c2debbd372/O1 build completes, followed serially by 36/36 browser gates (13.0 s) and the default scene (202.705 s). Natural stage 11/task 6, 24146 replay draws, GPU errors zero and 77/77 writes. Backend checks pass; inspected PNG remains black. No title acceptance.
+**Cause narrowed:** The actual initializer requests 0x14800000 (328 MiB) from parent 0xb9a0b250, returns NULL, and forwards NULL to ModelMgr. Parent vtable 0x3bb3cf8 and name resolve to OpenWorldStage; its size at +0x40 is 0x135f4db0 (309.956 MiB), already smaller than the request. Its parent GameScene has size 0x17f405c0 (383.251 MiB). Actual constructor 0x225e0c8 stores the supplied size at +0x40. Later 11 no-heap branches again insert NULL nodes. This is not an unexecuted initializer, lost TLS slot, or fragmentation alone. The upstream budget error remains unproven.
+**Next:** Read the actual ancestor heap capacities and free-block lists, then identify their budget calculations. Do not enlarge a guest heap or change the request to conceal the shortage.
+**Evidence:** `/tmp/nxweb-20261205-placement-heap-{build,gates,scene}.log`, `/tmp/nxweb-20261205-c3-default-placement-heap.{log,json,png,heap.json,trace.log}`. Earlier interrupted build is retained separately and is not counted as success.
+
 ## Runtime investigation — Placement callback and missing explicit heap
 
 **Date:** 2026-12-05

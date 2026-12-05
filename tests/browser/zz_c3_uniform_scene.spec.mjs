@@ -54,12 +54,14 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         logCursor=next;
         if(trace.length)fs.appendFileSync(stem+'.trace.log',trace.join('\n')+'\n');
         if(captureHeapEvidence)for(const line of trace){
-          const match=line.match(/\[calc-node\] no-heap .*tls_heap_cell_va=(0x[0-9a-f]+)/);
+          const thread=line.match(/\[calc-node\] no-heap .*tls_heap_cell_va=(0x[0-9a-f]+)/);
+          const parent=line.match(/\[placement-heap\] request .*parent_va=(0x[0-9a-f]+)/);
+          const match=thread||parent,kind=thread?'thread':'parent-heap';
           if(!match||heapCells.has(match[1])||heapCells.size>=4)continue;
           heapCells.add(match[1]);
-          // The producer's instruction reads its selected Thread.currentHeap
-          // at +0xb0. Dump the owned Thread object for offline class analysis.
-          const off=Number(match[1])-0xb0;
+          // Read the selected parent heap directly, or the Thread object whose
+          // currentHeap cell the producer reads at +0xb0. No guest writes.
+          const off=Number(match[1])-(thread?0xb0:0);
           const graph=await page.evaluate(async root=>{
             const queue=[{off:root,depth:0}],seen=new Set(),nodes=[];
             while(queue.length&&nodes.length<24){
@@ -78,7 +80,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
             return nodes;
           },off);
           const dump=graph[0]?.dump||{error:'no graph root'};
-          const evidence={line,off,dump,graph};heapEvidence.push(evidence);
+          const evidence={kind,line,off,dump,graph};heapEvidence.push(evidence);
           fs.writeFileSync(stem+'.heap.json',JSON.stringify(heapEvidence,null,2));
           console.log('heap evidence',JSON.stringify({cell:match[1],off,len:dump.len,error:dump.error}));
         }
