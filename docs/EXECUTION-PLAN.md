@@ -3,6 +3,20 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-05（恢复producer指针图取证）
+
+- [x] 复核HEAD f81e6a6及保留工作树；341 MiB wasm仍在，旧/tmp证据已不存在。此前producer-graph缺少当前可验证的最终产物，按中断/待复验处理，不计通过。
+- [x] 只读接口当前源码重新验证：3项浏览器用例通过（7.1 s），日志 `/tmp/nxweb-20261205-readback-check.log`。
+- [x] 默认200 s `-producer-graph`已完成，exp0，实际24节点全部回读成功；自然stage11/task6、27935 replay draws、GPU0、77/77 writes，后台子集通过，标题仍未验收。证据前缀 `/tmp/nxweb-20261205-c3-default-producer-graph`。
+- [x] 实际delegate位于0xb9a0b4c0，包含PlacementMgr=this0xb9a0b380、直接回调0x2c2fba0。对象+0x198为0，+0x1a0线程heap为0xb9a37830；本地指令0x2c3191c把+0x198传给模型创建，不能仅归为Thread TLS问题。
+- [x] 静态继续定位0x2c3790c调用heap创建0x2a52160，请求三选一0x14800000/0x0da00000/0x08f00000；0x2c37910写入PlacementMgr+0x198，0x2c37944再写ModelMgr+0x10。下一步验证此路径实际是否执行、返回值与parent heap，尚不能直接断言OOM。
+
+## 继续执行 — 2026-11-30（producer当前heap生命周期）
+
+- [x] 空heap→11个NULL节点→calc任务不退出的证据已提交`f81e6a6`。TLS返回的Thread对象非空，不能把它直接归为TLS slot丢值，也不凭空补默认heap。
+- [~] 修复已有`__nxDump`请求无worker响应的诊断缺口：只读guest VA最多64 KiB，逐4 KiB页用既有nonfaulting转换，拒绝未映射/无效范围；返回自有copy和非一致性标记。独立夹具检查跨alias页、数据生命周期、范围拒绝，并验证真实worker请求。3项focused (2.6 s)和全部36 browser tests (12.4 s)通过；日志 `/tmp/nxweb-20261130-heap-readback-{focused,gates}.log`。
+- [~] 默认诊断新增可选`NXWEB_SCENE_HEAP_EVIDENCE=1`：从新no-heap日志动态解析选中cell，最多4个Thread对象前512字节写本机`.heap.json`，每次最多24节点、2跳、96队列项的只读指针图，以确定worker的虚表/任务delegate和其heap来源；无guest状态改写、无native重链接。默认240 s `-producer-heap`已串行启动，wasm仍b0d307db9b00cb9a/O1。首个512字节快照成功，Thread vtable0x3bb4800、name指针0x3642755（ELF静态字符串PlacementMgr）、currentHeap0、delegate+0x100=0xb9a0b4c0；virtual calc0x226d640经delegate虚表调用。指针图扩展已串行启动200 s `-producer-graph`，尚待结果；非稳定性验收轮。
+
 ## 继续执行 — 2026-11-30（calc链表空节点）
 
 - [x] 新轮已确定NULL来源：目标sentinel先自链；producer tid575随后 **11次走no-heap分支**，TLS已返回有效线程对象，但其current-heap cell runtime VA0xb9a37a10为0；0次allocated分支。11次插入node=0，第一次old_first为原sentinel，之后为0；随后calc worker tid7进入iterate-null。不是0x68字节节点分配失败，缺口位于当前heap的选择/生命周期，尚不能据此改TLS语义或提供兜底heap。完整244.211 s，stage11/task6、24728 replay draws、GPU0、77/77 writes，fmt49=63/fmt2a=105；后台子集PASS仍不计标题验收。证据 `/tmp/nxweb-20261130-c3-default-calc-node.{log,json,png,progress.jsonl,trace.log}`。

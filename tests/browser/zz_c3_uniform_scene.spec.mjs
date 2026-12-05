@@ -13,6 +13,7 @@ const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
 const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
   'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError'];
+const captureHeapEvidence = process.env.NXWEB_SCENE_HEAP_EVIDENCE === '1';
 const traceLateStacks = process.env.NXWEB_SCENE_TRACE_STACKS === '1';
 const stallMs = Number(process.env.NXWEB_SCENE_STOP_ON_STALL_MS) || 0;
 const progressInterval = Number(process.env.NXWEB_SCENE_PROGRESS_INTERVAL_MS) || 0;
@@ -26,7 +27,8 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     page.on('pageerror', (e) => errors.push(String(e)));
     const stem = `${prefix}-${name}${suffix}`;
     await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}${traceLateStacks?'&traceStacks=1':''}`);
-    const progress = [];
+    const progress = [], heapEvidence = [];
+    const heapCells = new Set();
     let capturing = false, capture = Promise.resolve(), logCursor = 0;
     let stalled = false, activityKey = '', activityAt = Date.now();
     if (progressInterval > 0) {
@@ -45,12 +47,42 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
           if (watchdog && mapUnit) break;
         }
         const trace=logs.slice(Math.min(cursor,logs.length)).filter((line)=>
-          /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|calc-node|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
+          /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|calc-node|placement-heap|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
         return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
           writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
       },logCursor).then(async({trace,logCursor:next,...r}) => {
         logCursor=next;
         if(trace.length)fs.appendFileSync(stem+'.trace.log',trace.join('\n')+'\n');
+        if(captureHeapEvidence)for(const line of trace){
+          const match=line.match(/\[calc-node\] no-heap .*tls_heap_cell_va=(0x[0-9a-f]+)/);
+          if(!match||heapCells.has(match[1])||heapCells.size>=4)continue;
+          heapCells.add(match[1]);
+          // The producer's instruction reads its selected Thread.currentHeap
+          // at +0xb0. Dump the owned Thread object for offline class analysis.
+          const off=Number(match[1])-0xb0;
+          const graph=await page.evaluate(async root=>{
+            const queue=[{off:root,depth:0}],seen=new Set(),nodes=[];
+            while(queue.length&&nodes.length<24){
+              const item=queue.shift();if(seen.has(item.off))continue;seen.add(item.off);
+              const dump=await window.__nxDump(item.off,512);nodes.push({...item,dump});
+              if(dump.error||item.depth>=2)continue;
+              const bytes=Uint8Array.from(dump.hex.match(/../g),x=>parseInt(x,16)),view=new DataView(bytes.buffer);
+              for(let i=0;i+8<=bytes.length;i+=8){
+                const ptr=view.getBigUint64(i,true);
+                if(ptr<0x1000n||ptr>0xffffffffn||ptr%8n)continue;
+                const address=Number(ptr);
+                if(address>=item.off&&address<item.off+512||seen.has(address))continue;
+                if(queue.length<96)queue.push({off:address,depth:item.depth+1,from:item.off,field:i});
+              }
+            }
+            return nodes;
+          },off);
+          const dump=graph[0]?.dump||{error:'no graph root'};
+          const evidence={line,off,dump,graph};heapEvidence.push(evidence);
+          fs.writeFileSync(stem+'.heap.json',JSON.stringify(heapEvidence,null,2));
+          console.log('heap evidence',JSON.stringify({cell:match[1],off,len:dump.len,error:dump.error}));
+        }
+
         const row={elapsedMs:Date.now()-started,...r};progress.push(row);
         fs.appendFileSync(stem+'.progress.jsonl',JSON.stringify(row)+'\n');
         console.log('progress',JSON.stringify(row));
@@ -89,6 +121,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     const summary = { experiment, duration, elapsedMs: Date.now() - started, stalled,
       error: result.error, errors, replay, transitions, presentRows, progress, nvnFirstFrame: result.nvnFirstFrame,
       exclusiveWrites: logs.split('\n').filter((l) => l.includes('[d8x]')),
+      heapEvidence,
       uniformNotes: logs.split('\n').filter((l) => l.includes('nvn-replay: uniform')) };
     fs.writeFileSync(stem + '.json', JSON.stringify(summary, null, 2));
     console.log(name, JSON.stringify({ uniforms: replay.uniforms, draws: replay.draws,

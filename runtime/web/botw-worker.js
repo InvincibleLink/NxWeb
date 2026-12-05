@@ -3,7 +3,7 @@
 // own thread so this worker can report progress while it runs.
 import { NvnReplayer } from './nvn-replay.js';
 import { requestGameDevice } from './gpu-device.js';
-import { threadSnapshots } from './guest-diagnostics.js';
+import { threadSnapshots, guestMemorySnapshot } from './guest-diagnostics.js';
 /* How long the guest may run before the worker reports `done`. The page
    forwards its query string to this worker, so `botw.html?limit=600000` turns
    a soak run into a ten-minute one; the default suits the short bring-up
@@ -819,6 +819,8 @@ self.onmessage = (e) => {
   if (e.data && e.data.type === 'screen' && e.data.canvas) {
     screenCanvas = e.data.canvas;
     setupGpu();
+  } else if (e.data && e.data.type === 'dump') {
+    post('find', {id:e.data.id,...guestMemorySnapshot(nxModule,e.data.off,e.data.len)});
   } else if (e.data && e.data.type === 'shader-stats') {
     post('shaders', shaderSnapshot());
     post('nvnframe', { nvn: nvnTraceInfo && nvnTraceInfo.firstFrame || null });

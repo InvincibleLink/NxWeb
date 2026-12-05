@@ -39,3 +39,20 @@ export function threadSnapshots(m) {
   }
   return rows;
 }
+
+// Guest VA input, including PAC/alias handling by the native nonfaulting mapper.
+// Copy page by page so adjacent virtual pages need not share physical backing.
+export function guestMemorySnapshot(m,off,len) {
+  if(!m?._nx_nvn_g2p)return {error:'module not ready'};
+  let address;try {if(typeof off==='number'&&!Number.isSafeInteger(off))throw Error();address=BigInt(off);}catch{return {error:'invalid guest address'};}
+  if(address<0n||address>0xffffffffffffffffn||!Number.isInteger(len)||len<0||len>65536||address+BigInt(len)>0x10000000000000000n)
+    return {error:'invalid guest range'};
+  const heap=m.HEAPU8,base=m._nx_nvn_mem_addr()>>>0,size=m._nx_nvn_mem_size()>>>0,copy=new Uint8Array(len);
+  for(let done=0;done<len;){
+    const at=address+BigInt(done),take=Math.min(len-done,4096-Number(at&4095n));
+    const physical=m._nx_nvn_g2p(Number(at&0xffffffffn),Number(at>>32n))>>>0;
+    if(physical===0xffffffff||physical+take>size||base+physical+take>heap.length)return {error:'unmapped guest range',off:'0x'+at.toString(16)};
+    copy.set(heap.subarray(base+physical,base+physical+take),done);done+=take;
+  }
+  return {off:'0x'+address.toString(16),len,hex:Array.from(copy,b=>b.toString(16).padStart(2,'0')).join(''),approximate:true};
+}

@@ -150,3 +150,7 @@ copies, including the final one-texel logical mip. The native render-target
 backend is not yet ported. Volume creation requires the optional
 [BC sliced-3D capability](https://www.w3.org/TR/webgpu/#texture-compression-bc-sliced-3d);
 the fixture requests it with the base BC feature only when advertised.
+
+## Thread heap investigation references (2026-12-05)
+
+The public [sead Thread implementation](https://github.com/open-ead/sead/blob/master/modules/src/thread/nin/seadThreadNin.cpp) documents installing the Thread pointer in TLS before running the task. The public [PlacementMgr source](https://github.com/zeldaret/botw/blob/master/src/KingSystem/Map/mapPlacementMgr.cpp) identifies its DelegateThread construction and thread-heap argument. These are naming/control-flow references only; the inspected local 1.6.0 instructions and read-only snapshots determine actual layouts and behavior. No upstream game/decompilation source is copied into this repository.

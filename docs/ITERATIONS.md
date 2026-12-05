@@ -5,6 +5,23 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime investigation — Placement callback and missing explicit heap
+
+**Date:** 2026-12-05
+**Verified:** Temporary November artifacts are absent, so the unfinished graph run is not counted as completed. The retained wasm is rechecked with three readback tests (7.1 s) and a fresh serial 200 s default scene. All 24 bounded graph nodes read successfully. The scene reaches natural stage 11/task 6 with 27935 replay draws, 77/77 writes and no GPU errors; backend checks pass, title acceptance remains open.
+**Evidence:** The Thread delegate contains this=0xb9a0b380 and callback 0x2c2fba0. PlacementMgr+0x198 is zero while its thread heap at +0x1a0 is nonzero. Actual instructions pass +0x198 to model creation. The initializer calls 0x2a52160 at 0x2c3790c, writes its result at 0x2c37910 and forwards it to ModelMgr+0x10 at 0x2c37944. This shifts investigation to explicit heap initialization; allocation failure versus an unexecuted initialization path remains unproven.
+**Next:** Capture this initialization's execution, requested size, parent and return value. Do not substitute a heap or skip invalid nodes.
+**Artifacts:** `/tmp/nxweb-20261205-c3-default-producer-graph.{log,json,png,heap.json,trace.log}`, `/tmp/nxweb-20261205-readback-check.log`.
+
+## Diagnostics — Read the producer Thread object's selected heap
+
+**Date:** 2026-11-30
+**Completed:** Repair the existing __nxDump message path, which previously had no worker response. Read at most 64 KiB of guest VA through the existing nonfaulting mapper page by page, return owned bytes and an approximate-snapshot label, and reject invalid/unmapped ranges without changing guest state. The diagnostic scene optionally captures up to four producer Thread prefixes from dynamically parsed no-heap cell addresses; local evidence is saved as `.heap.json`.
+**Validation:** Three focused browser tests pass (2.6 s), including independent physical backing across alias pages, scratch lifetime, bounded rejection and actual worker messaging. All 36 browser gates pass (12.4 s). Logs: `/tmp/nxweb-20261130-heap-readback-{focused,gates}.log`. Native wasm remains revision b0d307db9b00cb9a/O1; serial default 240 s `-producer-heap` is active.
+**Actual evidence:** Default `-producer-heap` captures the 512-byte Thread prefix successfully. Its vtable is 0x3bb4800, name pointer 0x3642755 resolves statically to PlacementMgr, currentHeap is zero, and delegate at +0x100 is 0xb9a0b4c0. Virtual calc 0x226d640 invokes this delegate. A bounded 24-node/two-hop read-only pointer graph is now enabled in the next serial 200 s `-producer-graph` diagnostic, to recover the delegate closure without guest intervention.
+**Not completed:** The selected Thread pointer is present but its currentHeap is empty. This alone does not establish a TLS-slot provider bug or justify default-heap substitution.
+**Next goal:** Identify the Thread's task delegate and heap selection/lifetime from its actual object and corresponding static code.
+
 ## Runtime investigation — Null nodes in the calc-entry list
 
 **Date:** 2026-11-30
