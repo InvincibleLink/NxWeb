@@ -685,6 +685,8 @@ function shaderSnapshot() {
                                  convertedVertexStreams: nvnReplay.convertedVertexStreams,
                                  convertedVertices: nvnReplay.convertedVertices,
                                  interpolationLinks: nvnReplay.interpolationLinks,
+                                 textureUnbound: nvnReplay.texUnbound||0,
+                                 textureDefaultsUsed: nvnReplay.textureDefaultsUsed||0,
                                  bindingDiagnostics: nvnReplay.bindingDiagnostics,
                                  feedbackDiagnostics: nvnReplay.feedbackDiagnostics,
                                  targetDiagnostics: nvnReplay.targetDiagnostics,

@@ -5,6 +5,14 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## GPU — Match default texture types and render depth-only passes
+
+**Date:** 2026-12-06
+**Cause reproduced:** Two synthetic regressions reproduce the actual depth-binding and depth-attachment errors. The initial depth fixture omitted its clear argument; corrected red2 verifies the actual GPU attachment mismatch. Existing dummy caching conflates color/depth and array view dimensions, and depth-only packets take the canvas path while their pipeline expects depth.
+**Change:** Key defaults by canonical WGSL type with shared view/sample classification; use 2D six-layer cube backing, initialize every color face and separate depth/float/integer views. Preserve float-white defaults; integer defaults are type-matched1 and depth defaults GPU-initialized0. Expose unbound/default-use counters; placeholders do not establish real shadow-resource correctness. Group depth-only packets separately, permit zero color targets and use their real depth attachment/sample count; only color targets enter fallback blits.
+**Validation:** Six related GPU tests pass (2.1 s), including depth0.25 readback without any canvas acquisition, color/depth/array pixel[255,0,255,255], all cube faces, signed/unsigned sample types and cache separation. All43 browser gates pass (13.3 s). Same TLS/O1 wasm, strict default scene stops at159.854 s on one new MRT-format mismatch plus its command-buffer cascade (2 GPU messages, down from459). Natural stage12/task6,25808 replay draws,80/80 writes,zero pipeline errors/invalid presents,24 converted streams/23523 vertices and2 interpolation links. Unbound/default-use counters are both721. Inspected PNG stays black; no300 s/title pass. Next: retain per-slot mixed MRT formats and sparse attachment positions.
+**Evidence:** `/tmp/nxweb-20261206-depth-resources-{red2,final,gates,scene}.log`.
+
 ## GPU — Preserve packed vertex data and fragment interpolation
 
 **Date:** 2026-12-06

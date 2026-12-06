@@ -11,7 +11,8 @@
 // Textures are bound as 1x1 dummies (no draw has bound a texture yet) and
 // offscreen render targets are ignored, so every batch goes to the canvas.
 
-import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.js';
+import { createPipeline, parseBindings, parseVertexLayout, viewDimension as bindingViewDimension,
+         sampleType as bindingSampleType } from './gpu-shader.js';
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
 import { explicitTextureLods, sampledTextureSamplers, sampledMipLimit } from './gpu-texture-lod.js';
 import { textureArrayLayerSources } from './gpu-texture-layer.js';
@@ -651,7 +652,7 @@ export class NvnReplayer {
   }
 
   sampleCountFor(p) {
-    const serial = p.rtsnap && p.rtsnap.find((x) => x);
+    const serial = (p.rtsnap && p.rtsnap.find((x) => x)) || p.depthsnap;
     if (!serial) return 1;
     const desc = this.textureDesc(0, serial);
     return desc && desc.samples > 1 ? 4 : 1;
@@ -787,7 +788,7 @@ export class NvnReplayer {
       ? (blend.en + ':' + blend.src + ':' + blend.dst + ':' + blend.srcA + ':' +
          blend.dstA + ':' + blend.op + ':' + blend.opA)
       : '-';
-    const colorCount = Math.max(1, Math.min(((pkt.rtsnap || []).filter((x) => x)).length || 1, 8));
+    const colorCount = Math.min((pkt.rtsnap || []).filter(x=>x).length || (dfmt?0:1),8);
     const sig = base.vs+':'+base.ps+'|'+this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-') +
                 '|s' + sc + '|b' + bkey + '|c' + colorCount;
     let cached = this.pipeCache.get(sig);
@@ -1018,22 +1019,22 @@ export class NvnReplayer {
   }
 
   dummyTexture(device, space) {
-    const dim = /_cube/.test(space) ? 'cube' : /_3d/.test(space) ? '3d' : '2d';
-    let d = this.dummies.get(dim);
+    const dim=bindingViewDimension(space),type=bindingSampleType(space),key=space.replace(/\s/g,'');
+    let d = this.dummies.get(key);
     if (d) return d;
-    const depth = /depth/.test(space);
+    const depth=type==='depth',integer=type==='uint'||type==='sint';
+    const dimension=dim==='1d'?'1d':dim==='3d'?'3d':'2d',layers=dim.startsWith('cube')?6:1;
+    const format=depth?'depth32float':type==='uint'?'rgba32uint':type==='sint'?'rgba32sint':'rgba8unorm';
     const tex = device.createTexture({
-      size: dim === '2d' ? [1, 1, 1] : dim === '3d' ? [1, 1, 1] : [1, 1, 6],
-      dimension: dim, format: depth ? 'depth32float' : 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      size:[1,1,layers],dimension,format,
+      usage:GPUTextureUsage.TEXTURE_BINDING | (depth?0:GPUTextureUsage.COPY_DST),
     });
     if (!depth) {
-      device.queue.writeTexture({ texture: tex }, new Uint8Array([255, 255, 255, 255]),
-                                 { bytesPerRow: 4 }, { width: 1, height: 1 });
+      const data=integer?new Uint32Array(layers*4).fill(1):new Uint8Array(layers*4).fill(255);
+      device.queue.writeTexture({texture:tex},data,{bytesPerRow:integer?16:4,rowsPerImage:1},[1,1,layers]);
     }
-    d = { view: tex.createView({ dimension: dim === '2d' ? '2d' : dim }),
-          space };
-    this.dummies.set(dim, d);
+    d={tex,view:tex.createView({dimension:dim}),space};
+    this.dummies.set(key,d);
     return d;
   }
 
@@ -1177,7 +1178,10 @@ export class NvnReplayer {
             this.push('nvn-replay: no texture bound for ' + (b.wgslType || 'texture') +
                       ' stage=' + b.stage + ' ord=' + ord + ' old=' + b.old);
         }
-        if (!view) view = this.dummyTexture(device, b.wgslType || 'texture_2d<f32>').view;
+        if (!view) {
+          this.textureDefaultsUsed=(this.textureDefaultsUsed||0)+1;
+          view = this.dummyTexture(device, b.wgslType || 'texture_2d<f32>').view;
+        }
         entries.push({ binding: b.binding, resource: view });
       }
     }
@@ -1246,8 +1250,8 @@ export class NvnReplayer {
         const items = byFrame.get(f);
         const touched = new Set();     /* first pass per target this frame clears */
         const groups = [];
-        const keyOf = (p) => (p.rtsnap && p.rtsnap.some((x) => x)
-          ? p.rtsnap.join(',') + '|' + (p.depthsnap || 0) : '');
+        const keyOf = p => ((p.rtsnap||[]).some(x=>x)||p.depthsnap
+          ? (p.rtsnap||[]).join(',')+'|'+(p.depthsnap||0) : '');
         for (const item of items) {
           const key = keyOf(item.p);
           const last = groups[groups.length - 1];
@@ -1268,7 +1272,8 @@ export class NvnReplayer {
           }
           const colors = [];
           let ok = true;
-          for (const serial of g.items[0].p.rtsnap) {
+          const ds=g.items[0].p.depthsnap;
+          for (const serial of g.items[0].p.rtsnap||[]) {
             if (!serial) continue;
             const t = this.targetTexture(device, serial);
             if (!t) { ok = false; break; }
@@ -1286,11 +1291,10 @@ export class NvnReplayer {
             }
             colors.push(att);
           }
-          if (!ok || !colors.length) { this.skip('renderTarget'); continue; }
-          let depth = null;
-          const ds = g.items[0].p.depthsnap;
+          if (!ok || (!colors.length&&!ds)) { this.skip('renderTarget'); continue; }
+          let depth = null,dt=null;
           if (ds) {
-            const dt = this.depthTexture(device, ds, this.sampleCountFor(g.items[0].p));
+            dt = this.depthTexture(device, ds, this.sampleCountFor(g.items[0].p));
             if (!dt) { this.skip('renderTarget'); continue; }
             const dk = 'd' + ds;
             const first = !touched.has(dk);
@@ -1300,19 +1304,20 @@ export class NvnReplayer {
           }
           const pass = enc.beginRenderPass({ colorAttachments: colors,
                                              depthStencilAttachment: depth || undefined });
-          const firstSerial = g.items[0].p.rtsnap.find((x) => x);
-          const baseTarget = this.targetTexture(device, firstSerial);
-          const targetDesc = this.textureDesc(0, firstSerial);
-          const level = targetDesc?.view?.baseLevel || 0;
-          // The fallback canvas blit reads the selected attachment face/mip,
-          // never the texture's native cube/array sampling view.
-          const selected = this.sampledView(baseTarget, targetDesc, '2d');
-          const t0 = { ...selected, width: Math.max(1, baseTarget.width >> level),
-                       height: Math.max(1, baseTarget.height >> level) };
+          let t0=dt;
+          if(colors.length){
+            const firstSerial = g.items[0].p.rtsnap.find((x) => x);
+            const baseTarget = this.targetTexture(device, firstSerial);
+            const targetDesc = this.textureDesc(0, firstSerial);
+            const level = targetDesc?.view?.baseLevel || 0;
+            const selected = this.sampledView(baseTarget, targetDesc, '2d');
+            t0 = { ...selected, width: Math.max(1, baseTarget.width >> level),
+                   height: Math.max(1, baseTarget.height >> level) };
+          }
           pass.setViewport(0, 0, t0.width, t0.height, 0, 1);
           for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0);
           pass.end();
-          frameTarget = t0;
+          if(colors.length)frameTarget = t0;
         }
         if (frameTarget && !explicitPresent && frameTarget.tex.dimension !== '3d') {
           this.blitToCanvas(device, enc, gpu, frameTarget);

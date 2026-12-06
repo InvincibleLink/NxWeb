@@ -33,7 +33,7 @@ export function parseBindings(code) {
   return out;
 }
 
-function viewDimension(type) {
+export function viewDimension(type) {
   if (/^texture_1d/.test(type)) return '1d';
   if (/^texture_2d_array/.test(type) || /^texture_depth_2d_array/.test(type)) return '2d-array';
   if (/^texture_3d/.test(type)) return '3d';
@@ -42,9 +42,10 @@ function viewDimension(type) {
   return '2d';
 }
 
-function sampleType(type) {
+export function sampleType(type) {
   if (/^texture_depth/.test(type)) return 'depth';
-  if (/<(u32|i32)>/.test(type)) return /u32/.test(type) ? 'uint' : 'sint';
+  const integer=/<\s*(u32|i32)\s*>/.exec(type);
+  if(integer)return integer[1]==='u32'?'uint':'sint';
   if (/<f32>/.test(type)) return 'float';
   return 'float';
 }
@@ -208,7 +209,7 @@ export async function createPipeline(device, vs, ps, state = {}) {
     vertexBuffers = vl ? [{ arrayStride: vl.stride, stepMode: 'vertex', attributes: vl.attributes }] : [];
   }
 
-  const ncol = Math.max(1, Math.min(state.colorCount || 1, 8));
+  const ncol = Math.max(0, Math.min(state.colorCount ?? 1, 8));
   const bl = state.blend;
   const colorOutputs = parseFragmentOutputs(psCode);
   const targets = [];

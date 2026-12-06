@@ -3,6 +3,15 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-06（深度绑定与depth-only pass）
+
+- [x] 新2项最小回归在旧代码复现实际根因：RGBA8/Depth绑定类型不符、depth-only pipeline误进无深度canvas pass。首轮depth fixture漏传clear参数，只作fixture错误记录；补参数后的red2明确复现GPU附件不匹配。日志 `/tmp/nxweb-20261206-depth-resources-red2.log`。
+- [x] 默认纹理按规范化完整WGSL类型缓存，复用公共sample type/view dimension规则；2d-array/cube/cube-array与颜色/深度/整数分离，cube底层为2d六层，各面初始化。浮点白色默认保持；整数默认采用匹配类型的1，深度默认为GPU零初始化。缺失真实纹理仍保留textureUnbound/textureDefaultsUsed计数，不当作真实shadow数据通过。
+- [x] 无color但有depth的packet单独分组，pipeline支持colorCount0，按实际depth附件构建/绘制；仅color pass参与canvas fallback blit，depth-only sample count从depth描述读取。合成GPU读回深度0.25，canvas acquisition0；默认资源矩阵颜色/深度/数组读回[255,0,255,255]，cube六面+整数读回全255，6项相关通过（2.1 s）。日志 `/tmp/nxweb-20261206-depth-resources-final.log`。
+- [x] 同TLS/O1 wasm、JS-only全部 **43/43 gates passed (13.3 s)**；日志 `/tmp/nxweb-20261206-depth-resources-gates.log`。
+- [x] `-depth-resources`严格轮159.854 s，默认exp0、swb0，自然stage12/task6；25808 replay draws、80/80 writes、pipelineErrors=[]、present invalid0。旧Depth/数组/canvas附件错误消除，GPU错误由459降至2（MRT格式1根因+1级联）。实际转换24stream/23523vertex、插值2；textureUnbound=textureDefaultsUsed=721，仍须保留资源内容核验。PNG仍黑，不计300 s/标题通过。证据 `/tmp/nxweb-20261206-c3-default-depth-resources.{log,json,png}`。
+- [~] 下一步MRT：实际pass六个color slot格式为RGBA8/RG11B10/RG11B10/RG11B10/R8/RGBA8，pipeline错误复制首个RGBA8格式至全部slot；保留逐slot格式及null洞，测试实际混合格式和稀疏槽。既有A17默认writeback hook本轮swb=0且无[swb]日志，未触发；该hook尚待在标题验收前移除或隔离，不把保留hook的源码称为已清理版本。
+
 ## 继续执行 — 2026-12-06（顶点格式与插值接口）
 
 - [x] 失败快照`-pipeline-state`完整164.275 s，取得两对实际VS/PS和原始va/stride：首例va1=0x08000069，为stream1、offset0、NVN signed 10:10:10:2归一化属性，原映射遗漏后错误猜为stream0/offset16/float32x4；另例确实是VS默认perspective、PS明确linear，不是TLS破坏。证据 `/tmp/nxweb-20261206-c3-default-pipeline-state.{log,json,png}`。
