@@ -209,14 +209,16 @@ export async function createPipeline(device, vs, ps, state = {}) {
     vertexBuffers = vl ? [{ arrayStride: vl.stride, stepMode: 'vertex', attributes: vl.attributes }] : [];
   }
 
-  const ncol = Math.max(0, Math.min(state.colorCount ?? 1, 8));
+  const ncol = state.colorFormats?state.colorFormats.length:Math.max(0, Math.min(state.colorCount ?? 1, 8));
   const bl = state.blend;
   const colorOutputs = parseFragmentOutputs(psCode);
   const targets = [];
   for (let i = 0; i < ncol; i++) {
+    const targetFormat=state.colorFormats?state.colorFormats[i]:format;
+    if(!targetFormat){targets.push(null);continue;}
     // A depth-only or sparse-MRT fragment shader may leave an attachment
     // unwritten. WebGPU requires its write mask to be zero in that case.
-    const t = { format, writeMask: colorOutputs.has(i) ? GPUColorWrite.ALL : 0 };
+    const t = { format:targetFormat, writeMask: colorOutputs.has(i) ? GPUColorWrite.ALL : 0 };
     if (colorOutputs.has(i) && bl && (bl.en & (1 << i))) {
       t.blend = {
         color: { srcFactor: bl.src, dstFactor: bl.dst, operation: bl.op },
@@ -230,7 +232,8 @@ export async function createPipeline(device, vs, ps, state = {}) {
     layout,
     vertex: { module: vsModule, entryPoint: 'main', buffers: vertexBuffers },
     fragment: { module: psModule, entryPoint: 'main', targets },
-    primitive: { topology: state.topology || 'triangle-list', cullMode: state.cullMode || 'none' },
+    primitive: { topology: state.topology || 'triangle-list', cullMode: state.cullMode || 'none',
+                 ...(state.stripIndexFormat ? { stripIndexFormat: state.stripIndexFormat } : {}) },
     multisample: { count: state.sampleCount || 1 },
   };
   if (state.depth) {

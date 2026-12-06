@@ -52,6 +52,10 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         const trace=logs.slice(Math.min(cursor,logs.length)).filter((line)=>
           /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|calc-node|placement-heap|pipeline-state|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
         return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
+          mixedTargetPipelines:r.mixedTargetPipelines ?? null,
+          depthOnlyPasses:r.depthOnlyPasses ?? null,
+          mergedVertexStreams:r.mergedVertexStreams ?? null,
+          reasons:r.reasons || null,
           writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
       },logCursor).then(async({trace,logCursor:next,...r}) => {
         logCursor=next;

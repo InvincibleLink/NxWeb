@@ -5,6 +5,22 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## GPU — Strict MRT validation and WebGPU validation gaps
+
+**Date:** 2026-12-06
+**Completed:** The four-slot MRT work was validated on the O1 wasm end to end. All 44 non-diagnostic browser gates pass (18.4 s; `r1` had one transient `RomFS read timed out` and passes alone in 1.1 s). The strict 300 s `-mrt-formats` scene reaches the natural `stage 12 / task 6` transition, with `mixedTargetPipelines=33`, `depthOnlyPasses=26`, `texWritesApplied=80`, `inlineFailures=0`.
+**Gaps found and fixed (each reproduced by the strict run first):**
+
+- Pipeline creation rejected blending on RGBA32Float HDR targets: the device now requests `float32-blendable` when the adapter exposes it.
+- A draw used nine vertex streams (1 vertex + 8 instance streams, stride 16), above WebGPU's eight-buffer layout limit; same-stride instance streams are now interleaved pairwise (`mergedVertexStreams`), with the merged buffer filled per instance at draw time.
+- Two color slots may alias one NVN storage; WebGPU rejects the same texture twice in a pass. `targetSlots()` dedupes by the same storage key `targetTexture` uses and both the pipeline targets and the render pass now share that shape (null alias slots discard writes; `aliasedColorSlots` counts them).
+- Compressed textures whose width/height are not multiples of the 4x4 block (350x256 BC1) are now allocated rounded up (352x256); sampling coordinates are normalized so the view is unchanged.
+- Indexed strip draws need `stripIndexFormat` matching the index width; it is now part of the pipeline state and cache signature.
+- NVN attributes may sit at offsets that are not 4-aligned (e.g. offset 18); such attributes are byte-copied into the appended per-vertex area by the existing repack path (`copy` conversion).
+**Not completed:** The next strict-run blocker is a feedback usage conflict: a 1280x720 RGBA8Unorm texture is sampled while it is also a color attachment in the same pass, which WebGPU forbids (NVN aliases the storage). A non-strict baseline could not measure the full error mix because the guest aborted. Separately, an intermittent guest wild call recurs in roughly half the runs: `[nx] guest memory fault: unlifted target addr=0xb5a0bce8 pc=0x24eef84` in `fn_main_14eec60` (call through `[[x25]]+0x38`). The element table holds `x25=0xca674101` (unaligned) next to valid elements such as `0xca6741b8` (vtable `0x3bb7170`). `nx_fault` now dumps `x25..x28` and the element window; a filtered `[ic2]` probe logs misaligned or implausible load-site elements.
+**Next goal:** Capture the load-site value of the suspicious element, then decide whether the guest list is corrupt (host HLE data/write) or the element is tagged; after that resolve the sampled-attachment conflict (snapshot copy or dummy sampling) so the strict 300 s run can pass.
+**Evidence:** `/tmp/nxweb-20261206-mrt-formats-gates.log`, `/tmp/nxweb-20261206-c3-default-mrt-formats{-run4,-run5,-run6,-nonstrict}.{json,log,png}`, `/tmp/nxweb-20261206-ic2b-build.log`.
+
 ## GPU — Match default texture types and render depth-only passes
 
 **Date:** 2026-12-06
@@ -350,6 +366,32 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## A17 — 场景门地址纠错与受控重提交复验
+
+**Date:** 2026-11-28
+**Goal:** 复核受控 `3→1` 回写的 300 s 成功路径，并让 scene-switch gate 的静态地址与运行时探针一致。
+
+**Completed:**
+- [x] 默认三模块 build exit=0；本轮 watcher 源码 mtime 10:29:53–10:29:59，`botw_main.wasm` mtime 10:37:17，日志 `/tmp/d6-build-gatewatcher-retry.log`。
+- [x] 官方 r3+r4：2 passed (4.6s)，日志 `/tmp/d6-gate-r3r4.log`，对应上述 build。
+- [x] 静态确认 `0x1e10470` 与 `0x1e0b160` 读的是 runtime VA `0x3c9fd98`（`0x3c9f000+0xd98`），不是字符串槽 `0x3c9ed98`；此前错误地址推断已在计划中作废。
+- [x] 增补并编译 `[g98w]` 重叠 store watcher、`[d8w]` 缓存后的动态任务状态 watcher，以及 bulk overlap `[g98b]/[d8b]`；`git diff --check` 通过。
+- [x] gate watcher 定向验证：`tests/browser/zz_a17_gate.spec.mjs`，`1 passed (5.1m)`，日志 `/tmp/a17-gate-watcher-300-d6.log`。
+
+**Not completed:**
+- [ ] gate byte 运行时证据：唯一 `[g98w]` 命中是 `0x3c9fd98 old=0 new=0 pc=0x1e483e0 lr=0x1e48324 st=3 tid=1`（日志行 22810），`[wd] g98=0`；该同值写不是 gate 解除证据，`0x1e10470` handler 入口本轮仍 0 命中。
+- [~] d40 任务状态普通 store watcher `[d8w]/[d8b]` 无命中。成功轮 `[d8]` 记录过 `d8+0x40` 的普通写 1（`pc=0x1e0af34`）与 2（`pc=0x2c4cd34`），但没捕获 2→6。静态发现 `nx_excl_store` 对齐 4/8-byte 路径直接执行原子 CAS，绕开普通 store hook；这是待验证的漏检原因。已追加 `[d8x]` 到 `nx_ops.h`，按物理地址筛选运行期 `nx_w_d8+0x40`、size=4、st>=7，记录 cmp/desired/post/ok/VA/phys/pc/lr/tid；源码尚未重新构建/运行，实际 writer 未定。
+- [ ] **时序波动已复现**：此前 300 s、600 s、重复 300 s、replay-off 300 s 均停在 stage 11；这轮同构建带 gate watcher 的 300 s 却进入 stage 12 并于约 1410M steps 到 stage 0。不能再把前三次未完成认作确定的语义回归或“只是慢”，A17 单一根因保持待验证。
+
+- [ ] 截图 `/tmp/nxweb-exp23-300-20261128.png` 仍全黑。重放统计：frames=7625、draws=37716、presents=20542、clears=17000、textureSkips=0；skipped=289（287 noProgram、2 pipelineBudget）。未匹配到 unlifted/fault/ABORT/WebGPU fatal 错误。
+- [ ] **修正 C3 旧结论**：此前“present 路径已验证正确”过强。现有 `[drawd]` 证据显示 UI quad 从 `0xa064c000` 采样，同时渲染目标为 `0x111cd000`；这更像离屏源与窗口目标，不足以证明 `0xa064c000` 是实际窗口交换链目标。present 的身份映射需重新验证。
+
+**Next goal:** A17：默认三模块 build 验证新增 `[d8x]` 能编译，再跑 r3/r4 与 exp23 300 s，确认完成态是否来自 exclusive CAS；之后比较成功/失败轮 worker/task 进度。C3：实现有证据支持的 Maxwell cbuf slot→NVN UBO index 映射（UI VS slot 3 → NVN index 0），验证 uniform 是否进入 shader，再重验离屏纹理到实际窗口目标提交链。保持运行时语义不变，先收证据再修。
+
+**Evidence:** 官方门禁 `/tmp/d6-gate-r3r4.log`；gate watcher 成功轮 `/tmp/a17-gate-watcher-300-d6.log`（`d40 2→6` 行 197328、stage 12 `[wd]` 行 199069、`g98w` 同值写行 22810）；C3 `[drawd]` 行 15019；UI shader manifest 与 reflection：`build/shader-cache/manifest.json`、`build/shader-cache/e4b5b0967a3cd0b34a651ab97dd905f69265b56fc2adfbe154fcfb65b4287e76.res.json`。本轮未提交。
+
+---
+
 ## C3 — 呈现纹理捕获（窗口交换链）
 
 **Date:** 2026-11-27
@@ -363,7 +405,7 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 - [x] 复跑 stage 12→0、`d40 2→6`、draws 131935、textureSkips=0、0 pipeline/bind/frame/upload 错误。
 
 **Not completed:**
-- [ ] 标题场景内容：present 路径已验证正确（交换链 `0xa064c000`），但该纹理全黑；`st=0` 长驻约 21 min，guest 未向交换链绘制标题内容。
+- [ ] 标题场景仍未可见。**修正（2026-11-28）**：此前将 `0xa064c000` 断定为实际交换链目标、并将纯黑归因于 guest 未绘制标题内容，证据不足。后续 `[drawd]` 表明 UI draw 从 `0xa064c000` 采样、render target 是 `0x111cd000`；需先闭合离屏源→实际窗口目标的提交/呈现身份链，并验证 uniform cbuf mapping。
 - [ ] `st=0` 处理器 `0x1e07bf0` 等待 `[scene+0x2a8]`；装载后该字段为 0（序列对象移到 `+0x2a0`），下一序列对象的生产者未定位。
 - [ ] stage 11 装载完成时序波动（有的轮 600 s 仍 `d40=2`）。
 - [ ] `non-black` 仍 0.0%（现采样目标为 rgb10a2 交换链，探针不再输出）。

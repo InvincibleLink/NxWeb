@@ -79,6 +79,10 @@ export class NvnReplayer {
     this.convertedVertexStreams = 0;
     this.convertedVertices = 0;
     this.interpolationLinks = 0;
+    this.mixedTargetPipelines = 0;
+    this.depthOnlyPasses = 0;
+    this.mergedVertexStreams = 0;
+    this.aliasedColorSlots = 0;
     this.bindingDiagnostics = [];
     this.feedbackDiagnostics = [];
     this.targetDiagnostics = [];
@@ -667,11 +671,37 @@ export class NvnReplayer {
   /* Format of the first render target this packet draws into; the canvas
      format when it draws straight to the swapchain. */
   targetFormat(p) {
-    const serial = p.rtsnap && p.rtsnap.find((x) => x);
-    if (!serial) return this.getGpu().format;
-    const desc = this.textureDesc(0, serial);
-    const fb = desc && formatBinding(desc.format);
-    return fb && !fb.block ? fb.wgsl : this.getGpu().format;
+    return this.targetFormats(p).find(Boolean)||this.getGpu().format;
+  }
+
+  /* One entry per color slot: the serial, or null when the slot is empty or
+     aliases a storage already used by an earlier slot.  WebGPU cannot bind the
+     same texture twice in one pass, so the render pass and the pipeline's
+     color targets must agree on this shape (null slots discard writes). */
+  targetSlots(serials) {
+    let last = serials.length - 1;
+    while (last >= 0 && !serials[last]) last--;
+    const out = [], seen = new Set();
+    for (const serial of serials.slice(0, last + 1)) {
+      if (!serial) { out.push(null); continue; }
+      const desc = this.textureDesc(0, serial);
+      const fb = desc && formatBinding(desc.format);
+      const key = desc && fb ? this.storageKey(desc, fb.wgsl) : null;
+      if (key && seen.has(key)) { out.push(null); continue; }
+      if (key) seen.add(key);
+      out.push(serial);
+    }
+    return out;
+  }
+
+  targetFormats(p) {
+    const slots = this.targetSlots(p.rtsnap || []);
+    if (!slots.length) return p.depthsnap ? [] : [this.getGpu().format];
+    return slots.map(serial=>{
+      if(!serial)return null;
+      const desc=this.textureDesc(0,serial),fb=desc&&formatBinding(desc.format);
+      return fb&&!fb.block?fb.wgsl:this.getGpu().format;
+    });
   }
 
   buildVertexState(code, pkt) {
@@ -719,12 +749,18 @@ export class NvnReplayer {
       let arrayStride = stride >>> 0;
       if (!arrayStride || arrayStride < need) arrayStride = align4(need);
       const sourceStride=arrayStride,conversions=[];
-      if(list.some(a=>a.conversion))arrayStride=align4(arrayStride);
+      if(list.some(a=>a.conversion||(a.offset%4)!==0))arrayStride=align4(arrayStride);
       const attributes=list.map(a=>{
         let offset=a.offset;
-        if(a.conversion) {
-          offset=arrayStride;arrayStride+=16;
-          conversions.push({kind:a.conversion,offset:a.offset,outputOffset:offset});
+        /* WebGPU requires attribute offsets to be multiples of 4; NVN packs
+           them arbitrarily.  Relocate such attributes into the appended
+           per-vertex area (byte-exact copy) so the layout validates. */
+        let conversion=a.conversion;
+        if(!conversion && (a.offset%4)!==0 && (a.bytes|0)>0) conversion='copy';
+        if(conversion) {
+          const add=conversion==='snorm1010102'?16:align4(a.bytes||4);
+          offset=arrayStride;arrayStride+=add;
+          conversions.push({kind:conversion,offset:a.offset,outputOffset:offset,bytes:a.bytes||4});
         }
         return {shaderLocation:a.shaderLocation,offset,format:a.format};
       });
@@ -734,6 +770,33 @@ export class NvnReplayer {
         attributes,
         ...(conversions.length?{sourceStride,sourceNeed:need,conversions}:{}),
       });
+    }
+    /* WebGPU allows at most eight vertex buffer layout entries.  NVN titles
+       can bind more streams; instance-step streams with the same stride carry
+       one record per instance, so two of them can be interleaved into one
+       buffer without changing what any attribute reads. */
+    if (buffers.length > 8) {
+      let out = buffers;
+      while (out.length > 8) {
+        let ai = -1, bi = -1;
+        for (let i = 0; i < out.length && ai < 0; i++) {
+          if (out[i].stepMode !== 'instance' || out[i].conversions) continue;
+          for (let j = i + 1; j < out.length; j++) {
+            if (out[j].stepMode !== 'instance' || out[j].conversions) continue;
+            if (out[j].arrayStride !== out[i].arrayStride) continue;
+            ai = i; bi = j; break;
+          }
+        }
+        if (ai < 0) break;
+        const a = out[ai], b = out[bi], stride = a.arrayStride;
+        const attributesMerged = a.attributes.map((x) => ({ ...x }))
+          .concat(b.attributes.map((x) => ({ ...x, offset: x.offset + stride })));
+        out = out.filter((_, k) => k !== ai && k !== bi);
+        out.push({ slot: a.slot, arrayStride: stride * 2, stepMode: 'instance',
+                   merge: [a, b], attributes: attributesMerged });
+      }
+      this.mergedVertexStreams = (this.mergedVertexStreams || 0) + (buffers.length - out.length);
+      return out;
     }
     return buffers;
   }
@@ -745,6 +808,7 @@ export class NvnReplayer {
       if(b.conversions)s+=':packed'+b.sourceStride+':'+JSON.stringify(b.conversions);
       for (const a of b.attributes)
         s += ',' + a.shaderLocation + '@' + a.offset + '.' + a.format;
+      if(b.merge)s+=':merge'+b.merge.map((m)=>m.slot).join('-');
     }
     return s;
   }
@@ -781,6 +845,7 @@ export class NvnReplayer {
     /* The fragment target format and the presence of a depth attachment are
        part of the pipeline identity. */
     const tfmt = this.targetFormat(pkt);
+    const colorFormats=this.targetFormats(pkt);
     const dfmt = this.depthFormatFor(pkt);
     const sc = this.sampleCountFor(pkt);
     const blend = this.blendFor(pkt);
@@ -788,9 +853,15 @@ export class NvnReplayer {
       ? (blend.en + ':' + blend.src + ':' + blend.dst + ':' + blend.srcA + ':' +
          blend.dstA + ':' + blend.op + ':' + blend.opA)
       : '-';
-    const colorCount = Math.min((pkt.rtsnap || []).filter(x=>x).length || (dfmt?0:1),8);
+    const colorCount = colorFormats.length;
+    /* Indexed strip draws require the pipeline's strip index format to match
+       the index buffer; WebGPU rejects the default (undefined). */
+    const strip = topology.includes('strip');
+    const stripIndexFormat = strip && pkt.indexed
+      ? ((INDEX_BYTES[pkt.itype] || 2) === 4 ? 'uint32' : 'uint16') : undefined;
     const sig = base.vs+':'+base.ps+'|'+this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-') +
-                '|s' + sc + '|b' + bkey + '|c' + colorCount;
+                '|s' + sc + '|b' + bkey + '|c' + colorFormats.join(',') +
+                (stripIndexFormat ? '|si' + stripIndexFormat : '');
     let cached = this.pipeCache.get(sig);
     if (!cached) {
       if (budget && budget.left <= 0) { this.skip('pipelineBudget'); return null; }
@@ -801,9 +872,11 @@ export class NvnReplayer {
           { code: vsCode.code, label: 'vs:' + base.vs.slice(0, 8) },
           { code: psCode.code, label: 'ps:' + base.ps.slice(0, 8) },
           { format: tfmt, topology, vertexBuffers: buffers, sampleCount: sc,
+            stripIndexFormat,
             depth: dfmt ? { format: dfmt, compare: 'less', write: true } : undefined,
-            colorCount, blend });
+            colorCount, colorFormats, blend });
         if(r.interpolationAdjusted)this.interpolationLinks++;
+        if(new Set(colorFormats.filter(Boolean)).size>1)this.mixedTargetPipelines++;
         cached = { pipeline: r.pipeline, shift: r.shift, vsBindings: r.vsBindings,
                    psBindings: r.psBindings, vs: base.vs, ps: base.ps };
         this.pipeCache.set(sig, cached);
@@ -1060,7 +1133,7 @@ export class NvnReplayer {
     return pipe.texOrd.has(b.binding) ? pipe.texOrd.get(b.binding) : -1;
   }
 
-  bindGroup(device, pipe, pkt, cache) {
+  bindGroup(device, pipe, pkt, cache, snaps) {
     const gpu = this.getGpu();
     const entries = [];
     const attachments = [...(pkt.rtsnap || []), pkt.depthsnap].filter(Boolean)
@@ -1137,6 +1210,15 @@ export class NvnReplayer {
         const ord = this.textureOrdinal(pipe, b);
         const bound = ord >= 0 ? pkt.tex.find((t) => t.stage === b.stage && t.idx === ord) : null;
         if (bound) {
+          const snapDesc = this.textureDesc(bound.handle, bound.serial);
+          const snapFb = snapDesc && formatBinding(snapDesc.format);
+          const snapKey = snapDesc && snapFb ? this.storageKey(snapDesc, snapFb.wgsl) : null;
+          /* A pre-pass copy is bound when this texture is also an attachment of
+             the current pass (see the snapshot block in render()). */
+          const snap = snapKey && snaps ? snaps.get(snapKey) : null;
+          if (snap) {
+            view = snap.view;
+          } else {
           const desc = this.textureDesc(bound.handle, bound.serial);
           const expected = /cube_array/.test(b.wgslType) ? 'cube-array' : /cube/.test(b.wgslType) ? 'cube' :
                            /3d/.test(b.wgslType) ? '3d' : /2d_array/.test(b.wgslType) ? '2d-array' :
@@ -1172,6 +1254,7 @@ export class NvnReplayer {
             }
           }
           if (t) view = t.view;
+          }
         } else {
           this.texUnbound = (this.texUnbound || 0) + 1;
           if (this.texUnbound === 1)
@@ -1235,6 +1318,7 @@ export class NvnReplayer {
 
       const cache = new Map();
       const enc = device.createCommandEncoder();
+      const snapTextures = [];   /* feedback-copy textures, freed after submit */
       let lastTarget = null;
       const presentModule = this.getModule();
       const explicitPresent = typeof presentModule?._nx_nvn_present_storage_lo === 'function';
@@ -1272,11 +1356,33 @@ export class NvnReplayer {
           }
           const colors = [];
           let ok = true;
+          const seenTex = new Map();
           const ds=g.items[0].p.depthsnap;
-          for (const serial of g.items[0].p.rtsnap||[]) {
-            if (!serial) continue;
+          const serials=g.items[0].p.rtsnap||[];
+          const slots=this.targetSlots(serials);
+          for (let si=0; si<slots.length; si++) {
+            const serial=slots[si];
+            if (!serial) {
+              if (serials[si]) {
+                this.aliasedColorSlots = (this.aliasedColorSlots || 0) + 1;
+                if (!this.aliasedColorLogged) {
+                  this.aliasedColorLogged = 1;
+                  this.push('[alias] color serial ' + serials[si] +
+                            ' aliases an earlier storage; duplicate slot kept as null');
+                }
+              }
+              colors.push(null);
+              continue;
+            }
             const t = this.targetTexture(device, serial);
             if (!t) { ok = false; break; }
+            if (seenTex.has(t)) {
+              /* targetSlots already nulls aliases; keep the guard explicit. */
+              this.aliasedColorSlots = (this.aliasedColorSlots || 0) + 1;
+              colors.push(null);
+              continue;
+            }
+            seenTex.set(t, serial);
             const k = 'c' + serial;
             const first = !touched.has(k);
             touched.add(k);
@@ -1292,6 +1398,63 @@ export class NvnReplayer {
             colors.push(att);
           }
           if (!ok || (!colors.length&&!ds)) { this.skip('renderTarget'); continue; }
+          /* NVN may sample a texture while it is also a color attachment in the
+             same pass; WebGPU forbids that usage pair.  Bind a pre-pass copy
+             of the attachment's content instead of the live texture.  The copy
+             captures the state when the pass begins, which is the useful
+             approximation of NVN's aliasing. */
+          let snaps = null;
+          {
+            const attachKeys = new Map();
+            for (let si = 0; si < slots.length; si++) {
+              const s = slots[si];
+              if (!s) continue;
+              const d = this.textureDesc(0, s), fb = d && formatBinding(d.format);
+              if (d && fb) attachKeys.set(this.storageKey(d, fb.wgsl), s);
+            }
+            if (ds) {
+              const d = this.textureDesc(0, ds), fb = d && formatBinding(d.format);
+              if (d && fb) attachKeys.set(this.storageKey(d, fb.wgsl), ds);
+            }
+            for (const item of g.items) for (const tx of (item.p.tex || [])) {
+              const d = this.textureDesc(tx.handle, tx.serial), fb = d && formatBinding(d.format);
+              if (!d || !fb) continue;
+              const k = this.storageKey(d, fb.wgsl);
+              if (!attachKeys.has(k) || (snaps && snaps.has(k))) continue;
+              const attSerial = attachKeys.get(k);
+              const live = this.targetTexture(device, attSerial);
+              if (!live || !live.tex) continue;
+              let snap;
+              try {
+                snap = device.createTexture({
+                  size: [live.tex.width, live.tex.height, live.tex.depthOrArrayLayers],
+                  dimension: live.tex.dimension,
+                  format: fb.wgsl,
+                  mipLevelCount: live.tex.mipLevelCount,
+                  usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                });
+              } catch (e) { continue; }
+              for (let lv = 0; lv < live.tex.mipLevelCount; lv++) {
+                const w = Math.max(1, live.tex.width >> lv);
+                const h = Math.max(1, live.tex.height >> lv);
+                const d = live.tex.dimension === '3d'
+                  ? Math.max(1, live.tex.depthOrArrayLayers >> lv)
+                  : live.tex.depthOrArrayLayers;
+                try {
+                  enc.copyTextureToTexture({ texture: live.tex, mipLevel: lv },
+                                           { texture: snap, mipLevel: lv },
+                                           [w, h, d]);
+                } catch (e) { /* view stays valid; content may be stale */ }
+              }
+              if (!snaps) snaps = new Map();
+              snaps.set(k, { view: snap.createView(), width: live.width, height: live.height });
+              snapTextures.push(snap);
+              this.feedbackSnapshots = (this.feedbackSnapshots || 0) + 1;
+              if ((this.feedbackLog = (this.feedbackLog || 0) + 1) <= 8)
+                this.push('[fbpass] sampled serial ' + tx.serial + ' aliases attachment serial ' +
+                          attSerial + '; bound pre-pass snapshot');
+            }
+          }
           let depth = null,dt=null;
           if (ds) {
             dt = this.depthTexture(device, ds, this.sampleCountFor(g.items[0].p));
@@ -1315,8 +1478,9 @@ export class NvnReplayer {
                    height: Math.max(1, baseTarget.height >> level) };
           }
           pass.setViewport(0, 0, t0.width, t0.height, 0, 1);
-          for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0);
+          for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0, snaps);
           pass.end();
+          if(!colors.length)this.depthOnlyPasses++;
           if(colors.length)frameTarget = t0;
         }
         if (frameTarget && !explicitPresent && frameTarget.tex.dimension !== '3d') {
@@ -1359,6 +1523,7 @@ export class NvnReplayer {
       // this frame before any asynchronous readback, which must also observe
       // this frame's writes rather than the previous contents.
       device.queue.submit([enc.finish()]);
+      for (const t of snapTextures) { try { t.destroy(); } catch (e) {} }
       if (lastTarget && this.frames - (this.lastProbe || 0) >= 120) {
         this.lastProbe = this.frames;
         await this.probeTarget(device, lastTarget);
@@ -1381,7 +1546,7 @@ export class NvnReplayer {
   /* Apply nvnTextureWriteTexels records to WebGPU textures. The source rows
      are linear, exactly what writeTexture wants, so no swizzle is needed. */
   /* One draw inside an already-open pass. */
-  drawPacket(pass, { p, pipe }, device, cache, gpu, target) {
+  drawPacket(pass, { p, pipe }, device, cache, gpu, target, snaps) {
     /* One-shot: dump the per-frame UI/loading quad's guest buffers to see
        whether its geometry and uniforms are degenerate. */
     if (!this.drawDumped && (p.prog >>> 0) === 0x9892a128) {
@@ -1397,17 +1562,68 @@ export class NvnReplayer {
       const vb0 = p.vb[0] ? this.hostOffset(p.vb[0].addr) : -1;
       const idx = this.hostOffset(p.indexAddr);
       const ub0 = p.ub[0] ? this.hostOffset(p.ub[0].addr) : -1;
+      const tdesc = p.tex && p.tex[0] ? this.textureDesc(p.tex[0].handle, p.tex[0].serial) : null;
+      const rts = (p.rtsnap || []).filter((x) => x).slice(0, 4).map((s) => {
+        const d = this.textureDesc(0, s);
+        return d ? { s, g: d.guest.toString(16), w: d.width, h: d.height, f: d.format } : { s, miss: 1 };
+      });
+      const ub = (p.ub || []).slice(0, 8).map((u) => {
+        const h = this.hostOffset(u.addr);
+        let nz = 0, words = [];
+        if (h >= 0) {
+          const n = Math.min(u.size >>> 0, 65536);
+          for (let i = 0; i < n; i += 64) if (heap[h + i]) nz++;
+          for (let i = 0; i < Math.min(64, n >>> 2); i++)
+            words.push(new DataView(heap.buffer).getUint32(h + i * 4, true).toString(16));
+        }
+        return { s: u.stage, i: u.idx, a: (u.addr >>> 0).toString(16), n: u.size,
+                 nz64: nz, words, b: hex(h, 32) };
+      });
       this.push('[drawd] prog=0x9892a128 count=' + p.count + ' indexed=' + !!p.indexed +
-                ' vbN=' + p.vb.length + ' ubN=' + p.ub.length + ' texN=' + (p.tex || []).length +
-                ' vb0=' + hex(vb0, 32) + ' idx=' + hex(idx, 16) + ' ub0=' + hex(ub0, 48) +
-                ' vp=' + JSON.stringify(p.vp) + ' sc=' + JSON.stringify(p.sc));
+                ' vbN=' + p.vb.length + ' ubN=' + p.ub.length + ' tex=' +
+                JSON.stringify(p.tex) + ' rt=' + JSON.stringify(p.rtsnap) +
+                ' depth=' + p.depthsnap + ' blend=' + (p.blendState || 0).toString(16) +
+                ' shaders=' + pipe.vs + '/' + pipe.ps +
+                ' texd=' + JSON.stringify(tdesc && { g: tdesc.guest.toString(16), w: tdesc.width,
+                                                     h: tdesc.height, f: tdesc.format, host: tdesc.host }) +
+                ' rtd=' + JSON.stringify(rts) +
+                ' vb0=' + hex(vb0, 32) + ' idx=' + hex(idx, 16) +
+                ' ub=' + JSON.stringify(ub) + ' vp=' + JSON.stringify(p.vp) +
+                ' sc=' + JSON.stringify(p.sc));
     }
-    const bg = this.bindGroup(device, pipe, p, cache);
+    const bg = this.bindGroup(device, pipe, p, cache, snaps);
     if (!bg) return;
     const heap = this.getModule().HEAPU8;
     const bufs = [];
     let ok = true;
     for (const [gpuSlot,vb] of pipe.buffers.entries()) {
+      if (vb.merge) {
+        /* Interleave two instance streams that were merged to stay within the
+           eight-buffer WebGPU layout limit.  Each instance record of `stride`
+           bytes lands at 2*stride*i (+stride for the second stream). */
+        const [sa, sb] = vb.merge;
+        const ba = p.vb[sa.slot], bb = p.vb[sb.slot];
+        if (!ba || !ba.addr || !bb || !bb.addr) { ok = false; break; }
+        const ha = this.hostOffset(ba.addr), hb = this.hostOffset(bb.addr);
+        if (ha < 0 || hb < 0) { ok = false; break; }
+        const stride = sa.arrayStride;
+        const availA = Math.min(ba.size >>> 0, heap.length - ha);
+        const availB = Math.min(bb.size >>> 0, heap.length - hb);
+        const n = Math.max(1, p.instances >>> 0);
+        if (!stride || !heap.length) { ok = false; break; }
+        const gb = device.createBuffer({ size: Math.max(4, align4(n * stride * 2)),
+                                         usage: GPUBufferUsage.VERTEX,
+                                         mappedAtCreation: true });
+        const dst = new Uint8Array(gb.getMappedRange());
+        const copy = Math.min(n, Math.floor(availA / stride), Math.floor(availB / stride));
+        for (let i = 0; i < copy; i++) {
+          dst.set(heap.subarray(ha + i * stride, ha + (i + 1) * stride), i * stride * 2);
+          dst.set(heap.subarray(hb + i * stride, hb + (i + 1) * stride), i * stride * 2 + stride);
+        }
+        gb.unmap();
+        bufs.push({ slot: gpuSlot, buf: gb });
+        continue;
+      }
       const bound = p.vb[vb.slot];
       if (!bound || !bound.addr) { ok = false; break; }
       const host = this.hostOffset(bound.addr);

@@ -29,9 +29,20 @@ export function repackVertexStream(source,plan,maxBytes=0x10000000) {
   const {sourceStride,sourceNeed,arrayStride,conversions}=plan;
   if(!Number.isInteger(sourceStride)||!Number.isInteger(sourceNeed)||!Number.isInteger(arrayStride)||sourceStride<=0||sourceNeed>sourceStride||sourceNeed<=0||arrayStride<sourceStride)
     throw new Error('invalid packed vertex stream layout');
-  for(const c of conversions)
-    if(c.kind!=='snorm1010102'||!Number.isInteger(c.offset)||!Number.isInteger(c.outputOffset)||c.offset<0||c.offset+4>sourceNeed||c.outputOffset<sourceStride||c.outputOffset+16>arrayStride)
+  for(const c of conversions) {
+    if(c.kind!=='snorm1010102'&&c.kind!=='copy')throw new Error('invalid packed vertex attribute');
+    if(!Number.isInteger(c.offset)||!Number.isInteger(c.outputOffset)||c.offset<0||c.outputOffset<sourceStride)
       throw new Error('invalid packed vertex attribute');
+    if(c.kind==='snorm1010102') {
+      if(c.offset+4>sourceNeed||c.outputOffset+16>arrayStride)throw new Error('invalid packed vertex attribute');
+    } else {
+      const nb=c.bytes|0;
+      /* Byte-exact relocation for attributes NVN packed at a non-4-aligned
+         offset (WebGPU requires 4-byte alignment). */
+      if(!Number.isInteger(c.bytes)||nb<=0||c.offset+nb>sourceNeed||c.outputOffset+(Math.ceil(nb/4)*4)>arrayStride)
+        throw new Error('invalid packed vertex attribute');
+    }
+  }
   const count=source.length<sourceNeed?0:Math.floor((source.length-sourceNeed)/sourceStride)+1;
   if(!count||!Number.isSafeInteger(count*arrayStride)||count*arrayStride>maxBytes)
     throw new Error('packed vertex buffer exceeds available range');
@@ -41,6 +52,10 @@ export function repackVertexStream(source,plan,maxBytes=0x10000000) {
     const from=i*sourceStride,to=i*arrayStride;
     output.set(source.subarray(from,Math.min(from+sourceStride,source.length)),to);
     for(const c of conversions) {
+      if(c.kind==='copy') {
+        output.set(source.subarray(from+c.offset,from+c.offset+c.bytes),to+c.outputOffset);
+        continue;
+      }
       const packed=input.getUint32(from+c.offset,true);
       const values=[(packed<<22)>>22,(packed<<12)>>22,(packed<<2)>>22,packed>>30];
       values.forEach((v,k)=>out.setFloat32(to+c.outputOffset+k*4,Math.max(-1,v/(k===3?1:511)),true));

@@ -497,8 +497,15 @@ export function uploadTexture(device, decoded, existing) {
   // Compressed textures and RGB9E5 are sampled/copy resources, never color
   // attachments. Adding RENDER_ATTACHMENT makes their GPUTexture invalid.
   const renderable = !decoded.format.startsWith('bc') && decoded.format !== 'rgb9e5ufloat';
+  const compressed = decoded.format.startsWith('bc');
+  /* Compressed formats allocate in 4x4 blocks: WebGPU rejects extents that are
+     not a multiple of the block size, while NVN pads the storage.  Round the
+     allocation up; sampling coordinates are normalized, so the view is
+     equivalent for the original size. */
+  const allocW = compressed ? Math.ceil(decoded.width / 4) * 4 : decoded.width;
+  const allocH = compressed ? Math.ceil(decoded.height / 4) * 4 : decoded.height;
   const tex = existing || device.createTexture({
-    size: [decoded.width, decoded.height, decoded.depthOrArrayLayers],
+    size: [allocW, allocH, decoded.depthOrArrayLayers],
     dimension: decoded.dimension,
     format: decoded.format,
     mipLevelCount: decoded.mipLevelCount,
@@ -508,7 +515,6 @@ export function uploadTexture(device, decoded, existing) {
            (renderable ? GPUTextureUsage.RENDER_ATTACHMENT : 0) | GPUTextureUsage.COPY_SRC,
   });
   const is3d = decoded.dimension === '3d';
-  const compressed = decoded.format.startsWith('bc');
   for (let level = 0; level < decoded.levels.length; level++) {
     const L = decoded.levels[level];
     for (let i = 0; i < L.planes.length; i++) {
