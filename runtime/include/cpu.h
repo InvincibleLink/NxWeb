@@ -150,6 +150,20 @@ static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) 
     extern unsigned long nx_gate_n;
     if (c->pc == 0x1df3430ull) { nx_gate_sm = r; nx_gate_scene = c->x[19]; nx_gate_n++; }
     if (c->pc == 0x1df2fd4ull) nx_gate_step = c->x[19];
+    /* TEMP DEBUG: the element publisher loads [node+0x20] at 0x24e8da0.
+       Sample the node identity and the published pointer, highlighting the
+       bit0-tagged form that crashes the consumer. */
+    if (c->pc == 0x24e8da0ull) {
+      static unsigned pn, pbad;
+      uint64_t node = c->x[22];
+      int odd = (r & 1ull) != 0;
+      if (odd ? (pbad++ < 24) : (pn++ < 24))
+        fprintf(stderr, "[pub]%s node=%#llx f20=%#llx f0a=%#x f10=%#x st=%u tid=%u\n",
+                odd ? "*" : "", (unsigned long long)node, (unsigned long long)r,
+                (unsigned)(node && node + 0x11 <= nx_mem_size ? nx_ld8(c, node + 0x0a) : 0xff),
+                (unsigned)(node && node + 0x12 <= nx_mem_size ? nx_ld16(c, node + 0x10) : 0xffff),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
   } return r; }
 static inline V128 nx_ld128(Ctx *c, uint64_t a) {
   V128 v;
@@ -224,20 +238,24 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
               (unsigned long long)c->pc, (unsigned long long)c->x[30],
               (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
   }
-  /* TEMP DEBUG: bit0-tagged 32-bit pointers written inside the model heap
-     (0xb5a37830 + 0x14800000, stable across runs). Match the 0x...101 form:
-     zero high half, low three bits == 1, store address also inside the heap,
-     so ordinary float/data words in that numeric range are excluded. */
+  /* TEMP DEBUG: bit0-tagged 32-bit pointers written into the model heap
+     (0xb5a37830 + 0x14800000). Physical-address compare covers the alias
+     window; a distance filter drops the allocator's self-relative free-list
+     links (e.g. 0xca237ba9 stored at 0xca237ff8) so the interesting
+     cross-heap publish is not crowded out by the hit cap. */
   if ((sz == 8 || sz == 4) && (v >> 32) == 0) {
     uint64_t vv = v & 0xffffffffull;
-    if ((vv & 7ull) == 1ull && vv >= 0xb5a37830ull && vv < 0xcaa37830ull &&
-        a >= 0xb5a37830ull && a < 0xcaa37830ull) {
-      static unsigned mp;
-      if (mp++ < 40)
-        fprintf(stderr, "[mptr] a=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
-                (unsigned long long)a, sz, (unsigned long long)v,
-                (unsigned long long)c->pc, (unsigned long long)c->x[30],
-                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    if ((vv & 7ull) == 1ull && vv >= 0xb5a37830ull && vv < 0xcaa37830ull) {
+      uint64_t p = nx_g2p(a, (size_t)sz, c->pc);
+      if (p >= 0xb5a37830ull && p < 0xcaa37830ull &&
+          (vv > p + 0x100000ull || p > vv + 0x100000ull)) {
+        static unsigned mp;
+        if (mp++ < 120)
+          fprintf(stderr, "[mptr] a=%#llx phys=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+                  (unsigned long long)a, (unsigned long long)p, sz, (unsigned long long)v,
+                  (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                  (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      }
     }
   }
   /* A17: who stores the scene-start chain's function pointers?  The trigger
