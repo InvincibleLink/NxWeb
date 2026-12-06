@@ -3,6 +3,15 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-06（顶点格式与插值接口）
+
+- [x] 失败快照`-pipeline-state`完整164.275 s，取得两对实际VS/PS和原始va/stride：首例va1=0x08000069，为stream1、offset0、NVN signed 10:10:10:2归一化属性，原映射遗漏后错误猜为stream0/offset16/float32x4；另例确实是VS默认perspective、PS明确linear，不是TLS破坏。证据 `/tmp/nxweb-20261206-c3-default-pipeline-state.{log,json,png}`。
+- [x] 对0x69逐字段有符号扩展、SNORM端点钳制并转float32x4，保留原始stream前缀/半精度UV，转换字段追加到独立GPU布局；按真实源stride和实际引用的最大index/first/instance数限定读取，GPU buffer上限/越界失败有明确计数与有界诊断。GPU binding index与NVN source slot分离，缓存键含转换源offset/stride及VS/PS身份，避免同program重用误取旧pipeline。
+- [x] 修复声明fallback属性的缺失byte width；共用字节宽度也纠正f16计算。插值只按已识别entry接口和同location/同type匹配，把fragment插值限定附到VS输出；保留shader运算、PS语义、整数flat、注释及未知/不匹配接口的显式失败。
+- [x] 最小fallback用例旧代码stride0、预期24失败；修复后绿色像素正确。插值旧代码真实GPU匹配失败；修复后线性/默认透视/centroid像素[64,36,64]。packed真实形状（pos/uv均声明vec4、source分别float3/half2）验证4次draw、17次vertex转换、SNORM边界、UV原字节/部分末record、稀疏source slot5、index7/5/6及offset0/4缓存分离。5项相关测试通过（1.7 s），全部 **40/40 gates passed (14.6 s)**；实际接口focused2项亦通过（1.1 s）。日志 `/tmp/nxweb-20261206-{vertex-layout-red,interpolation-red,stage-io-final3,stage-io-gates,vertex-actual-interface}.log`。
+- [x] 默认严格`-stage-io`在164.022 s因新深度资源验证错误停止；**自然stage12/task6**、25441 replay draws、80/80 writes，pipelineErrors=[]、vertexConversion=0，实际转换22个stream/23452个vertex，插值链接2次，present invalid=0。已验证两项根因解除，整体GPU错误459（含级联）仍失败，不计300 s/标题通过。证据 `/tmp/nxweb-20261206-c3-default-stage-io.{log,json,png}`。
+- [~] 下一步深度路径：dummy缓存仅按维度复用，导致Depth绑定取到RGBA8；缺少2d-array视图、cube创建维度亦需核对。无color/depth-only的packet被送进无depth的canvas pass，pipeline仍有Depth16附件，须支持真实depth-only pass与零color targets；保留显式unbound/unsupported资源计数，不能拿占位纹理替代真实shadow内容验收。
+
 ## 继续执行 — 2026-12-06（TLS独立保留区）
 
 - [x] 当前HEAD `0987924`已提交ROM缓存根因修复；已实测自然stage12，但标题仍黑。保留原未提交工作。

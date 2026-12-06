@@ -6,6 +6,9 @@
 // binding numbers must not collide. The vertex module keeps its numbering; the
 // fragment module is shifted past the vertex module's last binding.
 
+import {linkVertexInterpolation} from './gpu-stage-io.js';
+import {vertexFormatBytes} from './gpu-vertex.js';
+
 const BIND_DECL = /@group\((\d+)\)\s*@binding\((\d+)\)\s*var(?:<([^>]*)>)?\s+(\w+)\s*:\s*([A-Za-z0-9_<>,\s]+);/g;
 
 /** Map binding -> { space, wgslType, access, name } for one module. */
@@ -116,9 +119,7 @@ export function parseVertexLayout(code) {
   while ((m = LOC_PARAM.exec(sig)) !== null) {
     const format = vertexFormat(m[2]);
     if (!format) continue;
-    const size = /x([234])$/.exec(format);
-    const bytes = (format.startsWith('float') || format.startsWith('sint') || format.startsWith('uint') ? 4 : 2) *
-                  (size ? Number(size[1]) : 1);
+    const bytes = vertexFormatBytes(format);
     attrs.push({ shaderLocation: Number(m[1]), offset, format, size: bytes });
     offset += bytes;
   }
@@ -184,7 +185,8 @@ export async function createPipeline(device, vs, ps, state = {}) {
     ? state.psBindingOffset : maxBinding(vsBindings) + 1;
   const psCode = shiftBindings(ps.code, shift);
 
-  const vsModule = device.createShaderModule({ code: vs.code, label: vs.label });
+  const vsCode=linkVertexInterpolation(vs.code,psCode);
+  const vsModule = device.createShaderModule({ code: vsCode, label: vs.label });
   const psModule = device.createShaderModule({ code: psCode, label: ps.label });
   for (const [mod, label] of [[vsModule, vs.label], [psModule, ps.label]]) {
     const info = await mod.getCompilationInfo();
@@ -240,5 +242,6 @@ export async function createPipeline(device, vs, ps, state = {}) {
   // Synchronous creation can return an invalid pipeline and report the error
   // later, after it has entered the cache. Reject before caching/submission.
   const pipeline = await device.createRenderPipelineAsync(descriptor);
-  return { pipeline, bgl, vsBindings, psBindings, shift, psCode, vertexBuffers };
+  return { pipeline, bgl, vsBindings, psBindings, shift, psCode, vertexBuffers,
+           interpolationAdjusted:vsCode!==vs.code };
 }

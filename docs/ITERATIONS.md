@@ -5,6 +5,15 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## GPU — Preserve packed vertex data and fragment interpolation
+
+**Date:** 2026-12-06
+**Actual roots:** The bounded pipeline-state run (164.275 s) identifies NVN va1=0x08000069: stream1, offset0, signed normalized 10:10:10:2. Missing recognition wrongly guesses stream0/offset16/float32x4. The second actual shader pair has default-perspective vertex output and explicit-linear fragment input. TLS is already isolated; both errors persist independently.
+**Changes:** Decode format0x69 into appended float32x4 fields in a separate GPU stream representation. Preserve original bytes/half UVs, use source stride and actual referenced indices/first/instances to bound work, and reject invalid ranges/device buffer limits with counted diagnostics. Separate source stream numbers from GPU binding indices. Include source conversion offsets/strides and both shader identities in cache keys. Shared width metadata fixes fallback and f16 byte sizes. Link only recognized matching entry-interface locations/types to the fragment's interpolation attributes; preserve operations, integer flat qualifiers, unrelated declarations, comments and explicit failures for unknown interfaces.
+**Validation:** Old fallback reports stride0 instead of24; old interpolation pairing fails real GPU validation. Five focused tests pass (1.7 s), then 40/40 gates pass (14.6 s). A final actual-shaped input fixture (vec4 declarations backed by float3 positions/half2 UVs) passes two tests (1.1 s). GPU readbacks verify linear/default-perspective/centroid values [64,36,64] and SNORM endpoint pixels, 4 draws/17 vertex conversions, unchanged raw prefixes, partial last records, sparse source slot5, index7/5/6 and offset0/4 cache separation. Test-only data is synthetic.
+**Actual validation:** Same TLS/O1 wasm, serial strict default `-stage-io` stops at164.022 s on new depth-resource GPU validation errors (459 including cascades). Natural stage12/task6,25441 replay draws,80/80 writes, zero pipeline/conversion errors and zero invalid presents. Actual counters show22 stream conversions/23452 converted vertices and2 interpolation links. This validates both fixes; not a300 s/title pass. Next: typed/dimensional dummy caching and depth-only pass/zero-color attachment handling, keeping missing-resource accounting explicit.
+**Evidence:** `/tmp/nxweb-20261206-{vertex-layout-red,interpolation-red,stage-io-final3,stage-io-gates,vertex-actual-interface,stage-io-scene}.log`; `/tmp/nxweb-20261206-c3-default-pipeline-state.{log,json,png}`.
+
 ## Runtime — Isolate and bound kernel TLS pages
 
 **Date:** 2026-12-06

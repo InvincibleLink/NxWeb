@@ -162,3 +162,9 @@ The public [sead FileDeviceMgr](https://github.com/open-ead/sead/blob/master/mod
 ## Kernel TLS reservation (2026-12-06)
 
 The [libnx SVC memory types](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/kernel/svc.h) identify ThreadLocal as type 0x0c. QueryMemory uses that type for NxWeb's TLS reservation. Reservation addresses, bounded per-thread-slot pages and compile-time separation checks are local layout choices, validated against actual heap/window corruption and synthetic reuse tests; no kernel source is copied.
+
+## Packed vertex input and stage interpolation (2026-12-06)
+
+NVN vertex format 0x69 follows the pinned nxnative engine's `nvn_mtl.m::vfmt` mapping to signed normalized 10:10:10:2. The local WebGPU representation keeps the original stream prefix and appends decoded float fields; no native backend code is copied. Synthetic GPU fixtures verify signed endpoints, half-UV preservation, sparse source slots, indexed ranges and conversion-cache identity.
+
+[Vulkan interface matching](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-matching) excludes interpolation decorations from ordinary matching, while [WGSL interpolation](https://www.w3.org/TR/WGSL/#interpolation) requires compatible vertex/fragment interpolation properties. Local linking follows the actual fragment input for a recognized matching location/type and changes only vertex-output attributes, preserving fragment code and shader operations. Unknown/mismatched interfaces remain explicit validation failures.

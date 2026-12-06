@@ -12,7 +12,7 @@ const requireTargetDims = process.env.NXWEB_SCENE_REQUIRE_TARGET_DIMS === '1' ||
 const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
 const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
-  'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError'];
+  'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError','vertexConversion'];
 const captureHeapEvidence = process.env.NXWEB_SCENE_HEAP_EVIDENCE === '1';
 const startupHeapRoot = Number(process.env.NXWEB_SCENE_HEAP_STARTUP_ROOT) || 0;
 if(startupHeapRoot&&(!Number.isSafeInteger(startupHeapRoot)||startupHeapRoot<0x1000||startupHeapRoot>0xffffffff||startupHeapRoot%8))
@@ -50,7 +50,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
           if (watchdog && mapUnit) break;
         }
         const trace=logs.slice(Math.min(cursor,logs.length)).filter((line)=>
-          /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|calc-node|placement-heap|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
+          /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|calc-node|placement-heap|pipeline-state|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
         return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
           writes:r.texWritesApplied || 0,watchdog,mapUnit,trace,logCursor:logs.length};
       },logCursor).then(async({trace,logCursor:next,...r}) => {

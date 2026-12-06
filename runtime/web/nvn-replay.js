@@ -15,6 +15,7 @@ import { createPipeline, parseBindings, parseVertexLayout } from './gpu-shader.j
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
 import { explicitTextureLods, sampledTextureSamplers, sampledMipLimit } from './gpu-texture-lod.js';
 import { textureArrayLayerSources } from './gpu-texture-layer.js';
+import { vertexFormatBytes, repackVertexStream, vertexRequiredBytes } from './gpu-vertex.js';
 import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString, convertRow } from './nvn-texture.js';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
@@ -30,6 +31,7 @@ const VERTEX_FMT = {
   0x29: ['float16x4', 8], 0x2a: ['unorm16x4', 8], 0x2c: ['uint16x4', 8],
   0x2d: ['sint16x4', 8], 0x2e: ['float32x4', 16], 0x2f: ['uint32x4', 16],
   0x30: ['sint32x4', 16], 0x38: ['unorm8x4', 4],
+  0x69: ['float32x4', 4, 'snorm1010102'],
 };
 
 const TOPOLOGY = {
@@ -73,6 +75,9 @@ export class NvnReplayer {
     this.skipped = 0;
     this.reasons = {};
     this.pipelineErrors = [];
+    this.convertedVertexStreams = 0;
+    this.convertedVertices = 0;
+    this.interpolationLinks = 0;
     this.bindingDiagnostics = [];
     this.feedbackDiagnostics = [];
     this.targetDiagnostics = [];
@@ -679,7 +684,7 @@ export class NvnReplayer {
       if (!m) continue;
       const stream = (w >>> 27) & 0x1f;
       if (stream > 15) continue;
-      captured.set(i, { format: m[0], bytes: m[1],
+      captured.set(i, { format: m[0], bytes: m[1], conversion: m[2],
                         offset: (w >>> 8) & 0x7ffff, stream });
     }
     const attrs = [];
@@ -687,14 +692,14 @@ export class NvnReplayer {
       for (const a of shaderAttrs) {
         const c = captured.get(a.shaderLocation);
         attrs.push(c ? { shaderLocation: a.shaderLocation, offset: c.offset,
-                         format: c.format, bytes: c.bytes, stream: c.stream }
+                         format: c.format, bytes: c.bytes, stream: c.stream, conversion: c.conversion }
                      : { shaderLocation: a.shaderLocation, offset: a.offset,
-                         format: a.format, bytes: a.size, stream: 0, guessed: true });
+                         format: a.format, bytes: vertexFormatBytes(a.format), stream: 0, guessed: true });
       }
     } else {
       for (const [loc, c] of captured)
         attrs.push({ shaderLocation: loc, offset: c.offset, format: c.format,
-                     bytes: c.bytes, stream: c.stream });
+                     bytes: c.bytes, stream: c.stream, conversion: c.conversion });
     }
     if (!attrs.length) return []; // vertex_index-only shaders need no vertex buffers
 
@@ -712,11 +717,21 @@ export class NvnReplayer {
       const need = Math.max(...list.map((a) => a.offset + a.bytes));
       let arrayStride = stride >>> 0;
       if (!arrayStride || arrayStride < need) arrayStride = align4(need);
+      const sourceStride=arrayStride,conversions=[];
+      if(list.some(a=>a.conversion))arrayStride=align4(arrayStride);
+      const attributes=list.map(a=>{
+        let offset=a.offset;
+        if(a.conversion) {
+          offset=arrayStride;arrayStride+=16;
+          conversions.push({kind:a.conversion,offset:a.offset,outputOffset:offset});
+        }
+        return {shaderLocation:a.shaderLocation,offset,format:a.format};
+      });
       buffers.push({
         slot, arrayStride,
         stepMode: divisor ? 'instance' : 'vertex',
-        attributes: list.map((a) => ({ shaderLocation: a.shaderLocation,
-                                       offset: a.offset, format: a.format })),
+        attributes,
+        ...(conversions.length?{sourceStride,sourceNeed:need,conversions}:{}),
       });
     }
     return buffers;
@@ -726,6 +741,7 @@ export class NvnReplayer {
     let s = prog.toString(16) + '|' + topology;
     for (const b of buffers) {
       s += '|' + b.slot + ':' + b.arrayStride + ':' + b.stepMode;
+      if(b.conversions)s+=':packed'+b.sourceStride+':'+JSON.stringify(b.conversions);
       for (const a of b.attributes)
         s += ',' + a.shaderLocation + '@' + a.offset + '.' + a.format;
     }
@@ -772,7 +788,7 @@ export class NvnReplayer {
          blend.dstA + ':' + blend.op + ':' + blend.opA)
       : '-';
     const colorCount = Math.max(1, Math.min(((pkt.rtsnap || []).filter((x) => x)).length || 1, 8));
-    const sig = this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-') +
+    const sig = base.vs+':'+base.ps+'|'+this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-') +
                 '|s' + sc + '|b' + bkey + '|c' + colorCount;
     let cached = this.pipeCache.get(sig);
     if (!cached) {
@@ -786,6 +802,7 @@ export class NvnReplayer {
           { format: tfmt, topology, vertexBuffers: buffers, sampleCount: sc,
             depth: dfmt ? { format: dfmt, compare: 'less', write: true } : undefined,
             colorCount, blend });
+        if(r.interpolationAdjusted)this.interpolationLinks++;
         cached = { pipeline: r.pipeline, shift: r.shift, vsBindings: r.vsBindings,
                    psBindings: r.psBindings, vs: base.vs, ps: base.ps };
         this.pipeCache.set(sig, cached);
@@ -798,6 +815,11 @@ export class NvnReplayer {
         if (this.pipelineErrors.length < 8 && !this.pipelineErrors.includes(cached.error)) {
           this.pipelineErrors.push(cached.error);
           this.push('nvn-replay: pipeline error: ' + cached.error.slice(0, 1000));
+          this.push('[pipeline-state] ' + JSON.stringify({
+            prog: pkt.prog, vs: base.vs, ps: base.ps,
+            va: Array.from(pkt.va || []).slice(0, 16),
+            streams: Array.from(pkt.vs || []).slice(0, 16), buffers,
+          }));
         }
         this.pipeCache.set(sig, cached);
         this.skip('pipelineError');
@@ -1380,20 +1402,39 @@ export class NvnReplayer {
     const heap = this.getModule().HEAPU8;
     const bufs = [];
     let ok = true;
-    for (const vb of pipe.buffers) {
+    for (const [gpuSlot,vb] of pipe.buffers.entries()) {
       const bound = p.vb[vb.slot];
       if (!bound || !bound.addr) { ok = false; break; }
       const host = this.hostOffset(bound.addr);
       if (host < 0) { ok = false; break; }
-      const size = Math.max(bound.size >>> 0, vb.arrayStride * Math.max(1, p.count));
+      const size = vb.conversions?bound.size>>>0:Math.max(bound.size >>> 0, vb.arrayStride * Math.max(1, p.count));
       const len = Math.min(size, heap.length - host);
       if (!len) { ok = false; break; }
-      const gb = device.createBuffer({ size: Math.max(4, align4(len)),
+      let bytes=heap.subarray(host,host+len);
+      if(vb.conversions) {
+        try {
+          let indices=null;
+          if(p.indexed&&vb.stepMode!=='instance') {
+            const indexHost=this.hostOffset(p.indexAddr);
+            if(indexHost<0)throw new Error('unmapped packed vertex indices');
+            indices=heap.subarray(indexHost,indexHost+(INDEX_BYTES[p.itype]||0)*p.count);
+          }
+          const required=vertexRequiredBytes(p,vb,indices);
+          if(required>len)throw new Error('packed vertex source exceeds bound buffer');
+          bytes=repackVertexStream(bytes.subarray(0,required),vb,device.limits.maxBufferSize);
+          this.convertedVertexStreams++;this.convertedVertices+=bytes.length/vb.arrayStride;
+        }catch(e){
+          this.skip('vertexConversion');
+          if(this.reasons.vertexConversion<=8)this.push('[vertex-conversion] '+JSON.stringify({error:String(e.message),source:bound.addr,size:bound.size,plan:vb}));
+          ok=false;break;
+        }
+      }
+      const gb = device.createBuffer({ size: Math.max(4, align4(bytes.length)),
                                        usage: GPUBufferUsage.VERTEX,
                                        mappedAtCreation: true });
-      new Uint8Array(gb.getMappedRange()).set(heap.subarray(host, host + len));
+      new Uint8Array(gb.getMappedRange()).set(bytes);
       gb.unmap();
-      bufs.push({ slot: vb.slot, buf: gb });
+      bufs.push({ slot: gpuSlot, buf: gb });
     }
     let ib = null, ifmt = null;
     if (p.indexed) {
@@ -1418,7 +1459,7 @@ export class NvnReplayer {
       }
       if (!ib) ok = false;
     }
-    if (!ok) { this.skip('buffers'); return; }
+    if (!ok) { for(const item of bufs)item.buf.destroy();if(ib)ib.destroy();this.skip('buffers');return; }
 
     const W = target ? target.width : gpu.canvasW;
     const H = target ? target.height : gpu.canvasH;
