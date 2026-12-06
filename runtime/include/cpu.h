@@ -163,6 +163,11 @@ static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) 
                 (unsigned)(node && node + 0x11 <= nx_mem_size ? nx_ld8(c, node + 0x0a) : 0xff),
                 (unsigned)(node && node + 0x12 <= nx_mem_size ? nx_ld16(c, node + 0x10) : 0xffff),
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      { /* Record the descriptor and its publish count for the consumer check. */
+        extern void nx_pub_note(uint64_t, uint32_t);
+        uint64_t d12 = c->x[12];
+        nx_pub_note(d12, (d12 && d12 + 0x84 <= nx_mem_size) ? nx_ld32(c, d12 + 0x80) : 0);
+      }
     }
   } return r; }
 static inline V128 nx_ld128(Ctx *c, uint64_t a) {
@@ -872,6 +877,11 @@ static inline void nx_st16(Ctx *c, uint64_t a, uint16_t v) { nx_watch_store(c, a
 static inline void nx_st32(Ctx *c, uint64_t a, uint32_t v) { nx_watch_store(c, a, 4, v); if (nx_on_null_page(a, 4)) { nx_null_page_touch(c, a, 1); return; } nx_pst32(nx_g2p(a, 4, c->pc), v); }
 static inline void nx_st64(Ctx *c, uint64_t a, uint64_t v) { nx_watch_store(c, a, 8, v); if (nx_on_null_page(a, 8)) { nx_null_page_touch(c, a, 1); return; } nx_pst64(nx_g2p(a, 8, c->pc), v); }
 static inline void nx_st128(Ctx *c, uint64_t a, V128 v) {
+  /* TEMP DEBUG: 16-byte stores bypassed nx_watch_store entirely, hiding the
+     tagged pointer write we are chasing. Feed both halves to the watch hook
+     (observational only; the actual store below is unchanged). */
+  { uint64_t lo, hi; memcpy(&lo, &v, 8); memcpy(&hi, (const char *)&v + 8, 8);
+    nx_watch_store(c, a, 8, lo); nx_watch_store(c, a + 8, 8, hi); }
   if (nx_on_null_page(a, 16)) { nx_null_page_touch(c, a, 1); return; }
   uint64_t p = nx_g2p(a, 16, c->pc);
   memcpy(nx_mem + p, &v, 16);

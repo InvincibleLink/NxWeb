@@ -10,6 +10,29 @@ typedef void (*OvFn)(Ctx *);
 typedef struct { uint64_t a; OvFn f; } Ov;
 extern int nx_override(Ctx *c, uint64_t a);
 
+/* TEMP DEBUG: last descriptor seen at the element publisher (0x24e8da0) and
+   its publish count. A small per-descriptor table keeps the comparison valid
+   even when several descriptors are published/consumed concurrently. */
+uint64_t nx_pub_desc;
+uint32_t nx_pub_cnt;
+struct NxPub { uint64_t desc; uint32_t cnt; };
+static struct NxPub nx_ptab[64];
+void nx_pub_note(uint64_t d, uint32_t c) {
+  if (!d) return;
+  unsigned h = (unsigned)((d >> 4) ^ (d >> 20)) & 63u;
+  for (unsigned i = 0; i < 64; i++) {
+    unsigned k = (h + i) & 63u;
+    if (nx_ptab[k].desc == d || nx_ptab[k].desc == 0) {
+      nx_ptab[k].desc = d; nx_ptab[k].cnt = c; return;
+    }
+  }
+}
+int nx_pub_get(uint64_t d, uint32_t *c) {
+  for (unsigned k = 0; k < 64; k++)
+    if (nx_ptab[k].desc == d) { if (c) *c = nx_ptab[k].cnt; return 1; }
+  return 0;
+}
+
 /* TEMP DEBUG: per-host-thread ring of the last dispatches into the
    title-scene consumer (0x24eec60..), dumped by nx_fault so the crashing
    call's entry registers survive any logging cap. */
@@ -697,6 +720,18 @@ int nx_override(Ctx *c, uint64_t a) {
     if (flag & 2) {
       uint64_t elbase = (desc + 0x90 <= nx_mem_size) ? nx_ld64(c, desc + 0x88) : 0;
       int32_t elcnt = (desc + 0x84 <= nx_mem_size) ? (int32_t)nx_ld32(c, desc + 0x80) : 0;
+      { /* Compare the count the consumer will iterate with the number the
+           publisher last reported for this descriptor. */
+        extern int nx_pub_get(uint64_t, uint32_t *);
+        uint32_t pubc = 0;
+        int found = nx_pub_get(desc, &pubc);
+        static unsigned cm;
+        if (cm++ < 160)
+          fprintf(stderr, "[cntcmp] desc=%#llx use=%d pub_found=%d pub=%u st=%u tid=%u%s\n",
+                  (unsigned long long)desc, (int)elcnt, found, (unsigned)pubc,
+                  (unsigned)st_r, nx_host_tid(),
+                  (found && (uint32_t)elcnt > pubc) ? " MISMATCH" : "");
+      }
       { static unsigned dc;
         if (dc++ < 60)
           fprintf(stderr, "[descp] desc=%#llx flag=%#x cnt=%d base=%#llx idx=%#llx n=%u st=%u tid=%u\n",
@@ -797,6 +832,34 @@ int nx_override(Ctx *c, uint64_t a) {
               fprintf(stderr, "[bw] a=%#llx dst=%#llx n=%#llx off=%#llx lr=%#llx st=%u tid=%u\n",
                       (unsigned long long)a, (unsigned long long)dst, (unsigned long long)n,
                       (unsigned long long)(w_ - dst), (unsigned long long)c->x[30], st_, nx_host_tid());
+          }
+        }
+        { /* TEMP DEBUG: does a small bulk copy carry a bit0-tagged pointer into
+             or out of the model heap? Scan 4-byte steps for the 0x…101 form
+             with a zero high half (the crashing element's shape). */
+          static unsigned bc;
+          uint32_t st2 = (uint32_t)nx_ld32(c, 0x3c9f420ull);
+          uint64_t dlo = dst, dhi = dst + n;
+          int dheap = dhi > 0xb5a37830ull && dlo < 0xcaa37830ull;
+          int sheap = a != 0x44f7a70ull && src + n > 0xb5a37830ull && src < 0xcaa37830ull;
+          if (bc < 40 && n <= 0x40000ull && a != 0x44f7a70ull && (dheap || sheap)) {
+            const uint8_t *base = nx_mem + src;
+            for (uint64_t o = 0; o + 8 <= n; o += 4) {
+              uint32_t lo, hi;
+              memcpy(&lo, base + o, 4);
+              if ((lo & 7u) == 1u && lo >= 0xb5a37830u && lo < 0xcaa37830u) {
+                memcpy(&hi, base + o + 4, 4);
+                if (hi == 0) {
+                  bc++;
+                  fprintf(stderr, "[bcopy] op=%#llx dst=%#llx src=%#llx n=%#llx off=%#llx v=%#x lr=%#llx st=%u tid=%u\n",
+                          (unsigned long long)a, (unsigned long long)dst,
+                          (unsigned long long)src, (unsigned long long)n,
+                          (unsigned long long)o, (unsigned)lo,
+                          (unsigned long long)c->x[30], st2, nx_host_tid());
+                  break;
+                }
+              }
+            }
           }
         }
         if (n <= 4096) {
