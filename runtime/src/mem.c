@@ -44,6 +44,48 @@ __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, con
             (unsigned long long)c->x[10], (unsigned long long)c->x[11],
             (unsigned long long)c->x[23], (unsigned long long)c->x[24],
             (unsigned long long)c->sp);
+    fprintf(stderr, "[nx] tail x25=%#llx x26=%#llx x27=%#llx x28=%#llx\n",
+            (unsigned long long)c->x[25], (unsigned long long)c->x[26],
+            (unsigned long long)c->x[27], (unsigned long long)c->x[28]);
+    { /* TEMP DEBUG: last consumer dispatches of this faulting host thread. */
+      extern void nx_dump_entry_ring(void) __attribute__((weak));
+      if (nx_dump_entry_ring) nx_dump_entry_ring();
+    }
+    { /* TEMP DEBUG: object behind an indirect call through [[x25]]+0x38
+         (title-scene fault at 0x24eef84). Dump the element and its slot. */
+      uint64_t x25 = c->x[25], x23 = c->x[23];
+      if (x25 && x25 + 0x40 <= nx_mem_size) {
+        uint64_t vt = 0; memcpy(&vt, nx_mem + x25, 8);
+        uint64_t slot = 0;
+        if (vt && vt + 0x40 <= nx_mem_size) memcpy(&slot, nx_mem + vt + 0x38, 8);
+        fprintf(stderr, "[nx] x25 obj=%#llx [0]=%#llx [vt+0x38]=%#llx\n",
+                (unsigned long long)x25, (unsigned long long)vt, (unsigned long long)slot);
+        for (int i = 0; i < 6 && x25 + (uint64_t)i * 8 + 8 <= nx_mem_size; i++) {
+          uint64_t w; memcpy(&w, nx_mem + x25 + (uint64_t)i * 8, 8);
+          fprintf(stderr, "[nx]   x25[%d]=%#llx\n", i, (unsigned long long)w);
+        }
+      } else {
+        fprintf(stderr, "[nx] x25 obj=%#llx (out of range)\n", (unsigned long long)x25);
+      }
+      if (x23 >= 0x20 && x23 + 0x10 <= nx_mem_size) {
+        for (int i = 0; i < 6; i++) {
+          uint64_t w; memcpy(&w, nx_mem + x23 - 0x20 + (uint64_t)i * 8, 8);
+          fprintf(stderr, "[nx]   elem[%#llx]=%#llx\n",
+                  (unsigned long long)(x23 - 0x20 + (uint64_t)i * 8), (unsigned long long)w);
+        }
+      }
+      { /* Aligned window around the object pointer: distinguishes a tagged
+           pointer from a genuinely odd address. */
+        uint64_t base = x25 & ~7ull;
+        if (base && base + 0x40 <= nx_mem_size) {
+          for (int i = 0; i < 8; i++) {
+            uint64_t w; memcpy(&w, nx_mem + base + (uint64_t)i * 8, 8);
+            fprintf(stderr, "[nx]   obj[%#llx]=%#llx\n",
+                    (unsigned long long)(base + (uint64_t)i * 8), (unsigned long long)w);
+          }
+        }
+      }
+    }
     uint64_t obj = c->x[21];
     if (obj && obj + 8 <= nx_mem_size) {
       uint64_t vt = 0; memcpy(&vt, nx_mem + obj, 8);
@@ -117,6 +159,44 @@ unsigned nx_flow_fail_n;
 
 void nx_tick(Ctx *c, uint64_t pc) {
   nx_tls_ctx = c;
+  if (pc == 0x24eef68ull || pc == 0x24eef6cull || pc == 0x24eef84ull) {
+    /* TEMP DEBUG: title-scene indirect call [[x25]]+0x38 (fault at
+       0x24eef84). Capture suspicious element pointers (misaligned or whose
+       first word is not a plausible image vtable) and a few normal samples,
+       comparing the guest load with the raw backing bytes. */
+    uint64_t x25 = c->x[25];
+    uint64_t peek = 0;
+    if (x25 && x25 + 8 <= nx_mem_size) memcpy(&peek, nx_mem + x25, 8);
+    int odd = (x25 & 7) != 0;
+    int badpeek = (peek < 0x01000000ull || peek > 0x3e0e988ull);
+    static unsigned n, bad;
+    if ((odd || badpeek) && bad++ < 40)
+      fprintf(stderr, "[ic2] BAD pc=%#llx x23=%#llx x25=%#llx peek=%#llx x8=%#llx x22=%#x st=%u tid=%u\n",
+              (unsigned long long)pc, (unsigned long long)c->x[23],
+              (unsigned long long)x25, (unsigned long long)peek,
+              (unsigned long long)c->x[8], (unsigned)c->x[22],
+              (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+    else if (n++ < 8)
+      fprintf(stderr, "[ic2] pc=%#llx x23=%#llx x25=%#llx peek=%#llx x8=%#llx x22=%#x st=%u tid=%u\n",
+              (unsigned long long)pc, (unsigned long long)c->x[23],
+              (unsigned long long)x25, (unsigned long long)peek,
+              (unsigned long long)c->x[8], (unsigned)c->x[22],
+              (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+  }
+  if (pc == 0x1e1d0ecull || pc == 0x1e1d100ull) {
+    static unsigned pp;
+    if (pp++ < 24)
+      fprintf(stderr, "[rpt] pc=%#llx x0=%#llx x1=%#llx x8=%#llx x28=%#llx req=%#llx name=%02x%02x%02x%02x st=%u tid=%u\n",
+              (unsigned long long)pc, (unsigned long long)c->x[0],
+              (unsigned long long)c->x[1], (unsigned long long)c->x[8],
+              (unsigned long long)c->x[28],
+              (unsigned long long)nx_ld64(c, 0x3c9ed98ull),
+              (unsigned)nx_ld8(c, nx_ld64(c, 0x3c9ed98ull)),
+              (unsigned)nx_ld8(c, nx_ld64(c, 0x3c9ed98ull) + 1),
+              (unsigned)nx_ld8(c, nx_ld64(c, 0x3c9ed98ull) + 2),
+              (unsigned)nx_ld8(c, nx_ld64(c, 0x3c9ed98ull) + 3),
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
   { /* TEMP DEBUG: the state-8 chain does `bl check; tbz w0,#0,0x1e3ab30`.
        The tbz is a backward branch, so nx_tick fires at it with the check
        result still in w0. Record the last failed check (call target decoded

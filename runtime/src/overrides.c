@@ -10,6 +10,22 @@ typedef void (*OvFn)(Ctx *);
 typedef struct { uint64_t a; OvFn f; } Ov;
 extern int nx_override(Ctx *c, uint64_t a);
 
+/* TEMP DEBUG: per-host-thread ring of the last dispatches into the
+   title-scene consumer (0x24eec60..), dumped by nx_fault so the crashing
+   call's entry registers survive any logging cap. */
+static __thread struct { uint64_t a, x0, x1, x9; uint32_t st; } nx_ering[16];
+static __thread unsigned nx_ering_n;
+__attribute__((used)) void nx_dump_entry_ring(void) {
+  unsigned n = nx_ering_n < 16 ? nx_ering_n : 16;
+  for (unsigned i = 0; i < n; i++) {
+    unsigned k = (nx_ering_n - n + i) & 15u;
+    fprintf(stderr, "[ering] a=%#llx x0=%#llx x1=%#llx x9=%#llx st=%u\n",
+            (unsigned long long)nx_ering[k].a, (unsigned long long)nx_ering[k].x0,
+            (unsigned long long)nx_ering[k].x1, (unsigned long long)nx_ering[k].x9,
+            (unsigned)nx_ering[k].st);
+  }
+}
+
 static void ret0(Ctx *c) { c->x[0] = 0; }
 /* A host no-op guest entry used to seed an empty std::function invoker during
    bring-up (see the BOTW capture-handler shim in nx_boot). */
@@ -655,6 +671,74 @@ unsigned long nx_wb_state_n; /* A17: scene load-task state write-backs performed
 int nx_override(Ctx *c, uint64_t a) {
   extern int nx_experiments_on;
   (void)nx_experiments_on;
+  /* TEMP DEBUG: per-host-thread ring of the last dispatches into the
+     title-scene consumer, dumped by nx_fault so the crashing call's entry
+     registers survive any logging cap. */
+  if (a >= 0x24eec00ull && a < 0x24ef0a0ull) {
+    nx_ering[nx_ering_n & 15u].a = a; nx_ering[nx_ering_n & 15u].x0 = c->x[0];
+    nx_ering[nx_ering_n & 15u].x1 = c->x[1]; nx_ering[nx_ering_n & 15u].x9 = c->x[9];
+    nx_ering[nx_ering_n & 15u].st = (uint32_t)nx_ld32(c, 0x3c9f420ull);
+    nx_ering_n++;
+  }
+  if (a == 0x24eec60ull) { /* TEMP DEBUG: replicate the descriptor selection at
+       0x24eec80..0x24eecbc exactly:
+         x8 = [x1+0x18] (index), x10 = [x0+0x30] (array base),
+         w9 = [x0+0x28] (count), desc = (count > index) ? base + index*0xa0
+         : base; byte[desc+0x98] bit1 selects the external element-list
+       branch (count [desc+0x80], base [desc+0x88]). Watch that base. */
+    extern uint64_t nx_w_narr;
+    uint64_t o = c->x[0], a1 = c->x[1];
+    uint64_t idx = (a1 && a1 + 0x20 <= nx_mem_size) ? nx_ld64(c, a1 + 0x18) : 0;
+    uint64_t abase = (o && o + 0x34 <= nx_mem_size) ? nx_ld64(c, o + 0x30) : 0;
+    uint32_t cnt = (o && o + 0x2c <= nx_mem_size) ? nx_ld32(c, o + 0x28) : 0;
+    uint64_t desc = (abase && cnt > (uint32_t)idx) ? abase + idx * 0xa0ull : abase;
+    uint8_t flag = (desc && desc + 0x99 <= nx_mem_size) ? nx_ld8(c, desc + 0x98) : 0;
+    uint32_t st_r = (uint32_t)nx_ld32(c, 0x3c9f420ull);
+    if (flag & 2) {
+      uint64_t elbase = (desc + 0x90 <= nx_mem_size) ? nx_ld64(c, desc + 0x88) : 0;
+      int32_t elcnt = (desc + 0x84 <= nx_mem_size) ? (int32_t)nx_ld32(c, desc + 0x80) : 0;
+      { static unsigned dc;
+        if (dc++ < 60)
+          fprintf(stderr, "[descp] desc=%#llx flag=%#x cnt=%d base=%#llx idx=%#llx n=%u st=%u tid=%u\n",
+                  (unsigned long long)desc, (unsigned)flag, elcnt,
+                  (unsigned long long)elbase, (unsigned long long)idx, (unsigned)cnt,
+                  (unsigned)st_r, nx_host_tid()); }
+      if (elbase) {
+        nx_w_narr = elbase;
+        { static uint64_t seen;
+          if (seen != elbase) {
+            seen = elbase;
+            fprintf(stderr, "[descb] watch=%#llx count=%d st=%u tid=%u\n",
+                    (unsigned long long)elbase, elcnt, (unsigned)st_r, nx_host_tid());
+          } }
+      }
+    }
+  }
+  if (a >= 0x24eec00ull && a < 0x24ef0a0ull) { /* TEMP DEBUG: which entry into
+       the title-scene consumer does each thread actually dispatch to? Only
+       sample the title stage (st>=12); boot-time calls filled the old cap. */
+    static unsigned en;
+    uint32_t st_ = (uint32_t)nx_ld32(c, 0x3c9f420ull);
+    if (st_ >= 12 && en++ < 120)
+      fprintf(stderr, "[entry] a=%#llx x0=%#llx x1=%#llx x9=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, (unsigned long long)c->x[0],
+              (unsigned long long)c->x[1], (unsigned long long)c->x[9],
+              (unsigned)st_, nx_host_tid());
+    if (a == 0x24eeea8ull) { /* inner-list block entered directly: x9 is the
+         sub-descriptor and [x9+0x88] is the element array. */
+      extern uint64_t nx_w_narr;
+      uint64_t s9 = c->x[9];
+      uint64_t b9 = (s9 && s9 + 0x90 <= nx_mem_size) ? nx_ld64(c, s9 + 0x88) : 0;
+      if (b9) {
+        nx_w_narr = b9;
+        { static unsigned n9;
+          if (n9++ < 16)
+            fprintf(stderr, "[entry9] s=%#llx base=%#llx st=%u tid=%u\n",
+                    (unsigned long long)s9, (unsigned long long)b9,
+                    (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid()); }
+      }
+    }
+  }
   { /* TEMP DEBUG: bounded dispatch window after the load task's vt[+0x30]. */
     static int tr_on; static unsigned tr_n, tr_tid; static uint64_t tr_a, tr_lr;
     if (tr_on && nx_host_tid() == tr_tid && tr_n < 4096) {
@@ -683,18 +767,36 @@ int nx_override(Ctx *c, uint64_t a) {
       uint64_t dst = c->x[0], src = c->x[1], n = c->x[2];
       if (dst && n && n < (1ull << 30) && dst + n <= nx_mem_size &&
           (a == 0x44f7a70ull || (src && src + n <= nx_mem_size))) {
-        { /* TEMP DEBUG: bulk writes bypass the store hook; check overlap. */
+        { /* TEMP DEBUG: bulk writes bypass store hooks; watch the A17 gate/status too. */
+          uint64_t end_ = dst + n;
+          uint32_t st_ = *(volatile uint32_t *)(nx_mem + 0x3c9f420ull);
           uint64_t sc_ = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
           uint64_t d8_ = (sc_ && sc_ + 0x8d8ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + sc_ + 0x8d0ull) : 0;
+          if (dst <= 0x3c9fd98ull && end_ > 0x3c9fd98ull) {
+            static unsigned g98b;
+            if (g98b++ < 120)
+              fprintf(stderr, "[g98b] gate_va=0x3c9fd98 op=%#llx dst=%#llx src=%#llx n=%#llx old=%#x lr=%#llx st=%u tid=%u\n",
+                      (unsigned long long)a, (unsigned long long)dst,
+                      (unsigned long long)src, (unsigned long long)n,
+                      (unsigned)nx_ld8(c, 0x3c9fd98ull), (unsigned long long)c->x[30], st_, nx_host_tid());
+          }
+          if (d8_ && d8_ + 0x44ull <= nx_mem_size && d8_ + 0x40ull >= dst && d8_ + 0x40ull < end_ && st_ >= 7) {
+            static unsigned d8b;
+            if (d8b++ < 120)
+              fprintf(stderr, "[d8b] task=%#llx op=%#llx dst=%#llx src=%#llx n=%#llx off=%#llx old=%#x lr=%#llx st=%u tid=%u\n",
+                      (unsigned long long)d8_, (unsigned long long)a,
+                      (unsigned long long)dst, (unsigned long long)src,
+                      (unsigned long long)n, (unsigned long long)(d8_ + 0x40ull - dst),
+                      (unsigned)nx_ld32(c, d8_ + 0x40ull), (unsigned long long)c->x[30], st_, nx_host_tid());
+          }
           uint64_t jb_ = (d8_ && d8_ + 0x30ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + d8_ + 0x28ull) : 0;
           uint64_t w_ = jb_ ? jb_ + 0xd4ull : 0;
-          if (w_ && w_ >= dst && w_ < dst + n) {
+          if (w_ && w_ >= dst && w_ < end_) {
             static unsigned bw;
             if (bw++ < 40)
               fprintf(stderr, "[bw] a=%#llx dst=%#llx n=%#llx off=%#llx lr=%#llx st=%u tid=%u\n",
                       (unsigned long long)a, (unsigned long long)dst, (unsigned long long)n,
-                      (unsigned long long)(w_ - dst), (unsigned long long)c->x[30],
-                      (unsigned)(*(volatile uint32_t *)(nx_mem + 0x3c9f420ull)), nx_host_tid());
+                      (unsigned long long)(w_ - dst), (unsigned long long)c->x[30], st_, nx_host_tid());
           }
         }
         if (n <= 4096) {
@@ -1085,6 +1187,116 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)a, (unsigned long long)c->x[30],
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
+    if (a == 0x1e1d0dcull) {
+      /* Flow's persistent request poller: this is the virtual call through
+         [[scene+0x1d0]]+vtable[+0x18].  Resolve/log its target and request
+         string to discover why the Demo102_0 request is not starting a scene. */
+      static unsigned polln;
+      uint64_t sc = c->x[28];
+      uint64_t obj = (sc && sc + 0x1d8ull <= nx_mem_size) ? nx_ld64(c, sc + 0x1d0ull) : 0;
+      uint64_t vt = (obj && obj + 8 <= nx_mem_size) ? nx_ld64(c, obj) : 0;
+      uint64_t fn = (vt && vt + 0x20 <= nx_mem_size) ? nx_ld64(c, vt + 0x18ull) : 0;
+      uint64_t rp = nx_ld64(c, 0x3c9ed98ull);
+      if (polln++ < 24 || (polln & 4095u) == 0)
+        fprintf(stderr, "[rqp] n=%u obj=%#llx vt=%#llx fn=%#llx req=%#llx name=%02x%02x%02x%02x state=%u tid=%u\n",
+                polln, (unsigned long long)obj, (unsigned long long)vt,
+                (unsigned long long)fn, (unsigned long long)rp,
+                (unsigned)nx_ld8(c, rp), (unsigned)nx_ld8(c, rp + 1),
+                (unsigned)nx_ld8(c, rp + 2), (unsigned)nx_ld8(c, rp + 3),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x1e00c48ull || a == 0x1e00c64ull || a == 0x1e00c6cull || a == 0x1e00c78ull) {
+      /* Flow post-request branch: log the scene object's method target/result,
+         +0x3a8 flag and final x20 branch selector. */
+      static unsigned cbn;
+      uint64_t o = c->x[19];
+      extern uint64_t nx_w_smobj;
+      if (a == 0x1e00c48ull && o) nx_w_smobj = o;
+      uint64_t vt = (o && o + 8 <= nx_mem_size) ? nx_ld64(c, o) : 0;
+      uint64_t fn = (vt && vt + 0x18 <= nx_mem_size) ? nx_ld64(c, vt + 0x10ull) : 0;
+      if (cbn++ < 20)
+        fprintf(stderr, "[cbr] a=%#llx o=%#llx vt=%#llx fn10=%#llx x0=%#llx x8=%#llx x20=%#llx f3a8=%u st=%u\n",
+                (unsigned long long)a, (unsigned long long)o, (unsigned long long)vt,
+                (unsigned long long)fn, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[8], (unsigned long long)c->x[20],
+                (unsigned)(o && o + 0x3a9ull <= nx_mem_size ? nx_ld8(c, o + 0x3a8ull) : 0xffu),
+                (unsigned)nx_ld32(c, 0x3c9f420ull));
+    }
+    if (a == 0x1e00c64ull || a == 0x1e00c68ull || a == 0x1e00c78ull) {
+      static unsigned cg;
+      if (cg++ < 24) {
+        uint64_t o = c->x[19];
+        fprintf(stderr, "[cbr2] a=%#llx x0=%#llx x8=%#llx x20=%#llx obj=%#llx f3a8=%u st=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[8], (unsigned long long)c->x[20],
+                (unsigned long long)o,
+                (unsigned)(o && o + 0x3a9ull <= nx_mem_size ? nx_ld8(c, o + 0x3a8ull) : 0xffu),
+                (unsigned)nx_ld32(c, 0x3c9f420ull));
+      }
+    }
+    if (a == 0x2a2ab80ull) {
+      static unsigned rg;
+      if (rg++ < 24) {
+        fprintf(stderr, "[ready] obj=%#llx arg=%#llx gates=",
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
+        for (uint64_t off=0xa0; off<=0xd8; off+=8)
+          fprintf(stderr,"%u,",(unsigned)nx_ld8(c,0x3c8b000ull+off));
+        fprintf(stderr," st=%u tid=%u\n", (unsigned)nx_ld32(c,0x3c9f420ull), nx_host_tid());
+      }
+    }
+    if (a == 0x3127fc0ull) {
+      uint64_t addr = c->x[0];
+      if (addr >= 0x3c8b0a0ull && addr <= 0x3c8b0d8ull) {
+        static unsigned wg;
+        if (wg++ < 40)
+          fprintf(stderr, "[wg] target=%#llx x0=%#llx x1=%#llx x2=%#llx lr=%#llx flag=%u tid=%u st=%u\n",
+                  (unsigned long long)nx_ld64(c, 0x3c7ec28ull),
+                  (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                  (unsigned long long)c->x[2], (unsigned long long)c->x[30],
+                  (unsigned)nx_ld8(c, addr), nx_host_tid(), (unsigned)nx_ld32(c, 0x3c9f420ull));
+      }
+    }
+    if (a == 0x1e1d0f0ull) {
+      /* The poller's second delegate is [scene+0x1e0]->vt[+0x20]; dump its
+         runtime target and request-manager fields. */
+      static unsigned pdn;
+      uint64_t sc = c->x[28];
+      uint64_t obj = (sc && sc + 0x1e8ull <= nx_mem_size) ? nx_ld64(c, sc + 0x1e0ull) : 0;
+      uint64_t vt = (obj && obj + 8 <= nx_mem_size) ? nx_ld64(c, obj) : 0;
+      uint64_t fn = (vt && vt + 0x28 <= nx_mem_size) ? nx_ld64(c, vt + 0x20ull) : 0;
+      if (pdn++ < 16)
+        fprintf(stderr, "[pd] obj=%#llx vt=%#llx fn=%#llx req=%#llx f348=%u st=%u tid=%u\n",
+                (unsigned long long)obj, (unsigned long long)vt, (unsigned long long)fn,
+                (unsigned long long)nx_ld64(c, 0x3c9ed98ull),
+                (unsigned)nx_ld8(c, 0x3c9f348ull),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x1def2f0ull) {
+      static unsigned pfn;
+      if (pfn++ < 16)
+        fprintf(stderr, "[pfn] x0=%#llx vt=%#llx lr=%#llx req=%#llx f348=%u st=%u tid=%u\n",
+                (unsigned long long)c->x[0],
+                (unsigned long long)nx_ld64(c, c->x[0]),
+                (unsigned long long)c->x[30],
+                (unsigned long long)nx_ld64(c, 0x3c9ed98ull),
+                (unsigned)nx_ld8(c, 0x3c9f348ull),
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x1e00b70ull || a == 0x1e00c48ull || a == 0x1e00c78ull) {
+      /* Snapshot the post-request scene branch: is the scene object absent,
+         and which sub-state chooses the scene-switch path? */
+      static unsigned cmn;
+      uint64_t req = nx_ld64(c, 0x3c9ed98ull);
+      if (cmn++ < 18)
+        fprintf(stderr, "[cm2] a=%#llx x8=%#llx x19=%#llx x20=%#llx x21=%#llx x22=%#llx x24=%#llx f480=%#x req=%#llx name=%02x%02x%02x%02x st=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[8],
+                (unsigned long long)c->x[19], (unsigned long long)c->x[20],
+                (unsigned long long)c->x[21], (unsigned long long)c->x[22],
+                (unsigned long long)c->x[24], (unsigned)nx_ld32(c, 0x3c9f480ull),
+                (unsigned long long)req, (unsigned)nx_ld8(c, req),
+                (unsigned)nx_ld8(c, req + 1), (unsigned)nx_ld8(c, req + 2),
+                (unsigned)nx_ld8(c, req + 3), (unsigned)nx_ld32(c, 0x3c9f420ull));
+    }
     if (a == 0x1e4cab4ull || a == 0x1e4ca98ull || a == 0x1e4caa0ull) {
       /* Scene/demo request consumer (reads the persistent [0x3be6330] name
          pointer) and its two vtable wrappers. */
@@ -1108,6 +1320,27 @@ int nx_override(Ctx *c, uint64_t a) {
                 (unsigned long long)a, chn, (unsigned long long)c->x[30],
                 (unsigned long long)req,
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x3127fc0ull) {
+      uint64_t addr = c->x[0];
+      if (addr >= 0x3c8b0a0ull && addr <= 0x3c8b0d8ull) {
+        static unsigned wg;
+        if (wg++ < 40)
+          fprintf(stderr, "[wg] target=%#llx x0=%#llx x1=%#llx x2=%#llx lr=%#llx flag=%u tid=%u st=%u\n",
+                  (unsigned long long)nx_ld64(c, 0x3c7ec28ull),
+                  (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                  (unsigned long long)c->x[2], (unsigned long long)c->x[30],
+                  (unsigned)nx_ld8(c, addr), nx_host_tid(), (unsigned)nx_ld32(c, 0x3c9f420ull));
+      }
+    }
+    if (a == 0x1e00c64ull || a == 0x1e00c6cull || a == 0x1e00c78ull) {
+      static unsigned crn;
+      if (crn++ < 24)
+        fprintf(stderr, "[cr] a=%#llx x0=%#llx x8=%#llx x19=%#llx x20=%#llx x21=%#llx st=%u\n",
+                (unsigned long long)a, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[8], (unsigned long long)c->x[19],
+                (unsigned long long)c->x[20], (unsigned long long)c->x[21],
+                (unsigned)nx_ld32(c, 0x3c9f420ull));
     }
     if (a == 0x1def180ull || a == 0x1dff0dcull) {
       /* Sequence wrapper (0x1def180, calls the tick/app step) and flow tick
@@ -1144,6 +1377,105 @@ int nx_override(Ctx *c, uint64_t a) {
                 apn, (unsigned long long)c->x[30], (unsigned long long)c->x[0],
                 (unsigned long long)c->x[1], (unsigned long long)c->x[2],
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x1e1d0bcull || a == 0x1e1d0dcull) {
+      /* Exact request poll: 0x1e1d0bc reads [0x3c9e000+0xd98] then branches
+         here when the first name byte is nonzero.  Log the name bytes and
+         the manager pointer that is passed to the virtual call. */
+      static unsigned rpn;
+      uint64_t rp = nx_ld64(c, 0x3c9ed98ull);
+      if (rpn++ < 32)
+        fprintf(stderr, "[rp] a=%#llx req=%#llx bytes=%02x%02x%02x%02x x28=%#llx x0=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)rp,
+                (unsigned)nx_ld8(c, rp), (unsigned)nx_ld8(c, rp + 1),
+                (unsigned)nx_ld8(c, rp + 2), (unsigned)nx_ld8(c, rp + 3),
+                (unsigned long long)c->x[28], (unsigned long long)c->x[0],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x3128060ull) {
+      /* Dynamic service thunk used by the st=12 Demo102_0 consumer to
+         interpret a request parameter.  Resolve its current import target. */
+      static unsigned t60;
+      uint64_t fp = (0x3c7ec80ull <= nx_mem_size) ? nx_ld64(c, 0x3c7ec78ull) : 0;
+      if (t60++ < 12)
+        fprintf(stderr, "[t60] target=%#llx x0=%#llx x1=%#llx x2=%#llx x3=%#llx st=%u tid=%u\n",
+                (unsigned long long)fp, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                (unsigned long long)c->x[3], (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x3128070ull || a == 0x3128080ull) {
+      static unsigned t70;
+      uint64_t fp = (0x3c7ec90ull <= nx_mem_size) ? nx_ld64(c, 0x3c7ec80ull) : 0;
+      if (t70++ < 8)
+        fprintf(stderr, "[t70] a=%#llx target=%#llx x0=%#llx x1=%#llx x2=%#llx st=%u\n",
+                (unsigned long long)a, (unsigned long long)fp,
+                (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                (unsigned long long)c->x[2], (unsigned)nx_ld32(c, 0x3c9f420ull));
+    }
+    if (a == 0x2a34170ull) {
+      static unsigned sw3;
+      if (sw3++ < 16)
+        fprintf(stderr, "[s3w] obj=%#llx old=%#x new=%#x lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)c->x[0],
+                (unsigned)(c->x[0] + 0x3acull <= nx_mem_size ? nx_ld32(c, c->x[0] + 0x3a8ull) : 0xffffffffu),
+                (unsigned)(uint32_t)c->x[8], (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+    if (a == 0x2a2ab80ull) {
+      /* Demo102_0 request's scene-readiness predicate.  It checks the five
+         LightEvent bytes at 0x3c8b0a0..0xd0; dump them and the object once to
+         see which gate keeps the scene from starting. */
+      static unsigned scmn;
+      if (scmn++ < 8) {
+        uint64_t so = c->x[0], sv = (so && so + 8 <= nx_mem_size) ? nx_ld64(c, so) : 0;
+        fprintf(stderr, "[scm] this=%#llx vt=%#llx x1=%#llx st=%u flags=",
+                (unsigned long long)so, (unsigned long long)sv,
+                (unsigned long long)c->x[1], (unsigned)nx_ld32(c, 0x3c9f420ull));
+        for (uint64_t o = 0xa0; o <= 0xd8; o += 8)
+          fprintf(stderr, " %02x:%u", (unsigned)o,
+                  (unsigned)nx_ld8(c, 0x3c8b000ull + o));
+        fprintf(stderr, " fields:");
+        for (uint64_t o = 0; o < 0x110; o += 8)
+          fprintf(stderr, " %llx", (unsigned long long)nx_ld64(c, so + o));
+        fputc('\n', stderr);
+        if (scmn == 1 && sv && sv + 0x200 <= nx_mem_size) {
+          fprintf(stderr, "[scvt] vt=%#llx", (unsigned long long)sv);
+          for (unsigned i = 0; i < 48; i++)
+            fprintf(stderr, " +%02x=%#llx", i * 8,
+                    (unsigned long long)nx_ld64(c, sv + (uint64_t)i * 8));
+          fputc('\n', stderr);
+          uint64_t fnwant = 0x2a34170ull;
+          unsigned found = 0;
+          for (uint64_t q = 0x3b00000ull; q + 8 <= 0x3d30000ull && q + 8 <= nx_mem_size; q += 8) {
+            uint64_t v = nx_ld64(c, q);
+            if (v != fnwant) continue;
+            if (found++ < 12) {
+              fprintf(stderr, "[cvt] slot=%#llx owner=%#llx fn=%#llx next=%#llx\n",
+                      (unsigned long long)q,
+                      (unsigned long long)(q >= 8 ? nx_ld64(c, q - 8) : 0ull),
+                      (unsigned long long)v,
+                      (unsigned long long)nx_ld64(c, q + 8));
+              fprintf(stderr, "[cvt] around:");
+              for (int z = -8; z <= 8; z++)
+                fprintf(stderr, " %+#x:%#llx", z * 8,
+                        (unsigned long long)nx_ld64(c, (uint64_t)((int64_t)q + z * 8)));
+              fputc('\n', stderr);
+            }
+          }
+          fprintf(stderr, "[cvt] found=%u\n", found);
+        }
+      }
+    }
+    if (a == 0x3127fc0ull) {
+      static unsigned lw;
+      if (lw++ < 48) {
+        uint64_t fn = nx_ld64(c, 0x3c7ec28ull);
+        fprintf(stderr, "[lwe] wait fn=%#llx x0=%#llx x1=%#llx x2=%#llx lr=%#llx tid=%u st=%u\n",
+                (unsigned long long)fn, (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+                (unsigned long long)c->x[30], nx_host_tid(),
+                (unsigned)nx_ld32(c, 0x3c9f420ull));
+      }
     }
     if (a == 0x1e00b70ull || a == 0x1e01124ull) {
       /* Demo102_0 consumer / state-write point: log the flow state word
@@ -1897,10 +2229,12 @@ int nx_override(Ctx *c, uint64_t a) {
     static unsigned t11n;
     if (t11n++ < 60) {
       uint64_t p0 = nx_ld64(c, 0x3ca51d0ull);
-      fprintf(stderr, "[t11] x0=%#llx p0=%#llx p0_3c=%#x b98=%#x 8c9=%#x\n",
+      uint64_t req = nx_ld64(c, 0x3c9ed98ull);
+      fprintf(stderr, "[t11] x0=%#llx p0=%#llx p0_3c=%#x gate3c9fd98=%#x req=%#llx req0=%#x 8c9=%#x\n",
               (unsigned long long)c->x[0], (unsigned long long)p0,
               (unsigned)(p0 && p0 + 0x40 <= nx_mem_size ? nx_ld32(c, p0 + 0x3c) : 0xffffffffu),
-              (unsigned)(nx_ld8(c, 0x3c9ed98ull)),
+              (unsigned)nx_ld8(c, 0x3c9fd98ull), (unsigned long long)req,
+              (unsigned)(req && req < nx_mem_size ? nx_ld8(c, req) : 0xff),
               (unsigned)(nx_ld64(c, 0x3c9f320ull) && nx_ld64(c, 0x3c9f320ull) + 0x8ca <= nx_mem_size
                          ? nx_ld8(c, nx_ld64(c, 0x3c9f320ull) + 0x8c9) : 0xff));
     }

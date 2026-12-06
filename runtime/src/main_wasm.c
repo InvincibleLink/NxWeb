@@ -555,6 +555,9 @@ uint64_t nx_w_q;
 int nx_w_qn;
 uint64_t nx_w_lp, nx_w_d8;
 int nx_w_lpn, nx_w_d8n;
+/* TEMP DEBUG: title-scene calc-node array base resolved at fn 0x24eec60. */
+uint64_t nx_w_narr;
+int nx_w_narrn;
 int nx_w_g12n;
 uint64_t nx_w_ev;
 int nx_w_evn;
@@ -574,6 +577,7 @@ int nx_w_noden, nx_w_node2n;
 uint64_t nx_w_req;
 int nx_w_reqn;
 int nx_w_rqn;
+uint64_t nx_w_smobj;
 int nx_w_tgn;
 int nx_w_stn;
 uint64_t nx_w_stl[8];
@@ -2213,7 +2217,7 @@ static void *watchdog_main(void *arg) {
                   (unsigned long long)(0x97821b0ull <= nx_mem_size ? *(uint64_t *)(nx_mem + 0x97821940ull + 0x190ull) : 0ull));
         }
       }
-      fprintf(stderr, "[wd] steps=%llu st=%u d40=%u swb=%lu nx0=%lu s328=%#x s330=%#x req=%#llx f348=%#x s438=%u s8c9=%u f200=%u itm=%#llx itm24=%#x itm2c=%#x ldr=%#llx l9c=%u gate=%u gsm=%#llx gbe0=%#llx gA=%#llx gAvt=%#llx g178=%u smgr=%#llx sm60=%u sm8c9=%#x sm1a59=%#x md=%x,%x,%x,%x,%x,%x,%x,%x w=%x,%x,%x,%x,%x,%x,%x,%x ctx=%x,%x,%x,%x,%x,%x draws=%u presents=%u clears=%u\n",
+      fprintf(stderr, "[wd] steps=%llu st=%u d40=%u swb=%lu nx0=%lu s328=%#x s330=%#x req=%#llx f348=%#x s438=%u s8c9=%u f200=%u itm=%#llx itm24=%#x itm2c=%#x ldr=%#llx l9c=%u gate=%u g98=%#x gsm=%#llx gbe0=%#llx gA=%#llx gAvt=%#llx g178=%u smgr=%#llx sm60=%u sm8c9=%#x sm1a59=%#x md=%x,%x,%x,%x,%x,%x,%x,%x w=%x,%x,%x,%x,%x,%x,%x,%x ctx=%x,%x,%x,%x,%x,%x draws=%u presents=%u clears=%u\n",
               (unsigned long long)nx_steps, st, d40, nx_wb_state_n, nx_excl_null_n,
               (unsigned)(0x3c9f32cull <= nx_mem_size ? *(volatile uint32_t *)(nx_mem + 0x3c9f328ull) : 0),
               (unsigned)(0x3c9f334ull <= nx_mem_size ? *(volatile uint32_t *)(nx_mem + 0x3c9f330ull) : 0),
@@ -2222,6 +2226,7 @@ static void *watchdog_main(void *arg) {
               s438, s8c9, f200,
               (unsigned long long)itm0, itm24, itm2c,
               (unsigned long long)ldr, l9c, gate,
+              (unsigned)(0x3c9fd99ull <= nx_mem_size ? *(volatile uint8_t *)(nx_mem + 0x3c9fd98ull) : 0xff),
               (unsigned long long)gsm, (unsigned long long)gbe0,
               (unsigned long long)gA, (unsigned long long)gAvt, g178,
               (unsigned long long)smgr, sm60, sm8c9, sm1a59,

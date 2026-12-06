@@ -181,6 +181,9 @@ extern uint64_t nx_w_q;
 extern int nx_w_qn;
 extern uint64_t nx_w_lp, nx_w_d8;
 extern int nx_w_lpn, nx_w_d8n;
+/* TEMP DEBUG: title-scene calc-node array (see nx_watch_store). */
+extern uint64_t nx_w_narr;
+extern int nx_w_narrn;
 extern int nx_w_g12n;
 extern uint64_t nx_w_ev;
 extern int nx_w_evn;
@@ -197,13 +200,58 @@ extern uint64_t nx_w_node, nx_w_node2;
 extern int nx_w_noden, nx_w_node2n;
 extern uint64_t nx_w_req;
 extern int nx_w_rqn;
+extern uint64_t nx_w_smobj;  /* scene readiness object passed to vt+0x10 */
 /* TEMP DEBUG: watch the one-time flag byte [[0x3ce0e78]+0x419]. */
 static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
   static int n;
   static int ln;
+  /* TEMP DEBUG: writes into the title-scene calc-node array resolved at
+     0x24eec60, plus any store that writes a misaligned pointer-like value
+     (the crashing element is 0x...101). Bounded; observational only. */
+  if (nx_w_narr && a >= nx_w_narr && a + sz <= nx_w_narr + 0x400ull &&
+      sz == 8 && v && nx_w_narrn < 200) {
+    nx_w_narrn++;
+    fprintf(stderr, "[narr] a=%#llx off=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+            (unsigned long long)a, (unsigned long long)(a - nx_w_narr), sz,
+            (unsigned long long)v, (unsigned long long)c->pc, (unsigned long long)c->x[30],
+            (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
+  if (sz == 8 && (v & 1ull) && (v & ~7ull) >= 0x01000000ull && (v & ~7ull) < 0x100000000ull) {
+    static unsigned oddp;
+    if (oddp++ < 40)
+      fprintf(stderr, "[oddp] a=%#llx v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, (unsigned long long)v,
+              (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
+  /* TEMP DEBUG: bit0-tagged 32-bit pointers written inside the model heap
+     (0xb5a37830 + 0x14800000, stable across runs). Match the 0x...101 form:
+     zero high half, low three bits == 1, store address also inside the heap,
+     so ordinary float/data words in that numeric range are excluded. */
+  if ((sz == 8 || sz == 4) && (v >> 32) == 0) {
+    uint64_t vv = v & 0xffffffffull;
+    if ((vv & 7ull) == 1ull && vv >= 0xb5a37830ull && vv < 0xcaa37830ull &&
+        a >= 0xb5a37830ull && a < 0xcaa37830ull) {
+      static unsigned mp;
+      if (mp++ < 40)
+        fprintf(stderr, "[mptr] a=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, sz, (unsigned long long)v,
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
   /* A17: who stores the scene-start chain's function pointers?  The trigger
      lives in a runtime-constructed closure/heap object, so catch the store of
      the chain entrants themselves. */
+  /* Title scene-readiness LightEvent gates queried by 0x2a2ab80. */
+  if (sz == 1 && a >= 0x3c8b0a0ull && a <= 0x3c8b0d0ull) {
+    static unsigned tg;
+    if (tg++ < 80)
+      fprintf(stderr, "[tg] off=%#llx v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)(a - 0x3c8b000ull), (unsigned long long)(uint8_t)v,
+              (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
   if (sz == 8) {
     static const uint64_t want[8] = {
       0x1e2c4f8ull, 0x1e2c544ull, 0x1e2ef3cull, 0x1e2ef48ull,
@@ -272,6 +320,14 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
               nx_host_tid(), (unsigned long long)c->pc, (unsigned long long)c->x[30],
               (unsigned long long)a, sz, (unsigned long long)v);
     }
+  }
+  if (nx_w_smobj && a + sz > nx_w_smobj + 0x3a8ull && a < nx_w_smobj + 0x3a9ull) {
+    static unsigned swr;
+    if (swr++ < 32)
+      fprintf(stderr, "[smw] obj=%#llx pc=%#llx lr=%#llx a=%#llx sz=%u v=%#llx st=%u tid=%u\n",
+              (unsigned long long)nx_w_smobj, (unsigned long long)c->pc,
+              (unsigned long long)c->x[30], (unsigned long long)a, sz,
+              (unsigned long long)v, (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
   }
   { /* TEMP DEBUG: writes into the loader request Job (registry array[0]). */
     if (nx_w_req && a + sz > nx_w_req && a < nx_w_req + 0x80ull && nx_w_rqn < 200) {
@@ -455,16 +511,35 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
                 (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
   }
+  /* Gate byte 0x3c9fd98 read by 0x1e10470 (fn_main_e10470).  Match any store
+     that overlaps the byte, not just sz==1, so a wider stp/str covering it is
+     not missed. */
+  if (a <= 0x3c9fd98ull && a + sz > 0x3c9fd98ull) {
+    static unsigned g98w;
+    uint32_t st = nx_ld32(c, 0x3c9f420ull);
+    if (g98w++ < 240)
+      fprintf(stderr, "[g98w] gate_va=0x3c9fd98 a=%#llx sz=%u off=%#llx old=%#x new=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, sz, (unsigned long long)(0x3c9fd98ull - a),
+              (unsigned)nx_ld8(c, 0x3c9fd98ull), (unsigned long long)v,
+              (unsigned long long)c->pc, (unsigned long long)c->x[30], st, nx_host_tid());
+  }
   if (sz == 4 && a >= 0x40 && a + 4 <= nx_mem_size) {
+    /* Resolve the load task once per scene-manager identity change instead of
+       dereferencing the manager chain on every 4-byte store. */
+    static uint64_t d8_sc, d8_cache;
     uint64_t sc = (0x3c9f328ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + 0x3c9f320ull) : 0;
-    uint64_t d8 = (sc && sc + 0x8d8ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + sc + 0x8d0ull) : 0;
+    if (sc != d8_sc) {
+      d8_sc = sc;
+      d8_cache = (sc && sc + 0x8d8ull <= nx_mem_size) ? *(uint64_t *)(nx_mem + sc + 0x8d0ull) : 0;
+    }
+    uint64_t d8 = d8_cache;
     if (d8 && a == d8 + 0x40) {
       static unsigned d8w;
-      if (d8w++ < 40)
-        fprintf(stderr, "[d8w] pc=%#llx lr=%#llx v=%#llx st=%u tid=%u\n",
-                (unsigned long long)c->pc, (unsigned long long)c->x[30],
-                (unsigned long long)(uint32_t)v,
-                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      uint32_t st = nx_ld32(c, 0x3c9f420ull);
+      if (st >= 7 && d8w++ < 80)
+        fprintf(stderr, "[d8w] task=%#llx old=%#x new=%#x pc=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)d8, (unsigned)nx_ld32(c, a), (unsigned)(uint32_t)v,
+                (unsigned long long)c->pc, (unsigned long long)c->x[30], st, nx_host_tid());
     }
   }
   if (nx_w_d8 && a >= nx_w_d8 && a < nx_w_d8 + 0x90ull && nx_w_d8n < 400) {

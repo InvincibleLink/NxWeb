@@ -295,6 +295,8 @@ static inline uint32_t obj_hash(uint64_t key, int kind) {
   return (uint32_t)h & (NVN_OBJ_HASH - 1);
 }
 static uint64_t g_cmd_serial;
+static struct { uint64_t handle, cb; } g_cmd_map[65536];
+static unsigned g_cmd_map_n;
 static int64_t g_sampling;
 /* C1: raw NVN call trace. Every bootstrap entry records its procedure index and
    the six argument registers; the host joins the procedure names from g_proc and
@@ -990,8 +992,97 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnCommandBufferEndRecording")) {
-    c->x[0] = NVN_CMD_HANDLE_BASE + ++g_cmd_serial;
+    uint64_t h = NVN_CMD_HANDLE_BASE + ++g_cmd_serial;
+    if (g_cmd_map_n < 65536) {
+      g_cmd_map[g_cmd_map_n].handle = h;
+      g_cmd_map[g_cmd_map_n].cb = a0;
+      g_cmd_map_n++;
+    }
+    static unsigned en;
+    if (en++ < 12)
+      fprintf(stderr, "[cbh] end cb=%#llx handle=%#llx slot=%u\n",
+              (unsigned long long)a0, (unsigned long long)h, g_cmd_map_n - 1);
+    c->x[0] = h;
     return 1;
+  }
+  if (name_is(n, "nvnCommandBufferCallCommands")) {
+    /* (cb, count, handle-array): inspect which secondary buffers are invoked
+       and whether draw packets were captured from them.  Keep the existing
+       no-op return semantics until this evidence establishes replay needs. */
+    static unsigned cn;
+    for (uint64_t i = 0; i < a1 && i < 8; i++) {
+      uint64_t h = (a2 && a2 + (i + 1) * 8 <= nx_mem_size)
+        ? nx_ld64(c, a2 + i * 8) : 0;
+      uint64_t cb = 0; unsigned slot = 0xffffffffu;
+      for (unsigned k = 0; k < g_cmd_map_n; k++)
+        if (g_cmd_map[k].handle == h) { cb = g_cmd_map[k].cb; slot = k; break; }
+      unsigned nd = 0;
+      uint32_t end = __atomic_load_n(&g_draw_seq, __ATOMIC_ACQUIRE);
+      uint32_t start = end > NVN_DRAW_SLOTS ? end - NVN_DRAW_SLOTS : 0;
+      for (uint32_t q = start; q < end; q++) {
+        NvnDrawPacket *d = &g_draws[q % NVN_DRAW_SLOTS];
+        if (__atomic_load_n(&d->seq, __ATOMIC_ACQUIRE) == q + 1 && d->cb == cb) nd++;
+      }
+      if (cb) {
+        static uint64_t seen_cb[64]; static unsigned seen_n;
+        int dup = 0;
+        for (unsigned z = 0; z < seen_n; z++) if (seen_cb[z] == cb) { dup = 1; break; }
+        if (!dup && seen_n < 64) {
+          seen_cb[seen_n++] = cb;
+          NvnCbState *csx = cb_state(cb);
+          unsigned ntx = 0, nub = 0, nrt = 0;
+          uint64_t rtguest = 0; uint32_t rtfmt = 0, rtw = 0, rth = 0;
+          NvnObj *rto = csx->color[0] ? nvn_obj(csx->color[0], O_TEXTURE, 0) : NULL;
+          if (rto) {
+            NvnObj *rp = rto->a ? nvn_obj(rto->a, O_MEMPOOL, 0) : NULL;
+            rtguest = (rp && rp->a) ? rp->a + rto->b : 0;
+            rtfmt = (uint32_t)rto->d;
+            rtw = rto->i0 > 0 ? (uint32_t)rto->i0 : 0;
+            rth = rto->i1 > 0 ? (uint32_t)rto->i1 : 0;
+          }
+          for (unsigned s = 0; s < NVN_STAGES; s++) {
+            for (unsigned j = 0; j < NVN_TEX_PER_STAGE; j++) if (csx->tex[s][j]) ntx++;
+            for (unsigned j = 0; j < NVN_UB_PER_STAGE; j++) if (csx->ub_addr[s][j]) nub++;
+          }
+          for (unsigned j = 0; j < NVN_RT_COLOR; j++) if (csx->color[j]) nrt++;
+          fprintf(stderr, "[ccx] cb=%#llx prog=%#llx tex=%u ub=%u rt=%u color0=%#llx rt0=%u depth=%u drawRing=%u "
+                          "rto=%#llx guest=%#llx fmt=%#x %ux%u\n",
+                  (unsigned long long)cb, (unsigned long long)csx->prog, ntx, nub, nrt,
+                  (unsigned long long)csx->color[0], csx->rtsnap[0], csx->depthsnap, nd,
+                  (unsigned long long)(csx->color[0]), (unsigned long long)rtguest,
+                  rtfmt, rtw, rth);
+        }
+      }
+      if (cn++ < 24) {
+        NvnCbState *ps = cb_state(a0);
+        NvnCbState *cs = cb ? cb_state(cb) : NULL;
+        unsigned pt = 0, ct = 0, pu = 0, cu = 0, pr = 0, cr = 0;
+        if (ps) {
+          for (unsigned s = 0; s < NVN_STAGES; s++)
+            for (unsigned j = 0; j < NVN_TEX_PER_STAGE; j++) if (ps->tex[s][j]) pt++;
+          for (unsigned s = 0; s < NVN_STAGES; s++)
+            for (unsigned j = 0; j < NVN_UB_PER_STAGE; j++) if (ps->ub_addr[s][j]) pu++;
+          for (unsigned j = 0; j < NVN_RT_COLOR; j++) if (ps->color[j]) pr++;
+        }
+        if (cs) {
+          for (unsigned s = 0; s < NVN_STAGES; s++)
+            for (unsigned j = 0; j < NVN_TEX_PER_STAGE; j++) if (cs->tex[s][j]) ct++;
+          for (unsigned s = 0; s < NVN_STAGES; s++)
+            for (unsigned j = 0; j < NVN_UB_PER_STAGE; j++) if (cs->ub_addr[s][j]) cu++;
+          for (unsigned j = 0; j < NVN_RT_COLOR; j++) if (cs->color[j]) cr++;
+        }
+        fprintf(stderr, "[cc] parent=%#llx n=%llu h=%#llx slot=%u child=%#llx draws=%u "
+                        "prog=%#llx/%#llx tex=%u/%u ub=%u/%u rt=%u/%u depth=%#x/%#x blend=%#llx/%#llx\n",
+                (unsigned long long)a0, (unsigned long long)i,
+                (unsigned long long)h, slot, (unsigned long long)cb, nd,
+                (unsigned long long)(ps ? ps->prog : 0ull),
+                (unsigned long long)(cs ? cs->prog : 0ull), pt, ct, pu, cu, pr, cr,
+                ps ? ps->depthsnap : 0, cs ? cs->depthsnap : 0,
+                (unsigned long long)(ps ? ps->blend_state : 0ull),
+                (unsigned long long)(cs ? cs->blend_state : 0ull));
+      }
+    }
+    c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnCommandBufferReportCounter")) {
     /* The GPU reports a monotonic timestamp into the counter slot the guest
@@ -1802,6 +1893,13 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     if (a1 < NVN_STAGES && a2 < NVN_UB_PER_STAGE) {
       NvnCbState *s = cb_state(a0);
       s->ub_addr[a1][a2] = a3; s->ub_size[a1][a2] = a4;
+      static uint32_t ubd_seen[NVN_STAGES][NVN_UB_PER_STAGE];
+      if (s->prog == 0x9892a128ull && !ubd_seen[a1][a2]) {
+        ubd_seen[a1][a2] = 1;
+        fprintf(stderr, "[ubd] one stage=%llu idx=%llu addr=%#llx size=%#llx cb=%#llx\n",
+                (unsigned long long)a1, (unsigned long long)a2,
+                (unsigned long long)a3, (unsigned long long)a4, (unsigned long long)a0);
+      }
     }
     c->x[0] = 0; return 1;
   }
@@ -1817,7 +1915,16 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       uint64_t addr, sz;
       memcpy(&addr, nx_mem + p, 8);
       memcpy(&sz, nx_mem + p + 8, 8);
-      if (a1 < NVN_STAGES) { s->ub_addr[a1][idx] = addr; s->ub_size[a1][idx] = sz; }
+      if (a1 < NVN_STAGES) {
+        s->ub_addr[a1][idx] = addr; s->ub_size[a1][idx] = sz;
+        static uint32_t ubdm_seen[NVN_STAGES][NVN_UB_PER_STAGE];
+        if (s->prog == 0x9892a128ull && !ubdm_seen[a1][idx]) {
+          ubdm_seen[a1][idx] = 1;
+          fprintf(stderr, "[ubd] many stage=%llu idx=%llu addr=%#llx size=%#llx cb=%#llx\n",
+                  (unsigned long long)a1, (unsigned long long)idx,
+                  (unsigned long long)addr, (unsigned long long)sz, (unsigned long long)a0);
+        }
+      }
     }
     c->x[0] = 0; return 1;
   }

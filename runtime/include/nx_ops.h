@@ -237,6 +237,24 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
     ok = (nx_ld16(c, a) == (uint16_t)c->excl_val);
     if (ok) nx_st16(c, a, (uint16_t)v);
   }
+  /* TEMP DEBUG (A17): aligned exclusive CAS writes bypass nx_watch_store.
+     Watch only the runtime-resolved load-task status field; compare physical
+     addresses so a guest alias of d8+0x40 is included. This is observational
+     only and does not alter the exclusive-store result. */
+  if (size == 4 && nx_w_d8 && nx_w_d8 + 0x44ull <= nx_mem_size &&
+      p == nx_g2p(nx_w_d8 + 0x40ull, 4, c->pc) &&
+      nx_ld32(c, 0x3c9f420ull) >= 7) {
+    static unsigned d8x_n;
+    if (d8x_n++ < 16) {
+      uint32_t post = __atomic_load_n((uint32_t *)(nx_mem + p), __ATOMIC_ACQUIRE);
+      fprintf(stderr, "[d8x] task_va=%#llx addr_va=%#llx phys=%#llx sz=%d cmp=%#llx desired=%#llx post=%#x ok=%u pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)nx_w_d8,
+              (unsigned long long)a, (unsigned long long)p, size,
+              (unsigned long long)c->excl_val, (unsigned long long)v, post,
+              (unsigned)ok, (unsigned long long)c->pc,
+              (unsigned long long)c->x[30], (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
   if (ok) c->excl_addr = ~0ull;
   return ok ? 0 : 1;
 }
