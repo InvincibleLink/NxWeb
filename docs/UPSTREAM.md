@@ -158,3 +158,7 @@ The public [sead Thread implementation](https://github.com/open-ead/sead/blob/ma
 ## RomFS mount-cache contract (2026-12-05)
 
 The public [sead FileDeviceMgr](https://github.com/open-ead/sead/blob/master/modules/src/filedevice/seadFileDeviceMgr.cpp) calls QueryMountRomCacheSize, allocates the reported bytes, and passes that allocation to MountRom. This is an API-flow reference, not a claim of matching binary layout. NxWeb's existing host index/Range backend does not use that guest buffer, so its query now reports zero required guest cache instead of an unused fixed 64 MiB. The implementation and synthetic regression are local; no upstream source is copied.
+
+## Kernel TLS reservation (2026-12-06)
+
+The [libnx SVC memory types](https://github.com/switchbrew/libnx/blob/master/nx/include/switch/kernel/svc.h) identify ThreadLocal as type 0x0c. QueryMemory uses that type for NxWeb's TLS reservation. Reservation addresses, bounded per-thread-slot pages and compile-time separation checks are local layout choices, validated against actual heap/window corruption and synthetic reuse tests; no kernel source is copied.

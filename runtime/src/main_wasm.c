@@ -3,6 +3,7 @@
 #include "loader.h"
 #include "ipc.h"
 #include "romfs.h"
+#include "guest_layout.h"
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,15 +25,6 @@ static volatile int g_boot_pt_set;
    what MapPhysicalMemory commits for VAMM/physical-memory heaps. The SDK's
    stack allocator takes its range from svcGetInfo(14/15), so that range is kept
    clear of the module image, the main stack and the TLS page. */
-#define GUEST_MODULES_BASE 0x01000000ull
-#define GUEST_MODULES_END  0x06000000ull
-#define GUEST_STACK_REGION 0x06000000ull
-#define GUEST_STACK_REGION_SIZE 0x03F00000ull   /* up to the main stack at 0x09F00000 */
-#define GUEST_MAIN_STACK_TOP 0x0A000000ull      /* main thread stack below the heap */
-#define GUEST_HEAP_BASE    0x0A000000ull
-#define GUEST_HEAP_END     0xCD500000ull
-#define GUEST_TLS          0x0E000000ull
-#define GUEST_EXC_CTX      0x0E300000ull
 /* Physical backing for alias-region pages lives in the unused tail of the arena. */
 #define GUEST_ALIAS_SCRATCH GUEST_HEAP_END
 
@@ -65,7 +57,7 @@ static uint64_t g_heap_size;
    flag (and is stripped before the owner comparison).  A handle with bit 30 set
    would look permanently contended and the SDK would spin in Enter() forever,
    so keep bit 31:30 clear. */
-#define MAX_GT 512
+#define MAX_GT GUEST_THREAD_SLOTS
 #define MAX_LIVE_GT 128
 #define NX_RESULT_OUT_OF_RESOURCE 0xE000CE01ull
 #define GT_HANDLE_TAG 0x10000000u
@@ -105,7 +97,6 @@ static int gt_lookup(uint32_t h) {
   if (i >= MAX_GT || !gthreads[i].used || gthreads[i].gen != gen) return -1;
   return (int)i;
 }
-static uint64_t g_tls_next = 0x0E001000ull;
 /* Boot runs on its own host thread; the dispatch code identifies it so
    diagnostics can distinguish the main guest thread from workers. */
 static pthread_t g_boot_pt;
@@ -169,8 +160,8 @@ static void *guest_thread_main(void *p) {
   memset(&t->ctx, 0, sizeof t->ctx);
   t->ctx.sp = t->sp & ~0xFull;
   t->ctx.x[0] = t->arg;
-  uint64_t tls = __atomic_fetch_add(&g_tls_next, 0x1000, __ATOMIC_RELAXED);
-  if (tls + 0x1000 < nx_mem_size) memset(nx_mem + tls, 0, 0x1000);
+  uint64_t tls = nx_guest_tls_reset(nx_mem, nx_mem_size, (unsigned)(t - gthreads) + 1);
+  if (!tls) nx_fault(GUEST_TLS, GUEST_TLS_PAGE_SIZE, t->entry, "TLS reservation");
   t->ctx.tpidr_el0 = tls;
   t->ctx.tpidrro_el0 = tls;
   t->htid = nx_host_tid();
@@ -1060,6 +1051,10 @@ void nx_svc(Ctx *c, uint32_t imm) {
         base = 0; size = GUEST_MODULES_BASE; state = 0; perm = 0;
       } else if (addr < GUEST_MODULES_END) {
         base = GUEST_MODULES_BASE; size = GUEST_MODULES_END - GUEST_MODULES_BASE; state = 2; perm = 3;
+      } else if (addr < GUEST_EXC_CTX) {
+        base = GUEST_TLS; size = GUEST_EXC_CTX - GUEST_TLS; state = 0xc; perm = 3;
+      } else if (addr < GUEST_STACK_REGION) {
+        base = GUEST_EXC_CTX; size = GUEST_STACK_REGION - GUEST_EXC_CTX; state = 2; perm = 3;
       } else if (addr < GUEST_MAIN_STACK_TOP) {
         /* thread stack region: free unless a moved stack lives there (checked below) */
         base = GUEST_STACK_REGION; size = GUEST_STACK_REGION_SIZE;
@@ -2446,11 +2441,12 @@ int nx_boot(const char *data_dir) {
            (unsigned long long)nx_loader.cross,
            (unsigned long long)nx_loader.unresolved);
   memset(&g, 0, sizeof g);
-  // Kernel-provided TLS: ThreadLocalRegion at GUEST_TLS (below the alias region).
-  memset(nx_mem + GUEST_TLS, 0, 0x1000);
-  g.tpidr_el0 = GUEST_TLS;
-  g.tpidrro_el0 = GUEST_TLS;
-  g.sp = 0x09F00000ull;  // top of the 64 MiB guest stack region (0x06000000..0x0A000000)
+  // Boot owns slot zero, isolated from the guest heap and SDK stack allocator.
+  uint64_t tls = nx_guest_tls_reset(nx_mem, nx_mem_size, 0);
+  if (!tls) nx_fault(GUEST_TLS, GUEST_TLS_PAGE_SIZE, 0, "boot TLS reservation");
+  g.tpidr_el0 = tls;
+  g.tpidrro_el0 = tls;
+  g.sp = 0x09F00000ull;
   g.x[0] = 1;            // main module handle
   g.x[1] = 0;
   g.x[2] = 0x08000000ull;  // loader_ready callback

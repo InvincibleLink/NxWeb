@@ -3,6 +3,15 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-06（TLS独立保留区）
+
+- [x] 当前HEAD `0987924`已提交ROM缓存根因修复；已实测自然stage12，但标题仍黑。保留原未提交工作。
+- [x] TLS/heap重叠最小回归在旧常量下失败；新TLS/异常上下文放入0x06000000..0x06400000保留区，SDK stack从0x06400000开始，堆预算/arena不变。boot使用TLS slot0，512线程槽各有固定页，slot仅沿既有join完成后回收路径复用，移除无界g_tls_next。QueryMemory明确报告TLS/上下文保留区，GetInfo的SDK栈范围同步。
+- [x] ASan/UBSan回归通过（1.914 s）：513页各自隔离、10000次复用、boot页保留、非法slot/内存不足拒绝、全部guest heap canary未改。日志 `/tmp/nxweb-20261205-tls-layout-red.log`、`/tmp/nxweb-20261206-tls-layout-green.log`。
+- [x] 同lifter19b2d1c2debbd372 / -O1构建完成；新头文件触发compiler cache2a7b8f0202eacc86下136分片重编，36门禁全部通过（17.7 s）。日志 `/tmp/nxweb-20261206-tls-layout-{build,gates}.log`。
+- [x] 默认严格轮154.208 s因2项独立pipeline错误停止：stage11/task3、24961 replay draws、GPU0、80/80 writes；present窗口身份检查通过，**present invalid=0**。680次线程启动复用41页，TLS范围0x6001000..0x6029000，未进入guest堆。PNG仍黑，不计300 s/标题通过。证据 `/tmp/nxweb-20261206-c3-default-tls-layout.{log,json,png,heap.json}`。
+- [~] 下一步GPU最小复现：缺失vertex属性fallback字节数导致stride校验失败，及VS/PS interpolation不匹配；此轮已证明两项不依赖旧TLS覆盖，按各自根因处理。
+
 ## 继续执行 — 2026-12-05（RomFS缓存预算根因修复）
 
 - [x] 新只读启动快照定位SystemManagers64.0016 MiB来自FileDeviceMgr64.0007 MiB；本地HLE `nx_fs_query_rom_cache`固定返回64 MiB，但`nx_fs_mount_rom`从未使用guest cache，RomFS index/Range读取由宿主维护。公开sead FileDeviceMgr源码只作调用语义参考，本地实际构造/快照确认游戏按查询值分配并长期保留。不能通过改guest堆大小绕过。

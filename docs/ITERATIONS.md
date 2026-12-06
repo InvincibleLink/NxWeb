@@ -5,6 +5,15 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Isolate and bound kernel TLS pages
+
+**Date:** 2026-12-06
+**Cause:** The old TLS base 0x0e000000 is inside the application heap. The formerly unused 64 MiB ROM cache concealed that overlap. After removing it, thread TLS 0xe2ad000 is cleared just before NVN window 0xe2ad1e0 becomes invalid. Monotonic TLS allocation also reaches the old exception-context address.
+**Change:** Reserve 0x06000000..0x06400000 between modules and SDK stacks for TLS/exception context. Stack-region GetInfo and QueryMemory agree with the reservation; heap budget and memory arena remain unchanged. Boot uses TLS slot zero, each of the existing 512 thread slots uses its own page, and reuse follows the existing join-before-reclaim path. Shared layout constants have compile-time separation checks.
+**Validation:** Old constants fail the native isolation fixture. ASan/UBSan passes (1.914 s): all 513 pages, 10000 slot reuses, boot isolation, invalid-slot/undersized-memory rejection and preservation of guest-heap canaries. New header triggers 136 O1 recompilations, lifter19b2d1c2debbd372/compiler2a7b8f0202eacc86. All 36 browser gates pass (17.7 s).
+**Actual scene:** Strict default stops at 154.208 s on the same two pipeline validation errors. Stage11/task3, 24961 replay draws, GPU errors zero, 80/80 writes. Present window/storage identity assertions pass with zero invalid presents. 680 thread starts use 41 unique TLS pages, range 0x6001000..0x6029000. Inspected PNG remains black; not a 300 s/title pass. Vertex layout and stage interpolation errors are now independently reproducible and remain next.
+**Evidence:** `/tmp/nxweb-20261205-tls-layout-red.log`, `/tmp/nxweb-20261206-tls-layout-{green,build,gates,scene}.log`, `/tmp/nxweb-20261206-c3-default-tls-layout.{log,json,png,heap.json}`.
+
 ## FS — Report the actual host RomFS cache requirement
 
 **Date:** 2026-12-05
