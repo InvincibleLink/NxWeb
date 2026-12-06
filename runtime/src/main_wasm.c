@@ -1026,6 +1026,8 @@ void nx_svc(Ctx *c, uint32_t imm) {
         if (src_zero) memset(nx_mem + d, 0, (size_t)msize);
         else {
           uint64_t s = nx_g2p(src, (size_t)msize, c->pc);
+          { extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
+            nx_scan_tagged(c, src, size, "mapmem"); }
           memcpy(nx_mem + d, nx_mem + s, (size_t)size);
         }
         g_stack_maps[g_stack_map_count].dst = dst;

@@ -255,6 +255,21 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
               (unsigned long long)c->x[30], (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
   }
+  /* TEMP DEBUG: exclusive CAS writes bypass nx_watch_store; catch a successful
+     store of the bit0-tagged upper-heap pointer shape (the crashing element's
+     0xca674101 form). */
+  if (ok && (size == 4 || size == 8) && (v >> 32) == 0) {
+    uint64_t vv = v & 0xffffffffull;
+    if ((vv & 7ull) == 1ull && vv >= 0xca000000ull && vv < 0xcaa37830ull) {
+      static unsigned xp;
+      if (xp++ < 60)
+        fprintf(stderr, "[xptr] a=%#llx phys=%#llx sz=%d v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)a, (unsigned long long)p, size,
+                (unsigned long long)v, (unsigned long long)c->pc,
+                (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
   if (ok) c->excl_addr = ~0ull;
   return ok ? 0 : 1;
 }

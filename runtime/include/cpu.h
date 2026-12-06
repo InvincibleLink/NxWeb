@@ -250,7 +250,7 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
      cross-heap publish is not crowded out by the hit cap. */
   if ((sz == 8 || sz == 4) && (v >> 32) == 0) {
     uint64_t vv = v & 0xffffffffull;
-    if ((vv & 7ull) == 1ull && vv >= 0xb5a37830ull && vv < 0xcaa37830ull) {
+    if ((vv & 7ull) == 1ull && vv >= 0xca000000ull && vv < 0xcaa37830ull) {
       uint64_t p = nx_g2p(a, (size_t)sz, c->pc);
       if (p >= 0xb5a37830ull && p < 0xcaa37830ull &&
           (vv > p + 0x100000ull || p > vv + 0x100000ull)) {

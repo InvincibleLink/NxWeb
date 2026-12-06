@@ -8,6 +8,37 @@
 
 typedef void (*OvFn)(Ctx *);
 typedef struct { uint64_t a; OvFn f; } Ov;
+/* TEMP DEBUG: scan a guest range for the crashing element's shape: a
+   zero-extended 32-bit value with low three bits == 1 inside the model heap.
+   Budgeted so large loader copies cannot stall the run. */
+static uint64_t nx_scan_budget = 512ull * 1024 * 1024;
+void nx_scan_tagged(Ctx *c, uint64_t va, uint64_t n, const char *tag) {
+  static unsigned hits;
+  if (hits >= 40 || !va || !n) return;
+  if (va >= nx_mem_size) return;
+  if (n > nx_mem_size - va) n = nx_mem_size - va;
+  if (n > nx_scan_budget) return;
+  nx_scan_budget -= n;
+  const uint8_t *base = nx_mem + va;
+  for (uint64_t o = 0; o + 8 <= n; o += 4) {
+    uint32_t lo, hi;
+    memcpy(&lo, base + o, 4);
+    if ((lo & 7u) == 1u && lo >= 0xca000000u && lo < 0xcaa37830u) {
+      memcpy(&hi, base + o + 4, 4);
+      if (hi == 0) {
+        /* Restrict to the upper tail of the model heap where the crashing
+           value lives (0xca674101); float words in the same numeric range are
+           far rarer there than across the whole heap. */
+        hits++;
+        fprintf(stderr, "[bscan] tag=%s va=%#llx off=%#llx v=%#x pc=%#llx lr=%#llx st=%u tid=%u\n",
+                tag ? tag : "?", (unsigned long long)va, (unsigned long long)o,
+                (unsigned)lo, (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      }
+    }
+  }
+}
+
 extern int nx_override(Ctx *c, uint64_t a);
 
 /* TEMP DEBUG: last descriptor seen at the element publisher (0x24e8da0) and
@@ -834,32 +865,16 @@ int nx_override(Ctx *c, uint64_t a) {
                       (unsigned long long)(w_ - dst), (unsigned long long)c->x[30], st_, nx_host_tid());
           }
         }
-        { /* TEMP DEBUG: does a small bulk copy carry a bit0-tagged pointer into
-             or out of the model heap? Scan 4-byte steps for the 0x…101 form
-             with a zero high half (the crashing element's shape). */
+        { /* TEMP DEBUG: does a bulk copy carry a bit0-tagged pointer into or out
+             of the model heap? Scan the source (budgeted; large loader copies
+             included) for the 0x…101 form. */
           static unsigned bc;
-          uint32_t st2 = (uint32_t)nx_ld32(c, 0x3c9f420ull);
-          uint64_t dlo = dst, dhi = dst + n;
-          int dheap = dhi > 0xb5a37830ull && dlo < 0xcaa37830ull;
+          uint64_t dhi = dst + n;
+          int dheap = dhi > 0xb5a37830ull && dst < 0xcaa37830ull;
           int sheap = a != 0x44f7a70ull && src + n > 0xb5a37830ull && src < 0xcaa37830ull;
-          if (bc < 40 && n <= 0x40000ull && a != 0x44f7a70ull && (dheap || sheap)) {
-            const uint8_t *base = nx_mem + src;
-            for (uint64_t o = 0; o + 8 <= n; o += 4) {
-              uint32_t lo, hi;
-              memcpy(&lo, base + o, 4);
-              if ((lo & 7u) == 1u && lo >= 0xb5a37830u && lo < 0xcaa37830u) {
-                memcpy(&hi, base + o + 4, 4);
-                if (hi == 0) {
-                  bc++;
-                  fprintf(stderr, "[bcopy] op=%#llx dst=%#llx src=%#llx n=%#llx off=%#llx v=%#x lr=%#llx st=%u tid=%u\n",
-                          (unsigned long long)a, (unsigned long long)dst,
-                          (unsigned long long)src, (unsigned long long)n,
-                          (unsigned long long)o, (unsigned)lo,
-                          (unsigned long long)c->x[30], st2, nx_host_tid());
-                  break;
-                }
-              }
-            }
+          if (bc < 40 && a != 0x44f7a70ull && (dheap || sheap)) {
+            bc++;
+            nx_scan_tagged(c, src, n, "ovl");
           }
         }
         if (n <= 4096) {

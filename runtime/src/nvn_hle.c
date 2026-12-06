@@ -1197,6 +1197,8 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       int valid = a3 <= a2 && a4 <= a2 - a3 && a1 <= UINT64_MAX - a3 &&
         tex_guest_addr(a1 + a3, (size_t)a4, &d) && tex_guest_addr(a5, (size_t)a4, &source);
       if (valid) {
+        { extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
+          nx_scan_tagged(c, source, a4, "nvn-ub"); }
         memmove(nx_mem + d, nx_mem + source, (size_t)a4);
         inline_update(cb_state(a0), a1, a2, a3, a4, nx_mem + d);
       }
