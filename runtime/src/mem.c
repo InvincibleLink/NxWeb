@@ -50,6 +50,8 @@ __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, con
     { /* TEMP DEBUG: last consumer dispatches of this faulting host thread. */
       extern void nx_dump_entry_ring(void) __attribute__((weak));
       if (nx_dump_entry_ring) nx_dump_entry_ring();
+      extern void nx_dump_descriptor_ring(void) __attribute__((weak));
+      if (nx_dump_descriptor_ring) nx_dump_descriptor_ring();
     }
     { /* TEMP DEBUG: object behind an indirect call through [[x25]]+0x38
          (title-scene fault at 0x24eef84). Dump the element and its slot. */

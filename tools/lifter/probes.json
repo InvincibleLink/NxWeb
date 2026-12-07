@@ -210,6 +210,72 @@
         "(unsigned)nx_host_tid()"
       ],
       "limit": 12
+    },
+    {
+      "va": "0x024eecbc",
+      "fmt": "[dsel] desc_va=%#llx flags_u8=%#x count_i32=%d base_va=%#llx index_va=%#llx index_u8=%u st_u32=%u lr_va=%#llx tid_u32=%u\\n",
+      "args": [
+        "(unsigned long long)c->x[9]",
+        "(unsigned)nx_ld8(c, c->x[9] + 0x98ull)",
+        "(int32_t)nx_ld32(c, c->x[9] + 0x80ull)",
+        "(unsigned long long)nx_ld64(c, c->x[9] + 0x88ull)",
+        "(unsigned long long)c->x[1]",
+        "(unsigned)nx_ld8(c, c->x[1] + 0x39ull)",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 120
+    },
+    {
+      "va": "0x024eeeb4",
+      "fmt": "[dlist] desc_va=%#llx flags_u8=%#x count_i32=%d base_va=%#llx st_u32=%u lr_va=%#llx tid_u32=%u\\n",
+      "args": [
+        "(unsigned long long)c->x[9]",
+        "(unsigned)nx_ld8(c, c->x[9] + 0x98ull)",
+        "(int32_t)nx_ld32(c, c->x[9] + 0x80ull)",
+        "(unsigned long long)nx_ld64(c, c->x[9] + 0x88ull)",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 1000,
+      "if": "nx_ld32(c, 0x3c9f420ull) >= 12"
+    },
+    {
+      "va": "0x024eeea8",
+      "fmt": "[badlist] desc_va=%#llx count_i32=%d base_va=%#llx bad_index=%u record_va=%#llx index_u64=%#llx st_u32=%u lr_va=%#llx tid_u32=%u\\n",
+      "args": [
+        "(unsigned long long)c->x[9]",
+        "(int32_t)nx_ld32(c, c->x[9] + 0x80ull)",
+        "(unsigned long long)nx_ld64(c, c->x[9] + 0x88ull)",
+        "(unsigned)nx_probe_bad_external_list(c, c->x[9])",
+        "(unsigned long long)(nx_ld64(c, c->x[9] + 0x88ull) + (uint64_t)nx_probe_bad_external_list(c, c->x[9]) * 0x18ull)",
+        "(unsigned long long)c->x[24]",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 120,
+      "if": "nx_ld32(c, 0x3c9f420ull) >= 12 && nx_probe_bad_external_list(c, c->x[9]) != UINT32_MAX"
+    },
+    {
+      "va": "0x024eef10",
+      "fmt": "[badslot] record_va=%#llx value_va=%#llx count_i64=%lld iter_i64=%lld fields=%#x/%#x/%#x st_u32=%u lr_va=%#llx tid_u32=%u\\n",
+      "args": [
+        "(unsigned long long)(c->x[23] - 0x10ull)",
+        "(unsigned long long)nx_ld64(c, c->x[23] - 0x10ull)",
+        "(long long)c->x[19]",
+        "(long long)c->x[24]",
+        "(unsigned)nx_ld32(c, c->x[23] - 8ull)",
+        "(unsigned)nx_ld16(c, c->x[23] - 4ull)",
+        "(unsigned)nx_ld16(c, c->x[23] - 2ull)",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 40,
+      "if": "nx_ld32(c, 0x3c9f420ull) >= 11 && nx_ld64(c, c->x[23] - 0x10ull) == 0xca674101ull"
     }
   ]
 }

@@ -154,20 +154,30 @@ static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) 
        Sample the node identity and the published pointer, highlighting the
        bit0-tagged form that crashes the consumer. */
     if (c->pc == 0x24e8da0ull) {
-      static unsigned pn, pbad;
       uint64_t node = c->x[22];
-      int odd = (r & 1ull) != 0;
-      if (odd ? (pbad++ < 24) : (pn++ < 24))
-        fprintf(stderr, "[pub]%s node=%#llx f20=%#llx f0a=%#x f10=%#x st=%u tid=%u\n",
-                odd ? "*" : "", (unsigned long long)node, (unsigned long long)r,
-                (unsigned)(node && node + 0x11 <= nx_mem_size ? nx_ld8(c, node + 0x0a) : 0xff),
-                (unsigned)(node && node + 0x12 <= nx_mem_size ? nx_ld16(c, node + 0x10) : 0xffff),
-                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
-      { /* Record the descriptor and its publish count for the consumer check. */
-        extern void nx_pub_note(uint64_t, uint32_t);
-        uint64_t d12 = c->x[12];
-        nx_pub_note(d12, (d12 && d12 + 0x84 <= nx_mem_size) ? nx_ld32(c, d12 + 0x80) : 0);
-      }
+      uint64_t d12 = c->x[12];
+      extern void nx_pub_note(uint64_t, uint32_t);
+      extern void nx_watch_list_add(uint64_t, uint32_t);
+      extern uint64_t nx_w_narr;
+      /* The publisher's current record destination is x9, and x10 retains the
+         pre-increment record index; derive the actual array base directly. */
+      uint64_t record_i = (uint32_t)c->x[10];
+      uint64_t array_base = (c->x[9] >= record_i * 0x18ull)
+        ? c->x[9] - record_i * 0x18ull : 0;
+      if (array_base) { nx_w_narr = array_base; nx_watch_list_add(array_base, record_i + 1); }
+      uint64_t pdesc = (d12 && d12 + 0x90ull <= nx_mem_size)
+        ? nx_g2p(d12 + 0x88ull, 8, c->pc) : 0;
+      uint64_t base = pdesc ? nx_phys64(pdesc) : 0;
+      uint32_t count = (d12 && d12 + 0x84ull <= nx_mem_size) ? nx_ld32(c, d12 + 0x80ull) : 0;
+      if (r & 1ull)
+        fprintf(stderr, "[pub*] node=%#llx value=%#llx desc=%#llx base=%#llx count=%u st=%u pc=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)node, (unsigned long long)r,
+                (unsigned long long)d12, (unsigned long long)base, count,
+                (unsigned)nx_ld32(c, 0x3c9f420ull),
+                (unsigned long long)c->pc, (unsigned long long)c->x[30], nx_host_tid());
+      nx_pub_note(d12, count);
+      nx_watch_list_add(base, count);
+      if (base) nx_w_narr = base;
     }
   } return r; }
 static inline V128 nx_ld128(Ctx *c, uint64_t a) {
@@ -224,13 +234,51 @@ extern uint64_t nx_w_smobj;  /* scene readiness object passed to vt+0x10 */
 static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
   static int n;
   static int ln;
-  /* TEMP DEBUG: writes into the title-scene calc-node array resolved at
-     0x24eec60, plus any store that writes a misaligned pointer-like value
-     (the crashing element is 0x...101). Bounded; observational only. */
+  /* TEMP DEBUG: within the currently armed external element table, log only
+     bit0-tagged pointer candidates. Ordinary valid [node+0x20] publications
+     would otherwise exhaust the cap before the suspicious slot is written. */
+  /* TEMP DEBUG: watch any-width writes to record+0 in externally published
+     element arrays. This catches byte/halfword updates and reused stack-slot
+     writes, not only complete 64-bit stores. */
+  if (a >= 0x9000000ull && a < 0xa000000ull) {
+    extern int nx_watch_list_hit(uint64_t, unsigned, uint64_t *, uint32_t *);
+    uint64_t wb=0; uint32_t wi=0;
+    if (nx_watch_list_hit(a,sz,&wb,&wi)) {
+      static unsigned lwr;
+      if (lwr++ < 240)
+        fprintf(stderr, "[lwrite] base=%#llx idx=%u a=%#llx off=%#llx sz=%u old=%#llx new=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)wb, wi, (unsigned long long)a,
+                (unsigned long long)(a-(wb+(uint64_t)wi*0x18ull)), sz,
+                (unsigned long long)nx_ld64(c,a&~7ull), (unsigned long long)v,
+                (unsigned long long)c->pc, (unsigned long long)c->x[30],
+                (unsigned)nx_ld32(c,0x3c9f420ull),nx_host_tid());
+    }
+  }
+  /* TEMP DEBUG: narrow guest-stack element-table writes; this catches split
+     initialization even when the exact bad pointer is never stored atomically. */
+  if (a >= 0x9fae000ull && a < 0x9faf000ull && (sz == 4 || sz == 8)) {
+    static unsigned stack_slot;
+    if (stack_slot++ < 240)
+      fprintf(stderr, "[stack-slot] a=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, sz, (unsigned long long)v,
+              (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c,0x3c9f420ull),nx_host_tid());
+  }
+  /* TEMP DEBUG: exact bad element pointer in any guest region.  The corrupt
+     24-byte record is on the guest stack (not the model heap), so heap-only
+     probes cannot see its writer. */
+  if ((sz == 8 || sz == 4) && v == 0xca674101ull && a < nx_mem_size && a + sz <= nx_mem_size) {
+    static unsigned badrec;
+    if (badrec++ < 80)
+      fprintf(stderr, "[badwrite] va=%#llx phys=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, (unsigned long long)nx_g2p(a, sz, c->pc), sz,
+              (unsigned long long)v, (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
   if (nx_w_narr && a >= nx_w_narr && a + sz <= nx_w_narr + 0x400ull &&
-      sz == 8 && v && nx_w_narrn < 200) {
+      sz == 8 && (v & 7ull) == 1ull && nx_w_narrn < 200) {
     nx_w_narrn++;
-    fprintf(stderr, "[narr] a=%#llx off=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+    fprintf(stderr, "[narr*] a=%#llx off=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
             (unsigned long long)a, (unsigned long long)(a - nx_w_narr), sz,
             (unsigned long long)v, (unsigned long long)c->pc, (unsigned long long)c->x[30],
             (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
@@ -871,6 +919,18 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
               (unsigned long long)v);
     }
   }
+}
+/* TEMP DEBUG: return the record index containing the intermittent bad pointer
+   in an external element list, or UINT32_MAX. Bound the scan to 64 records. */
+static inline uint32_t nx_probe_bad_external_list(Ctx *c, uint64_t desc) {
+  if (!desc || desc + 0x90ull > nx_mem_size) return UINT32_MAX;
+  uint32_t count = nx_ld32(c, desc + 0x80ull);
+  uint64_t base = nx_ld64(c, desc + 0x88ull);
+  if (!base || count > 64 || base + (uint64_t)count * 0x18ull > nx_mem_size)
+    return UINT32_MAX;
+  for (uint32_t i = 0; i < count; i++)
+    if (nx_ld64(c, base + (uint64_t)i * 0x18ull) == 0xca674101ull) return i;
+  return UINT32_MAX;
 }
 static inline void nx_st8(Ctx *c, uint64_t a, uint8_t v) { nx_watch_store(c, a, 1, v); if (nx_on_null_page(a, 1)) { nx_null_page_touch(c, a, 1); return; } nx_pst8(nx_g2p(a, 1, c->pc), v); }
 static inline void nx_st16(Ctx *c, uint64_t a, uint16_t v) { nx_watch_store(c, a, 2, v); if (nx_on_null_page(a, 2)) { nx_null_page_touch(c, a, 1); return; } nx_pst16(nx_g2p(a, 2, c->pc), v); }

@@ -238,6 +238,14 @@ static uint32_t fs_read(Ctx *c, uint64_t h, uint64_t off, uint64_t buf, uint64_t
     } else {
       memcpy(nx_mem + dst, f->data + off, (size_t)n);
     }
+    /* TEMP DEBUG: direct RomFS/file reads write through host pointers and
+       bypass nx_watch_store. Scan only destinations in guest stack/model-heap
+       ranges for the exact tagged pointer under investigation. */
+    if ((dst < 0xcaa37830ull && dst + n > 0xb5a37830ull) ||
+        (dst < 0x10000000ull && dst + n > 0x06000000ull)) {
+      extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
+      nx_scan_tagged(c, dst, n, "fsread-dst");
+    }
     if (f->size == 0x1d8102ull) { }
     if (f->size == 0x600b4aull) guest_bt(c, "read-common-sblarc");
     { static unsigned an; if (an++ < 300 && f->size >= 0x1000) {        uint64_t dp = nx_g2p(buf, 8, c->pc);

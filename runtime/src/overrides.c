@@ -21,20 +21,14 @@ void nx_scan_tagged(Ctx *c, uint64_t va, uint64_t n, const char *tag) {
   nx_scan_budget -= n;
   const uint8_t *base = nx_mem + va;
   for (uint64_t o = 0; o + 8 <= n; o += 4) {
-    uint32_t lo, hi;
-    memcpy(&lo, base + o, 4);
-    if ((lo & 7u) == 1u && lo >= 0xca000000u && lo < 0xcaa37830u) {
-      memcpy(&hi, base + o + 4, 4);
-      if (hi == 0) {
-        /* Restrict to the upper tail of the model heap where the crashing
-           value lives (0xca674101); float words in the same numeric range are
-           far rarer there than across the whole heap. */
-        hits++;
-        fprintf(stderr, "[bscan] tag=%s va=%#llx off=%#llx v=%#x pc=%#llx lr=%#llx st=%u tid=%u\n",
-                tag ? tag : "?", (unsigned long long)va, (unsigned long long)o,
-                (unsigned)lo, (unsigned long long)c->pc, (unsigned long long)c->x[30],
-                (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
-      }
+    uint64_t value;
+    memcpy(&value, base + o, 8);
+    if (value == 0xca674101ull) {
+      hits++;
+      fprintf(stderr, "[bscan] tag=%s va=%#llx off=%#llx value=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              tag ? tag : "?", (unsigned long long)va, (unsigned long long)o,
+              (unsigned long long)value, (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
   }
 }
@@ -48,6 +42,39 @@ uint64_t nx_pub_desc;
 uint32_t nx_pub_cnt;
 struct NxPub { uint64_t desc; uint32_t cnt; };
 static struct NxPub nx_ptab[64];
+
+/* TEMP DEBUG: track element arrays returned by the publisher so ordinary
+   stores of any width into record+0 can be attributed to the writer. */
+struct NxListWatch { uint64_t base; uint32_t count; };
+static struct NxListWatch nx_lw[128];
+static unsigned char nx_lw_lock;
+void nx_watch_list_add(uint64_t base, uint32_t count) {
+  if (!base || !count || count > 256) return;
+  while (__atomic_test_and_set(&nx_lw_lock, __ATOMIC_ACQUIRE)) {}
+  unsigned h=(unsigned)((base>>4)^(base>>20))&127u;
+  for (unsigned i=0;i<128;i++) {
+    unsigned k=(h+i)&127u;
+    if (nx_lw[k].base==base || nx_lw[k].base==0) {
+      __atomic_store_n(&nx_lw[k].count,count,__ATOMIC_RELAXED);
+      __atomic_store_n(&nx_lw[k].base,base,__ATOMIC_RELEASE);
+      __atomic_clear(&nx_lw_lock,__ATOMIC_RELEASE);
+      return;
+    }
+  }
+  __atomic_clear(&nx_lw_lock,__ATOMIC_RELEASE);
+}
+int nx_watch_list_hit(uint64_t a,unsigned sz,uint64_t *base_out,uint32_t *idx_out) {
+  for(unsigned k=0;k<128;k++) {
+    uint64_t b=__atomic_load_n(&nx_lw[k].base,__ATOMIC_ACQUIRE);
+    uint32_t n=__atomic_load_n(&nx_lw[k].count,__ATOMIC_ACQUIRE);
+    if(!b||!n||a<b||a+sz<b||a+sz>b+(uint64_t)n*0x18ull)continue;
+    uint64_t off=a-b,record=off/0x18ull,within=off%0x18ull;
+    if(record<n&&within<8&&within+sz>0) {
+      if(base_out)*base_out=b;if(idx_out)*idx_out=(uint32_t)record;return 1;
+    }
+  }
+  return 0;
+}
 void nx_pub_note(uint64_t d, uint32_t c) {
   if (!d) return;
   unsigned h = (unsigned)((d >> 4) ^ (d >> 20)) & 63u;
@@ -77,6 +104,19 @@ __attribute__((used)) void nx_dump_entry_ring(void) {
             (unsigned long long)nx_ering[k].a, (unsigned long long)nx_ering[k].x0,
             (unsigned long long)nx_ering[k].x1, (unsigned long long)nx_ering[k].x9,
             (unsigned)nx_ering[k].st);
+  }
+}
+
+/* TEMP DEBUG: descriptor/base/count history for the exact external-list path. */
+static __thread struct { uint64_t desc, base; int32_t count; uint32_t st; } nx_dring[32];
+static __thread unsigned nx_dring_n;
+__attribute__((used)) void nx_dump_descriptor_ring(void) {
+  unsigned n = nx_dring_n < 32 ? nx_dring_n : 32;
+  for (unsigned i = 0; i < n; i++) {
+    unsigned k = (nx_dring_n - n + i) & 31u;
+    fprintf(stderr, "[dring] desc=%#llx base=%#llx count=%d st=%u\n",
+            (unsigned long long)nx_dring[k].desc, (unsigned long long)nx_dring[k].base,
+            nx_dring[k].count, (unsigned)nx_dring[k].st);
   }
 }
 
@@ -734,6 +774,17 @@ int nx_override(Ctx *c, uint64_t a) {
     nx_ering[nx_ering_n & 15u].st = (uint32_t)nx_ld32(c, 0x3c9f420ull);
     nx_ering_n++;
   }
+  if (a == 0x24eeeb4ull) { /* TEMP DEBUG: ring the descriptor immediately
+       before the consumer loads count/base at +0x80/+0x88. */
+    uint64_t d = c->x[9];
+    if (d && d + 0x90ull <= nx_mem_size) {
+      unsigned k = nx_dring_n++ & 31u;
+      nx_dring[k].desc = d;
+      nx_dring[k].count = (int32_t)nx_ld32(c, d + 0x80ull);
+      nx_dring[k].base = nx_ld64(c, d + 0x88ull);
+      nx_dring[k].st = (uint32_t)nx_ld32(c, 0x3c9f420ull);
+    }
+  }
   if (a == 0x24eec60ull) { /* TEMP DEBUG: replicate the descriptor selection at
        0x24eec80..0x24eecbc exactly:
          x8 = [x1+0x18] (index), x10 = [x0+0x30] (array base),
@@ -770,7 +821,6 @@ int nx_override(Ctx *c, uint64_t a) {
                   (unsigned long long)elbase, (unsigned long long)idx, (unsigned)cnt,
                   (unsigned)st_r, nx_host_tid()); }
       if (elbase) {
-        nx_w_narr = elbase;
         { static uint64_t seen;
           if (seen != elbase) {
             seen = elbase;
@@ -872,7 +922,9 @@ int nx_override(Ctx *c, uint64_t a) {
           uint64_t dhi = dst + n;
           int dheap = dhi > 0xb5a37830ull && dst < 0xcaa37830ull;
           int sheap = a != 0x44f7a70ull && src + n > 0xb5a37830ull && src < 0xcaa37830ull;
-          if (bc < 40 && a != 0x44f7a70ull && (dheap || sheap)) {
+          int dstack = dhi > 0x06000000ull && dst < 0x10000000ull;
+          int sstack = a != 0x44f7a70ull && src + n > 0x06000000ull && src < 0x10000000ull;
+          if (bc < 80 && a != 0x44f7a70ull && (dheap || sheap || dstack || sstack)) {
             bc++;
             nx_scan_tagged(c, src, n, "ovl");
           }
