@@ -3,6 +3,15 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-07（A17 badslot 写入侧收束）
+
+- [x] **坏槽精确定位**：badslot 探针在多轮稳定捕获 `record_va` 位于 guest 栈表（如 `0x9fae31a0/0x9fae3640`）、`count` 与 `iter` 均合法（本轮样本 `count=5,iter=0` 或 `count=1,iter=0`），值为 `0xca674101`，并在 `0x24eef68` 原始 `ldr [x25]` 路径被当作对象解引用后触发 `0xb5a0bce8` 未 lift 调用。
+- [x] **发布/写入侧边界**：`0x24e8da0` publisher 读值采样只有合法 `0xca6741b8`，`pub*` 从未命中；普通 4/8-byte、16-byte `nx_st128`、alias 物理地址、独占 CAS、override/MapMemory/NVN 大小拷贝、fs 直接读回写入、stack 区间/精确 badwrite 均无 `0xca674101` 命中。按描述符哈希计数显示 `use=published`，不是简单 count 越界。
+- [x] **描述符/表关联修正**：实际分支由 `byte[desc+0x98] bit1` 选择外部表；错误的 `x1+0x18` 解析结论作废。真实消费者在 `0x24eeeb4` 读取动态 `desc+0x80/+0x88`；badslot 记录的是该时刻的栈表内容。publisher-derived `record_dst=x9 - index*0x18` 的 `[par]` 在多轮未注册坏表，说明坏栈表并非当前 publisher 新建的表。
+- [~] **当前根因假设**：坏值来自已存在/复用的 guest 栈表内容（旧栈页、临时表或外部初始化快照），随后被描述符在 st=11→12 收尾阶段重新引用；“publisher 写入坏值”“消费 count 越界”均已被当前证据否定。尚未证明具体的栈页生产者/清零者。
+- [ ] **下一步**：只读追踪该栈表地址的来源与生命周期（调用者 frame、`[sp+...]` 保存的容器指针、栈页复用/清零时机）；优先在 `0x24eeeb4` 记录 `desc/base/count` 与 fault-time ring 对齐，避免再做无界全堆写扫描。不得掩码 bit0 或跳过坏记录作为修复。
+
+
 ## 继续执行 — 2026-12-06（逐槽MRT格式与稀疏附件）
 
 - [x] GPU最小回归旧代码复现实际六附件格式错配，日志 `/tmp/nxweb-20261206-mrt-formats-red.log`。

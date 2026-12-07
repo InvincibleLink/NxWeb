@@ -5,6 +5,17 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — A17 bad-slot write-side boundary
+
+**Date:** 2026-12-07
+**Completed:** Exact bad-slot probes repeatedly capture `record_va` in the guest stack table with valid `count/iter`, but value `0xca674101` is consumed through the unmasked `ldr [x25]` path at `0x24eef68` and faults at `0x24eef84`. Publisher reads at `0x24e8da0` only saw the valid `0xca6741b8`; no `pub*` hit occurred. Ordinary 4/8-byte stores, `nx_st128` halves, alias-aware physical stores, successful exclusive CAS, override/MapMemory/NVN/fs copy scans, and exact stack badwrite/lwrite watches saw no write of `0xca674101`. Per-descriptor count tracking saw use equal published count.
+**Correction:** The earlier “publisher creates the bad table” and “consumer overruns count” explanations are unsupported. Publisher-derived `[par]` did not register the table containing the bad record; the strongest remaining hypothesis is a pre-existing/reused stack table or initialization snapshot referenced during the st=11 to st=12 handoff. This is a hypothesis, not a fix.
+**Not completed:** The stack-table producer/reuse path and its clearing/lifetime protocol remain unidentified. The strict 300 s run still aborts after stage 12; a 170 s run passed with `gpuErrors=0`, `bound uniforms=33424`, `uploadFailed=0`.
+**Next goal:** Trace the exact stack-table pointer at `0x24eeeb4` through its caller frame and stack-page reuse/initialization. Do not mask bit0 or skip the bad record.
+**Evidence:** `/tmp/nxweb-20261207-c3-default-badlist.log`, `/tmp/nxweb-20261207-c3-default-dlist-correct.log`, `/tmp/nxweb-20261207-c3-default-dring2.log`, `/tmp/nxweb-20261207-c3-default-pubwatch2.log`, `/tmp/nxweb-20261207-c3-default-xbad.log`, `/tmp/nxweb-20261207-c3-default-fsread.log`.
+
+---
+
 ## GPU — Strict MRT validation and WebGPU validation gaps
 
 **Date:** 2026-12-06
