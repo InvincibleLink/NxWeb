@@ -14,6 +14,10 @@
 #define EMSCRIPTEN_KEEPALIVE
 #endif
 
+/* SDK TLS slots are host-side; page reuse must reset both representations
+   before the new owner executes any guest code. Implemented by overrides.c. */
+extern void nx_tls_reset(uint64_t base);
+
 static Ctx g;
 static char g_status[4096];
 /* Boot thread identity, used by the wait tracing (defined near boot_thread). */
@@ -164,6 +168,7 @@ static void *guest_thread_main(void *p) {
   if (!tls) nx_fault(GUEST_TLS, GUEST_TLS_PAGE_SIZE, t->entry, "TLS reservation");
   t->ctx.tpidr_el0 = tls;
   t->ctx.tpidrro_el0 = tls;
+  nx_tls_reset(tls);
   t->htid = nx_host_tid();
   fprintf(stderr, "[gt] start tid=%u entry=%#llx sp=%#llx arg=%#llx tls=%#llx\n",
           nx_host_tid(), (unsigned long long)t->entry, (unsigned long long)t->sp,
@@ -2453,6 +2458,7 @@ int nx_boot(const char *data_dir) {
   if (!tls) nx_fault(GUEST_TLS, GUEST_TLS_PAGE_SIZE, 0, "boot TLS reservation");
   g.tpidr_el0 = tls;
   g.tpidrro_el0 = tls;
+  nx_tls_reset(tls);
   g.sp = 0x09F00000ull;
   g.x[0] = 1;            // main module handle
   g.x[1] = 0;

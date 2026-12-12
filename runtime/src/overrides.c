@@ -2,9 +2,8 @@
 // functions; the AOT build intercepts the same SDK entry points in the dispatcher.
 #include "cpu.h"
 
-/* alias-stack allocator window (see main_wasm.c) */
-#define GUEST_STACK_REGION 0x06000000ull
-#define GUEST_STACK_REGION_SIZE 0x03F00000ull
+/* Share the stack/TLS reservations with thread startup and guard checks. */
+#include "guest_layout.h"
 
 typedef void (*OvFn)(Ctx *);
 typedef struct { uint64_t a; OvFn f; } Ov;
@@ -306,6 +305,32 @@ static uint64_t *nx_tls_slot(Ctx *c, uint32_t slot) {
     return NULL;
   }
   return &g_tls[k].v[slot & (NX_TLS_SLOTS - 1)];
+}
+/* A joined guest thread's TLS page may be assigned to a new thread.
+   The SDK slots live outside that page: clearing guest memory alone leaves
+   stale current-heap/worker-context pointers visible to the next owner.
+   Call only before dispatch, after the previous owner has joined. */
+void nx_tls_reset(uint64_t base) {
+  if (!base) return;
+  /* Reuse the same keyed lookup as SDK Get/Set, including its table lock.
+     The caller exclusively owns this base; other live bases remain intact. */
+  Ctx owner = {0}; owner.tpidrro_el0 = base;
+  uint64_t *values = nx_tls_slot(&owner, 0);
+  if (!values) return; /* Lookup already reports bounded table-exhaustion logs. */
+  unsigned occupied = 0;
+  for (unsigned slot = 0; slot < NX_TLS_SLOTS; slot++)
+    occupied += values[slot] != 0;
+  /* No live owner can read these slots until dispatch starts. The table
+     entry and key stay allocated, so concurrent lookups of other bases are safe. */
+  memset(values, 0, NX_TLS_SLOTS * sizeof(*values));
+  if (occupied) {
+    /* Reuse can occur thousands of times; report only the first dirty resets. */
+    static unsigned reported;
+    unsigned n = __atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED);
+    if (n < 16)
+      fprintf(stderr, "[tls] reset base=%#llx cleared_slots=%u tid=%u\n",
+              (unsigned long long)base, occupied, nx_host_tid());
+  }
 }
 static void nx_tls_get(Ctx *c) {
   uint32_t slot = (uint32_t)c->x[0];

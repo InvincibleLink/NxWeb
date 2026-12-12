@@ -5,6 +5,17 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Reset host SDK TLS on guest-page reuse
+
+**Date:** 2026-12-12
+**Completed:** Guest thread startup now clears both the guest TLS page and the host SDK slot table keyed by that page, before dispatch. The stack guard and startup share `guest_layout.h`. The old implementation reproduces inherited slot value `0x1111` after guest-page reset; the fix clears all 256 SDK slots while preserving other live bases. ASan/UBSan tests cover 2,000 reuses and four concurrent owners. The independently staged source passes the same test, without unrelated working-tree changes. O1 build passes (lifter `e42f1642be7f9b35`, compiler `3dfe6c3cc1935d9c`), as do all 44 non-diagnostic browser tests (13.4 s).
+**Live evidence:** Sixteen bounded `[tls] reset` lines show real reused pages carrying 2–4 old slots. The planned 300 s default run aborts at 228.210 s during stage 11 cleanup: record `0x9fae35e0`, count 1/index 0, value `0xca674101`, unlifted target `0xb5a0bce8` at PC `0x24eef84`. The last complete 220 s sample reports 27,491 replay draws and zero GPU errors; eight `[fbpass]` lines show pre-pass feedback snapshots. The screenshot remains black. This fixes a verified TLS lifetime defect, not the bad-slot fault or title acceptance.
+**Diagnostic correction:** The old `[lwrite]` address filter excluded the actual `0x9fae...` tables. Correcting it catches real publisher writes, but the 240-line quota still expires before the fault. The diagnostic remains in the existing uncommitted work, separate from this TLS milestone. Static code obtains table bases from a per-index workspace cursor at `[[0x3cc2928]+s32(w4)*0x58+0x40]`; the earlier stack-table classification is unproven. Previous write-side exclusion claims are withdrawn.
+**Next goal:** Retain the last writer per record, or reserve the logging quota for anomalous writes; trace workspace index/cursor reuse and host bulk-write coverage. Do not mask tags or skip records.
+**Evidence:** `/tmp/nxweb-20261212-tls-{red,green,index,build}.log`, `/tmp/nxweb-20261212-all-gates.log`, `/tmp/nxweb-20261212-watch-{red,green}.log`, `/tmp/nxweb-20261212-c3-default-tls-reset.{json,log,png,progress.jsonl}`.
+
+---
+
 ## Runtime — A17 bad-slot write-side boundary
 
 **Date:** 2026-12-07
