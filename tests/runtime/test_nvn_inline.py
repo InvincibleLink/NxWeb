@@ -12,8 +12,12 @@ class NvnInlineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder)/'inline-test'
             extra = ['-DNXWEB_NVN_SOURCE="'+os.environ['NXWEB_NVN_SOURCE']+'"'] if os.environ.get('NXWEB_NVN_SOURCE') else []
+            # Bind the production watch callbacks referenced by the NVN
+            # helpers. Dead stripping excludes unrelated SDK imports from
+            # the standalone sanitizer executable.
             subprocess.run(['clang','-std=c11','-O1','-fsanitize=address,undefined',
-                            *extra,'-I',str(root/'runtime/include'),str(root/'tests/runtime/nvn_inline_fixture.c'),
+                            '-ffunction-sections','-fdata-sections','-Wl,-dead_strip',
+                            str(root/'runtime/src/overrides.c'), *extra,'-I',str(root/'runtime/include'),str(root/'tests/runtime/nvn_inline_fixture.c'),
                             str(root/'runtime/src/mem.c'),str(root/'runtime/src/sha256.c'),
                             str(root/'tests/differential/host_support.c'),'-o',str(binary)],
                            capture_output=True,text=True,check=True)

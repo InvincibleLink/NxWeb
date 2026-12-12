@@ -1,6 +1,7 @@
 // Runs the wasm game in a Web Worker so synchronous Range reads (XHR) and
 // Atomics.wait are legal, and the page stays responsive. The guest boots on its
 // own thread so this worker can report progress while it runs.
+import { NVN_DRAW_SIZE, NVN_SNAPSHOT_END, readDrawTextures, readDrawUniforms } from './nvn-draw.js';
 import { NvnReplayer } from './nvn-replay.js';
 import { requestGameDevice } from './gpu-device.js';
 import { threadSnapshots, guestMemorySnapshot } from './guest-diagnostics.js';
@@ -159,8 +160,9 @@ function renderFrame() {
   if (nvnReplay) {
     try { scanDraws(); } catch (e) { /* keep the loop alive */ }
     if (!nvnReplay.busy && nvnReplay.pending.length) {
-      const batch = nvnReplay.pending.splice(0, nvnReplay.maxDraws);
-      nvnReplay.render(batch, clear).catch(() => {});
+      // The replay queue needs lookahead to distinguish a large closed
+      // frame from the newest frame still being recorded.
+      nvnReplay.renderPending(clear).catch(() => {});
       return;
     }
     if (nvnReplay.frames > 0) return;   /* keep the last replayed frame */
@@ -435,13 +437,12 @@ function pumpShaderQueue() {
    live at submission (program, vertex arrays/streams/buffers, uniforms,
    textures, viewport/scissor, render targets). Layout mirrors NvnDrawPacket in
    runtime/src/nvn_hle.c; the wasm size export guards against drift. */
-const NVN_DRAW_SIZE = 1784;
 const NVN_DRAW_SAMPLE_MAX = 32;
 let drawSeen = 0;
 let drawLayout = null;
 let nvnColorOff = 0, nvnBlendOff = 0;   /* packet offsets of the blend state */
 const drawStats = { total: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
-                    withUb: 0, withTex: 0, withColor: 0, withDepth: 0, inlineUniforms: 0, inlineBytes: 0 };
+                    withUb: 0, extendedUb: 0, withTex: 0, wideTextures: 0, withColor: 0, withDepth: 0, inlineUniforms: 0, inlineBytes: 0 };
 let drawSamples = [];
 const drawSampleRoom = { all: 8, prog: 8, vb: 8, va: 8 };
 
@@ -490,48 +491,50 @@ function scanDraws() {
     const ncolor = Math.min(dv.getUint32(p + 68, true), 8);
     const pkt = { seq, slot: i % slots, indexed, prim, itype, count, instances, first,
                   cb, prog, indexAddr, nva, nvs, nvb, ncolor,
-                  va: [], vs: [], vb: [], ub: [], tex: [],
+                  va: [], vs: [], vb: [],
                   color: 0, depth: 0, vp: [], dr: [], sc: [] };
     for (let k = 0; k < nva; k++) pkt.va.push(dv.getUint32(p + 72 + k * 4, true));
     for (let k = 0; k < nvs; k++) pkt.vs.push(u64(p + 136 + k * 8));
     for (let k = 0; k < nvb; k++) {
       pkt.vb.push({ addr: u64(p + 264 + k * 8), size: u64(p + 392 + k * 8) });
     }
-    for (let s = 0; s < 6; s++) for (let k = 0; k < 4; k++) {
-      const a = u64(p + 520 + (s * 4 + k) * 8), n = u64(p + 712 + (s * 4 + k) * 8);
-      if (a || n) {
-        const uniform = { stage: s, idx: k, addr: a, size: n };
-        if (typeof nxModule._nx_nvn_draw_uniform_read === 'function') {
-          const length = nxModule._nx_nvn_draw_uniform_read(seq, s, k) >>> 0;
-          if (length) {
-            const version = nxModule._nx_nvn_uniform_version() >>> 0;
-            const key = version + ':' + a + ':' + length;
-            let snapshot = inlineCopies.get(key);
-            if (!snapshot) {
-              const ptr = nxModule._nx_nvn_uniform_scratch() >>> 0;
-              snapshot = {version,bytes:heap.slice(ptr,ptr+length)};inlineCopies.set(key,snapshot);
-            }
-            uniform.snapshot = snapshot;
+    // Preserve per-slot snapshot versions for both packet layouts.
+    // Keep the same sparse stage/index addressing as the C reader.
+    pkt.ub = readDrawUniforms(p, size, u64);
+    for (const uniform of pkt.ub) {
+      // Cache only after reading the version for this exact sequence.
+      // Equal addresses can hold different data in adjacent draw calls.
+      const { stage: s, idx: k, addr: a } = uniform;
+      if (typeof nxModule._nx_nvn_draw_uniform_read === 'function') {
+        const length = nxModule._nx_nvn_draw_uniform_read(seq, s, k) >>> 0;
+        if (length) {
+          const version = nxModule._nx_nvn_uniform_version() >>> 0;
+          // Subranges can share a version but differ in address or length.
+          // Include both before reusing an immutable copy across packets.
+          const key = version + ':' + a + ':' + length;
+          let snapshot = inlineCopies.get(key);
+          if (!snapshot) {
+            const ptr = nxModule._nx_nvn_uniform_scratch() >>> 0;
+            snapshot = {version,bytes:heap.slice(ptr,ptr+length)};inlineCopies.set(key,snapshot);
           }
+          uniform.snapshot = snapshot;
         }
-        pkt.ub.push(uniform);
       }
     }
-    let ntex = 0;
-    const snapOK = size >= NVN_DRAW_SIZE + 6 * 16 * 4;
-    for (let s = 0; s < 6; s++) for (let k = 0; k < 16; k++) {
-      const h = u64(p + 904 + (s * 16 + k) * 8);
-      const sn = snapOK ? dv.getUint32(p + NVN_DRAW_SIZE + (s * 16 + k) * 4, true) : 0;
-      if (h) { if (ntex < 8) pkt.tex.push({ stage: s, idx: k, handle: h, serial: sn }); ntex++; }
-    }
+    // Keep the entire sampled table separate from the eight color outputs.
+    // The appended target and frame fields follow all 96 snapshot serials.
+    pkt.tex = readDrawTextures(dv, p, size, u64);
+    const ntex = pkt.tex.length;
     pkt.rtsnap = [];
     pkt.depthsnap = 0;
-    if (size >= NVN_DRAW_SIZE + 6 * 16 * 4 + 8 * 4 + 4) {
+    if (size >= NVN_SNAPSHOT_END + 36) {
       for (let k = 0; k < ncolor; k++)
-        pkt.rtsnap.push(dv.getUint32(p + NVN_DRAW_SIZE + 384 + k * 4, true));
-      pkt.depthsnap = dv.getUint32(p + NVN_DRAW_SIZE + 384 + 32, true);
-      pkt.frame = size >= NVN_DRAW_SIZE + 384 + 36 + 4
-        ? dv.getUint32(p + NVN_DRAW_SIZE + 384 + 36, true) : 0;
+        pkt.rtsnap.push(dv.getUint32(p + NVN_SNAPSHOT_END + k * 4, true));
+      pkt.depthsnap = dv.getUint32(p + NVN_SNAPSHOT_END + 32, true);
+      // Older packets lack a frame id. Leave it undefined so they use
+      // the unframed batch path instead of waiting forever for frame 1.
+      if (size >= NVN_SNAPSHOT_END + 40)
+        pkt.frame = dv.getUint32(p + NVN_SNAPSHOT_END + 36, true);
     }
     pkt.colorIds = [];
     for (let k = 0; k < ncolor; k++) {
@@ -556,7 +559,16 @@ function scanDraws() {
     if (prog) drawStats.withProg++;
     if (nvb || pkt.vb.some((v) => v.addr || v.size)) drawStats.withVb++;
     if (pkt.ub.length) drawStats.withUb++;
+    // Count stable captures even when compilation later defers the draw.
+    // One example is sufficient to confirm the extended ABI is live.
+    const extra = pkt.ub.find(u => u.idx >= 4);
+    if (extra && ++drawStats.extendedUb === 1)
+      push('[draw-uniform] sequence_u32=' + seq + ' stage_u32=' + extra.stage +
+           ' slot_u32=' + extra.idx + ' address_va=0x' + extra.addr.toString(16));
     if (ntex) drawStats.withTex++;
+    // Count only stable packets. Keep one example of formerly clipped input.
+    if (ntex > 8 && ++drawStats.wideTextures === 1)
+      push('[draw-textures] sequence_u32=' + seq + ' bindings_u32=' + ntex);
     if (pkt.color) drawStats.withColor++;
     if (pkt.depth) drawStats.withDepth++;
     /* Hand drawable packets to the WebGPU replay path. Packets without a bound
@@ -690,6 +702,12 @@ function shaderSnapshot() {
                                  mergedVertexStreams: nvnReplay.mergedVertexStreams || 0,
                                  aliasedColorSlots: nvnReplay.aliasedColorSlots || 0,
                                  feedbackSnapshots: nvnReplay.feedbackSnapshots || 0,
+                                 // Count actual reads from depth attachments separately
+                                 // from color conversions and unbound defaults.
+                                 depthColorCopies: nvnReplay.depthCopies.copies,
+                                 depthAttachmentReads: nvnReplay.depthReads || 0,
+                                 extendedUniformPackets: drawStats.extendedUb,
+                                 wideTexturePackets: drawStats.wideTextures,
                                  textureUnbound: nvnReplay.texUnbound||0,
                                  textureDefaultsUsed: nvnReplay.textureDefaultsUsed||0,
                                  bindingDiagnostics: nvnReplay.bindingDiagnostics,
@@ -700,6 +718,7 @@ function shaderSnapshot() {
                                  textureViewFits: nvnReplay.textureViewFits,
                                  skipped: nvnReplay.skipped, reasons: nvnReplay.reasons,
                                  pending: nvnReplay.pending.length,
+                                 queueStats: nvnReplay.queueStats,
                                  cached: nvnReplay.pipeCache.size,
                                  textures: nvnReplay.texUploaded,
                                  textureSkips: nvnReplay.texSkipped,

@@ -367,7 +367,11 @@ static void inline_release(NvnUbImage *image) {
    nx_nvn_mem_addr() + addr. */
 #define NVN_CB_BUCKETS 1024
 #define NVN_STAGES 6
-#define NVN_UB_PER_STAGE 4
+/* The translator maps Maxwell c3..c16 to NVN user slots 0..13.
+   Retain the first four in the original packet prefix for old workers. */
+#define NVN_UB_PREFIX 4
+#define NVN_UB_PER_STAGE 14
+#define NVN_UB_EXTRA (NVN_UB_PER_STAGE - NVN_UB_PREFIX)
 #define NVN_ATTRS 16
 #define NVN_STREAMS 16
 #define NVN_TEX_PER_STAGE 16
@@ -509,8 +513,8 @@ typedef struct {
   uint32_t va[NVN_ATTRS];
   uint64_t vs[NVN_STREAMS];
   uint64_t vb_addr[NVN_STREAMS], vb_size[NVN_STREAMS];
-  uint64_t ub_addr[NVN_STAGES][NVN_UB_PER_STAGE];
-  uint64_t ub_size[NVN_STAGES][NVN_UB_PER_STAGE];
+  uint64_t ub_addr[NVN_STAGES][NVN_UB_PREFIX];
+  uint64_t ub_size[NVN_STAGES][NVN_UB_PREFIX];
   uint64_t tex[NVN_STAGES][NVN_TEX_PER_STAGE];
   uint64_t color[NVN_RT_COLOR], depth;
   float vp[4], dr[2];
@@ -521,7 +525,14 @@ typedef struct {
   uint32_t frame;                                    /* guest presents so far */
   uint32_t color_state;                              /* NVNcolorState word */
   uint64_t blend_state;                              /* NVNblendState word */
+  /* Append stage-major address/length pairs. Nothing after the original
+     uniform fields (textures, targets, blend state) moves in older readers. */
+  struct { uint64_t address, size; } extra_ub[NVN_STAGES][NVN_UB_EXTRA];
 } NvnDrawPacket;
+/* Keep the extension detectable from the existing draw-size export.
+   Both ends are checked to prevent a padding change masquerading as v2. */
+_Static_assert(offsetof(NvnDrawPacket, extra_ub) == 2224 &&
+               sizeof(NvnDrawPacket) == 3184, "NVN uniform packet extension");
 static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
 static volatile uint32_t g_draw_seq;
 typedef struct { NvnUbImage *image; uint32_t offset, size; } NvnDrawUniform;
@@ -542,6 +553,16 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
     NvnDrawUniform *u = &g_draw_uniforms[slot % NVN_DRAW_SLOTS][stage][idx];
     inline_release(u->image); memset(u, 0, sizeof *u);
     uint64_t address = s->ub_addr[stage][idx];
+    /* Preserve the guest range, even if the separate inline image is
+       clipped to the hardware uniform limit. Rewrite empty slots on wrap. */
+    if (idx < NVN_UB_PREFIX) {
+      d->ub_addr[stage][idx] = address;
+      d->ub_size[stage][idx] = s->ub_size[stage][idx];
+    } else {
+      unsigned extra = idx - NVN_UB_PREFIX;
+      d->extra_ub[stage][extra].address = address;
+      d->extra_ub[stage][extra].size = s->ub_size[stage][idx];
+    }
     uint64_t size = s->ub_size[stage][idx] < NVN_INLINE_BYTES ? s->ub_size[stage][idx] : NVN_INLINE_BYTES;
     for (NvnUbBinding *b = s->inline_uniforms; size && b; b = b->next) {
       NvnUbImage *image = b->image;
@@ -560,8 +581,6 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   memcpy(d->vs, s->vs, sizeof d->vs);
   memcpy(d->vb_addr, s->vb_addr, sizeof d->vb_addr);
   memcpy(d->vb_size, s->vb_size, sizeof d->vb_size);
-  memcpy(d->ub_addr, s->ub_addr, sizeof d->ub_addr);
-  memcpy(d->ub_size, s->ub_size, sizeof d->ub_size);
   memcpy(d->tex, s->tex, sizeof d->tex);
   memcpy(d->texsnap, s->texsnap, sizeof d->texsnap);
   memcpy(d->rtsnap, s->rtsnap, sizeof d->rtsnap);

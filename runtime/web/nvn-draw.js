@@ -1,0 +1,55 @@
+// Mirror NvnDrawPacket's original prefix and appended snapshot array.
+// Older modules stop after the scissor rectangle, before any serials.
+export const NVN_DRAW_SIZE = 1784;
+const TEXTURE_OFFSET = 904;
+const STAGE_SLOTS = 16;
+const TEXTURE_COUNT = 6 * STAGE_SLOTS;
+export const NVN_SNAPSHOT_END = NVN_DRAW_SIZE + TEXTURE_COUNT * 4;
+
+// Read every bound slot, preserving holes and per-stage indices. The number
+// of color attachments (eight) does not limit the sampled texture table.
+// The worker validates the ring sequence again before publishing the result.
+export function readDrawTextures(dv, base, size, u64) {
+  const textures = [];
+  const hasSnapshots = size >= NVN_SNAPSHOT_END;
+  for (let slot = 0; slot < TEXTURE_COUNT; slot++) {
+    const handle = u64(base + TEXTURE_OFFSET + slot * 8);
+    if (!handle) continue;
+    // A serial belongs to its physical slot, even after compacting the list.
+    // Never read the next ring entry when the legacy packet has no serials.
+    const serial = hasSnapshots ? dv.getUint32(base + NVN_DRAW_SIZE + slot * 4, true) : 0;
+    textures.push({ stage: Math.floor(slot / STAGE_SLOTS), idx: slot % STAGE_SLOTS, handle, serial });
+  }
+  return textures;
+}
+
+// Original packets have separate address and size arrays of 6 x 4 slots.
+// The appended extension carries ten address/size pairs per stage. Check
+// its entire size before reading a single byte, including on older modules.
+const EXTRA_UB_OFFSET = 2224;
+const EXTRA_UB_COUNT = 10;
+const EXTENDED_SIZE = EXTRA_UB_OFFSET + 6 * EXTRA_UB_COUNT * 16;
+
+export function readDrawUniforms(base, size, u64) {
+  // Use the worker's shared u64 reader for both guest addresses and
+  // lengths. Keep the same object shape for the inline snapshot stage.
+  const bindings = [];
+  for (let stage = 0; stage < 6; stage++) {
+    // The original four slots keep their byte offsets in both layouts.
+    // An address or size of zero is meaningful when the other is nonzero.
+    for (let idx = 0; idx < 4; idx++) {
+      const off = base + (stage * 4 + idx) * 8;
+      const addr = u64(off + 520), length = u64(off + 712);
+      if (addr || length) bindings.push({ stage, idx, addr, size: length });
+    }
+    if (size < EXTENDED_SIZE) continue;
+    // Keep holes so manifest cbuf_slot minus three always names the same
+    // user binding, including when the first four slots are all empty.
+    for (let k = 0; k < EXTRA_UB_COUNT; k++) {
+      const off = base + EXTRA_UB_OFFSET + (stage * EXTRA_UB_COUNT + k) * 16;
+      const addr = u64(off), length = u64(off + 8);
+      if (addr || length) bindings.push({ stage, idx: k + 4, addr, size: length });
+    }
+  }
+  return bindings;
+}

@@ -7,10 +7,10 @@
 // resolves them through nx_nvn_g2p + nx_nvn_mem_addr and turns them into WebGPU
 // buffers and draws.
 //
-// Scope of the current milestone: geometry + uniforms + solid-colour pipelines.
-// Textures are bound as 1x1 dummies (no draw has bound a texture yet) and
-// offscreen render targets are ignored, so every batch goes to the canvas.
+// Replay closed guest frames into storage-backed targets. Only the explicit
+// window image is presented when the module publishes swapchain identity.
 
+import { DepthCopies } from './gpu-depth.js';
 import { createPipeline, parseBindings, parseVertexLayout, viewDimension as bindingViewDimension,
          sampleType as bindingSampleType } from './gpu-shader.js';
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
@@ -18,6 +18,11 @@ import { explicitTextureLods, sampledTextureSamplers, sampledMipLimit } from './
 import { textureArrayLayerSources } from './gpu-texture-layer.js';
 import { vertexFormatBytes, repackVertexStream, vertexRequiredBytes } from './gpu-vertex.js';
 import { texLayout, decodeTexture, uploadTexture, formatBinding, fmtInfo, depthFormat, textureExtent, swizzleString, convertRow } from './nvn-texture.js';
+
+// NVN R16_UNORM is represented by R16Float in the color store.
+// Its shader use determines whether a comparison view is also needed.
+const R16_UNORM = 0x06;
+const R16_COLOR = 'r16float';
 
 /* NVN_FORMAT_* -> [WebGPU vertex format, bytes]. Single-channel normalized and
    24-bit packed formats have no WebGPU equivalent and are omitted; an attribute
@@ -70,7 +75,13 @@ export class NvnReplayer {
     this.pending = [];
     this.pendingMax = 4096;
     this.busy = false;
+    // This is a tick budget, not a bound on the size of a guest frame.
     this.maxDraws = 512;
+    // Views can differ between render and present. Associate evidence with
+    // the GPU allocation itself without keeping retired textures alive.
+    this.depthCopies = new DepthCopies();
+    this.targetWriters = new WeakMap();
+    this.queueStats = { oversized: 0, maxBatch: 0, dropped: 0 };
     this.frames = 0;
     this.draws = 0;
     this.skipped = 0;
@@ -108,7 +119,62 @@ export class NvnReplayer {
   enqueue(pkt) {
     if (!pkt.count || !pkt.prog) return;
     this.pending.push(pkt);
-    if (this.pending.length > this.pendingMax) this.pending.shift();
+    if (this.pending.length > this.pendingMax) {
+      this.pending.shift();
+      this.recordDrops(1);
+    }
+  }
+
+  // Queue pressure and skipped GPU calls are distinct. Count evictions even
+  // when they occur during asynchronous pipeline compilation and retry.
+  recordDrops(count) {
+    if (!this.queueStats.dropped)
+      this.push('[draw-queue] overflow capacity_u32=' + this.pendingMax);
+    this.queueStats.dropped += count;
+  }
+
+  prependPending(packets) {
+    if (!packets.length) return;
+    // Preserve the existing retry priority. Arrivals during an await can
+    // fill the space vacated by the batch, so they share the same hard cap.
+    this.pending = packets.concat(this.pending);
+    const excess = this.pending.length - this.pendingMax;
+    if (excess > 0) {
+      this.recordDrops(excess);
+      this.pending.length = this.pendingMax;
+    }
+  }
+
+  // Inspect the next frame BEFORE slicing the queue. Otherwise a frame of
+  // >= maxDraws packets is perpetually mistaken for the open recording tail.
+  // Prefer a boundary within budget. A single larger closed frame may use
+  // the bounded queue, without splitting passes or clearing targets twice.
+  async renderPending(clear) {
+    if (this.busy || !this.pending.length || !this.getGpu()) return;
+    const queue = this.pending;
+    let count = Math.min(this.maxDraws, queue.length);
+    if (queue[0].frame !== undefined) {
+      count = 0;
+      // A frame transition at i closes packets [0, i). Stop at the
+      // budget once a complete prefix exists. Only the first frame can
+      // extend the scan past the budget, up to the queue's hard capacity.
+      for (let i = 1; i < queue.length; i++) {
+        if (queue[i].frame !== queue[i - 1].frame) {
+          if (i <= this.maxDraws || !count) count = i;
+        }
+        if (count && i >= this.maxDraws) break;
+      }
+      // No boundary yet. Leave the recording frame in place for the next tick.
+      if (!count) return;
+    }
+    // The first oversized frame is useful evidence in real scenes.
+    // Later frames contribute to the counters without per-frame logging.
+    this.queueStats.maxBatch = Math.max(this.queueStats.maxBatch, count);
+    if (count > this.maxDraws && ++this.queueStats.oversized === 1)
+      this.push('[draw-queue] closed frame_u32=' + queue[0].frame + ' packets_u32=' + count);
+    // Only this entry point has already observed the next frame. Direct
+    // render callers still need to retain their newest, potentially open tail.
+    await this.render(queue.splice(0, count), clear, true);
   }
 
   skip(reason) {
@@ -306,7 +372,10 @@ export class NvnReplayer {
     if (dimension === '2d-array' && Number.isInteger(layerLimit) && layerLimit > 0)
       descriptor.arrayLayerCount = Math.min(descriptor.arrayLayerCount,layerLimit);
     const sw = swizzleString(v.swizzle || desc.swizzle);
-    if (sw) descriptor.swizzle = sw;
+    // Comparison sampling reads the depth aspect, including on packed
+    // depth/stencil textures. Color swizzles do not apply to depth values.
+    if (entry.depth) descriptor.aspect = 'depth-only';
+    else if (sw) descriptor.swizzle = sw;
     const key = JSON.stringify(descriptor);
     if (!entry.sampledViews) entry.sampledViews = new Map();
     if (!entry.sampledViews.has(key)) {
@@ -600,6 +669,78 @@ export class NvnReplayer {
     this.writesApplied = (this.writesApplied || 0) + applied;
   }
 
+  // Depth storage follows the same physical layout across a single-layer
+  // render view and the array view used by a later shadow lookup. Include
+  // sample count so multisample attachments cannot alias a single-sample read.
+  depthKey(desc, samples) {
+    return 'd:' + this.storageKey(desc, depthFormat(desc.format)) + ':' + samples;
+  }
+
+  // Select only reflected depth inputs, not unused bindings left on a
+  // command buffer. The conversion must run outside the consumer pass.
+  prepareDepthCopies(device, encoder, items) {
+    let prepared;
+    for (const { p, pipe } of items) {
+      if (!p.tex?.length) continue;
+      // The reflected plan is stable for a compiled pipeline. Cache the
+      // subset so draws with ordinary textures avoid rescanning WGSL.
+      if (!pipe.depthInputs) {
+        pipe.depthInputs = this.planFor(pipe).filter(b => b.space === 'texture' &&
+          bindingSampleType(b.wgslType) === 'depth');
+      }
+      for (const b of pipe.depthInputs) {
+        const idx = this.textureOrdinal(pipe, b);
+        const bound = p.tex.find(t => t.stage === b.stage && t.idx === idx);
+        const desc = bound && this.textureDesc(bound.handle, bound.serial);
+        // Only R16_UNORM requires the color-to-depth transfer here.
+        // Multiple draws in one pass can share its pre-pass snapshot.
+        if (desc?.format !== R16_UNORM) continue;
+        const key = this.storageKey(desc, R16_COLOR);
+        if (!prepared) prepared = new Set();
+        if (!prepared.has(key)) {
+          // Prefer the authoritative render output. For a CPU source the
+          // standard upload path performs the original NVN deswizzle first.
+          const src = this.store.get(key) || this.textureFor(device, bound.handle,
+            bound.serial, bindingViewDimension(b.wgslType));
+          if (src) {
+            this.depthCopies.encode(device, encoder, src.tex);
+            prepared.add(key);
+          }
+        }
+      }
+    }
+  }
+
+  sampledDepth(desc, dimension) {
+    if (!desc) return null;
+    let entry = this.store.get(this.depthKey(desc, 1));
+    // For a normalized color producer, read the depth copy encoded before
+    // the pass rather than binding its floating point view to a depth slot.
+    if (desc.format === R16_UNORM) {
+      const src = this.store.get(this.storageKey(desc, R16_COLOR));
+      entry = src && this.depthCopies.entries.get(src.tex);
+    }
+    // Record producer availability and the conversion path separately.
+    // Format and dimensions are sufficient for bounded diagnostics. Avoid
+    // retaining a reference to every descriptor from the live ring.
+    // Log the source descriptor at most once per shape for the first 8 cases.
+    const id = [desc.format, desc.width, desc.height, desc.depth, !!entry].join('/');
+    if (!this.depthNotes) this.depthNotes = new Set();
+    if (this.depthNotes.size < 8 && !this.depthNotes.has(id)) {
+      this.depthNotes.add(id);
+      this.push('[depth-sample] storage_va=0x' + desc.guest.toString(16) +
+                ' format=0x' + desc.format.toString(16) + ' shape=' + id +
+                ' depthCopy=' + Number(desc.format === R16_UNORM && !!entry));
+    }
+    // Do not synthesize a blank attachment for a missing render producer.
+    // Let the existing upload path account for a CPU-only descriptor.
+    if (!entry) return null;
+    // Count genuine attachment reads separately from conversion passes.
+    // Several consumers can share one conversion within a single pass.
+    if (desc.format !== R16_UNORM) this.depthReads = (this.depthReads || 0) + 1;
+    return this.sampledView(entry, desc, dimension);
+  }
+
   /* Depth/stencil attachment for a render-target descriptor. */
   depthTexture(device, serial, sampleCount) {
     const desc = this.textureDesc(0, serial);
@@ -609,21 +750,34 @@ export class NvnReplayer {
                    (this.rtWhy['dfmt' + desc.format.toString(16)] || 0) + 1;
                  this.rtFail = (this.rtFail || 0) + 1; return null; }
     const sc = sampleCount > 1 ? 4 : 1;
-    const key = 'd' + desc.guest + ':' + desc.width + 'x' + desc.height + ':' + dfmt + ':' + sc;
-    const hit = this.store.get(key);
-    if (hit) return hit;
+    const key = this.depthKey(desc, sc);
+    let entry = this.store.get(key);
     try {
-      const tex = device.createTexture({
-        size: [desc.width, desc.height, 1], format: dfmt, sampleCount: sc,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
-      });
-      const entry = { tex, view: tex.createView(), format: dfmt,
-                      width: desc.width, height: desc.height, rt: true, depth: true };
-      this.store.set(key, entry);
-      this.rtCreated = (this.rtCreated || 0) + 1;
-      return entry;
+      if (!entry) {
+        // Allocate all array layers and mip levels. A render pass selects
+        // exactly one subresource and must leave the other layers intact.
+        const extent = textureExtent(desc);
+        if (!extent || extent.dimension !== '2d') throw new Error('unsupported depth extent');
+        const tex = device.createTexture({
+          size: extent.size, format: dfmt, sampleCount: sc,
+          mipLevelCount: Math.max(1, desc.levels || 1),
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+        });
+        entry = { tex, format: dfmt, width: desc.width, height: desc.height, rt: true, depth: true };
+        this.store.set(key, entry);
+        this.rtCreated = (this.rtCreated || 0) + 1;
+      }
+      // Use the selected mip size for the viewport of a depth-only pass.
+      // Keep the canonical storage dimensions intact for subsequent sampling.
+      const level = desc.view?.baseLevel || 0;
+      return { ...entry, view: this.attachmentView(entry, serial),
+        width: Math.max(1, entry.width >> level), height: Math.max(1, entry.height >> level) };
     } catch (e) {
       this.rtFail = (this.rtFail || 0) + 1;
+      if (!this.depthFailed) {
+        this.depthFailed = true;
+        this.push('[depth-target] serial_u32=' + serial + ' error=' + String(e).slice(0, 160));
+      }
       return null;
     }
   }
@@ -1216,7 +1370,9 @@ export class NvnReplayer {
           /* A pre-pass copy is bound when this texture is also an attachment of
              the current pass (see the snapshot block in render()). */
           const snap = snapKey && snaps ? snaps.get(snapKey) : null;
-          if (snap) {
+          // R16 depth consumers have their own pre-pass depth copy.
+          // A color feedback view is not compatible with a comparison slot.
+          if (snap && bindingSampleType(b.wgslType) !== 'depth') {
             view = snap.view;
           } else {
           const desc = this.textureDesc(bound.handle, bound.serial);
@@ -1226,7 +1382,11 @@ export class NvnReplayer {
           const aliases = desc && attachments.filter((a) => a.desc.guest === desc.guest);
           const lod = aliases?.length ? this.textureMipLimit(device,pipe,pkt,b,desc,cache) : null;
           const layer = aliases?.length ? this.textureLayerLimit(pipe,pkt,b,desc,cache) : null;
-          const t = this.textureFor(device, bound.handle, bound.serial, expected,lod?.count,layer?.count);
+          // Reflected depth reads need the rendered allocation. Ordinary
+          // float reads keep the independent color conversion path.
+          const depth = bindingSampleType(b.wgslType) === 'depth'
+            ? this.sampledDepth(desc, expected) : null;
+          const t = depth || this.textureFor(device, bound.handle, bound.serial, expected,lod?.count,layer?.count);
           const extent = desc && textureExtent({ ...desc, target: desc.view?.target ?? desc.target });
           const actual = t?.viewDimension || extent?.viewDimension;
           if (aliases?.length && this.feedbackDiagnostics.length < 16) {
@@ -1280,7 +1440,7 @@ export class NvnReplayer {
 
   /* ---------- batch ---------- */
 
-  async render(packets, clear) {
+  async render(packets, clear, closed = false) {
     if (this.busy) return;
     const gpu = this.getGpu();
     if (!gpu || !packets.length) return;
@@ -1294,25 +1454,26 @@ export class NvnReplayer {
 
       /* Only render complete guest frames: the newest frame may still be
          recording. Without frame ids (older builds) treat everything as one. */
-      const hasFrames = packets.some((p) => p.frame !== undefined);
+      const hasFrames = !closed && packets.some((p) => p.frame !== undefined);
       const maxFrame = hasFrames ? Math.max(...packets.map((p) => p.frame)) : 0;
       const ready = hasFrames ? packets.filter((p) => p.frame < maxFrame) : packets;
       const newest = hasFrames ? packets.filter((p) => p.frame === maxFrame) : [];
       if (!ready.length) {
-        if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
+        this.prependPending(newest);
         return;
       }
 
       const todo = [];
       const budget = { left: 8 };      /* new pipeline layouts per tick */
+      // The worker has bounded the batch at a frame boundary. Truncating
+      // here would discard the final passes of an oversized frame.
       for (const p of ready) {
         const pipe = await this.pipelineFor(p, budget);
         if (pipe) todo.push({ p, pipe });
         else if (this._lastReason === 'pipelineBudget') deferred.push(p);
-        if (todo.length >= this.maxDraws) break;
       }
       if (!todo.length) {
-        if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
+        this.prependPending(newest);
         return;
       }
 
@@ -1320,6 +1481,7 @@ export class NvnReplayer {
       const enc = device.createCommandEncoder();
       const snapTextures = [];   /* feedback-copy textures, freed after submit */
       let lastTarget = null;
+      let windowStorage = 0;
       const presentModule = this.getModule();
       const explicitPresent = typeof presentModule?._nx_nvn_present_storage_lo === 'function';
 
@@ -1344,6 +1506,9 @@ export class NvnReplayer {
         }
         let frameTarget = null;
         for (const g of groups) {
+          // Encode after prior groups finish writing, before either a
+          // canvas pass or an offscreen pass starts reading the same data.
+          this.prepareDepthCopies(device, enc, g.items);
           if (!g.key) {
             const pass = enc.beginRenderPass({ colorAttachments: [{
               view: gpu.ctx.getCurrentTexture().createView(),
@@ -1478,8 +1643,14 @@ export class NvnReplayer {
                    height: Math.max(1, baseTarget.height >> level) };
           }
           pass.setViewport(0, 0, t0.width, t0.height, 0, 1);
+          const before = this.draws;
           for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0, snaps);
           pass.end();
+          // Report pass participation, not rasterized fragments. A successful
+          // draw may still be clipped, masked out, or completely black.
+          for (const [entry, serial] of seenTex) {
+            this.targetWriters.set(entry.tex, { frame: f, serial, draws: this.draws - before });
+          }
           if(!colors.length)this.depthOnlyPasses++;
           if(colors.length)frameTarget = t0;
         }
@@ -1510,6 +1681,7 @@ export class NvnReplayer {
             if (e && e.view) {
               this.blitToCanvas(device, enc, gpu, e);
               lastTarget = e;
+              windowStorage = g;
             } else if (this.presMiss !== g) {
               this.presMiss = g;
               this.push('[pres] no replayed texture for presented storage ' + g.toString(16));
@@ -1518,7 +1690,7 @@ export class NvnReplayer {
         }
       }
 
-      if (newest.length) this.pending = newest.concat(this.pending).slice(0, this.pendingMax);
+      this.prependPending(newest);
       // Canvas textures expire when control returns to the browser. Submit
       // this frame before any asynchronous readback, which must also observe
       // this frame's writes rather than the previous contents.
@@ -1526,6 +1698,16 @@ export class NvnReplayer {
       for (const t of snapTextures) { try { t.destroy(); } catch (e) {} }
       if (lastTarget && this.frames - (this.lastProbe || 0) >= 120) {
         this.lastProbe = this.frames;
+        // Pair the existing readback with the last pass on this allocation.
+        // Limit output independently of frame rate, with no extra GPU copies.
+        if (windowStorage && (this.windowSamples || 0) < 64) {
+          this.windowSamples = (this.windowSamples || 0) + 1;
+          const writer = this.targetWriters.get(lastTarget.tex);
+          this.push('[window-pass] storage_va=0x' + windowStorage.toString(16) +
+                    ' replay_frame_u32=' + this.frames + ' guest_frame_u32=' +
+                    (writer?.frame ?? 'unknown') + ' serial_u32=' + (writer?.serial || 0) +
+                    ' draws_u32=' + (writer?.draws || 0));
+        }
         await this.probeTarget(device, lastTarget);
       }
       if (this.frames === 1)
@@ -1537,8 +1719,7 @@ export class NvnReplayer {
       if (this.reasons.frameError === 1)
         this.push('nvn-replay: frame error: ' + String((e && e.message) || e).slice(0, 300));
     } finally {
-      if (deferred.length)
-        this.pending = deferred.concat(this.pending).slice(0, this.pendingMax);
+      this.prependPending(deferred);
       this.busy = false;
     }
   }

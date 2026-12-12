@@ -5,6 +5,24 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Complete draw packets and preserve depth-array data
+
+**Date** 2026-12-12
+
+**Completed** The worker retains every nonzero stage/slot pair from all 96 texture entries. It checks the next frame boundary before cutting the queue, keeping the open tail and counting evictions separately. A 700-packet frame followed by a single new packet previously replayed zero draws for three ticks. The corrected queue drains it once. A WebGPU regression reads green from the explicit window after draw 513 uses the ninth binding, with zero fallback textures.
+
+**Live failures and fixes** The initial strict run stopped at 137.701 s after encountering 4,023 packets with more than eight bindings and five oversized batches, including 1,615 packets in one frame. Newly visible bindings exposed an R16Float/Depth type mismatch. The first correction recovered the 720×720×3 D16 attachment. The next run isolated a different 360×360×3 R16_UNORM source at 137.553 s. Comparison consumers now receive a D16 copy of each R16 color plane encoded before the pass. Its precision is limited by the existing R16Float color representation. Both three-layer fixtures read [128,64,191,255].
+
+**Uniform ABI** Reflected user indices 4–13 were outside both the C and JS limits. A 960-byte extension carries ten additional ranges per stage after the original 2,224-byte prefix. Shorter packets retain their legacy offsets. The native red test failed at stage 1 slot 4. ASan/UBSan now passes with single and multi-bind calls, slot 13, rejected slot 14, inline versions and ring wrap, including in an isolated index export. O1 relink and 51 browser gates passed.
+
+**Evidence** `/tmp/nxweb-20261212-{packet-red,queue-red,replay-pixel-gates,depth-array-red,r16-red,r16-green,ub-check,ub-index,ub-build,depth-ub-gates}.log`. See `/tmp/nxweb-20261212-c3-default-replay-packets.log` lines 97221–97222 and 126258, and `/tmp/nxweb-20261212-c3-default-depth-sampling.log` lines 127182–127215.
+
+**Combined acceptance** The 241.945 s strict exp=0 run reached stage 12/task 6. It replayed 416,504 draws with zero GPU errors, unbound user uniforms, uniform upload failures or JS queue evictions. It recorded 420,473 extended uniform packets, 369,087 packets with over eight textures, 546 oversized batches, 1,632 depth attachment reads and 1,633 R16 conversions. The JS queue ended with one packet. This does not count native ring overwrites. See `/tmp/nxweb-20261212-c3-default-depth-ub.{log,json,png,progress.jsonl}`, lines 89580, 96047–96048, 124174 and 124196.
+
+**Open** 3,808 texture defaults, 1,255 noProgram events, 2,868 pipeline budget deferrals and 1,595 fmt2a render target failures remain. The window participated in a one-draw pass but read back black at frame 5044 (lines 174886 and 174911). Trace the input images of that final pass. Title and playable acceptance remain open.
+
+---
+
 ## Runtime — Preserve guest virtual core affinity
 
 **Date** 2026-12-12

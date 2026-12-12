@@ -8,6 +8,9 @@ static int fixture_fprintf(FILE *stream,const char *format,...);
 #define fprintf fixture_fprintf
 #include NXWEB_NVN_SOURCE
 #undef fprintf
+// Native fixtures omit main_wasm.c, which owns these optional watch cells.
+uint64_t nx_w_narr;
+int nx_w_narrn;
 static unsigned log_callbacks;
 static int fixture_fprintf(FILE *stream,const char *format,...) {
   if (strstr(format,"[draw-input]")) {
@@ -30,10 +33,30 @@ int main(void) {
   uint32_t descriptor[24]={0};descriptor[5]=2;descriptor[9]=2;descriptor[15]=1;
   s->rtsnap[0]=snap_intern_words(descriptor);
   s->ub_addr[1][0]=0x10000;s->ub_size[1][0]=65536;
+  // Exercise the single-bind entry point on the first appended slot.
+  // Keep the same guest address as slot 0 to test independent references.
+  Ctx bind={0};bind.x[0]=0x3000;bind.x[1]=1;bind.x[2]=4;
+  bind.x[3]=0x10000;bind.x[4]=65536;
+  assert(nx_nvn_call(&bind,proc_addr(proc_find("nvnCommandBufferBindUniformBuffer"))));
+  // The final stage's last legal slot must survive a multi-bind. The
+  // following out-of-range record must not overwrite any adjacent field.
+  nx_pst64(0x40000,0x10000+240);nx_pst64(0x40008,4);
+  bind.x[0]=0x3000;bind.x[1]=5;bind.x[2]=13;bind.x[3]=2;bind.x[4]=0x40000;
+  assert(nx_nvn_call(&bind,proc_addr(proc_find("nvnCommandBufferBindUniformBuffers"))));
   nx_pst32(0x20000,0x3e800000);update(240,4);
   NvnUbImage *first=s->inline_uniforms->image;
   nvn_capture_draw(s,0,4,0,3,1,0,0);
   assert(log_callbacks==1);
+  // Snapshot reads use the same sequence and retain the selected subrange.
+  // No access beyond slot 13 should be accepted by the read API.
+  // The original prefix must remain compatible with an older worker.
+  // Check both the packet layout and the versioned data reader.
+  assert(g_draws[0].ub_addr[1][0]==0x10000);
+  assert(g_draws[0].extra_ub[1][0].address==0x10000);
+  assert(g_draws[0].extra_ub[5][9].size==4);
+  assert(nx_nvn_draw_uniform_read(1,1,4)==65536);
+  assert(nx_nvn_draw_uniform_read(1,5,13)==4);
+  assert(nx_nvn_draw_uniform_read(1,5,14)==0);
   s->rtsnap[0]=0;
   nx_pst32(0x20000,0x3f000000);update(240,4);
   NvnUbImage *second=s->inline_uniforms->image;
@@ -61,6 +84,10 @@ int main(void) {
   for(unsigned i=0;i<NVN_DRAW_SLOTS;i++)nvn_capture_draw(s,0,4,0,3,1,0,0);
   assert(nx_nvn_draw_uniform_read(1,1,0)==0);
   assert(nx_nvn_draw_uniform_read(g_draw_seq,1,0)==16);
+  // The command buffer was recreated with slot zero only. Ring reuse
+  // must clear both the previous extended address and its snapshot.
+  assert(g_draws[0].extra_ub[1][0].address==0);
+  assert(nx_nvn_draw_uniform_read(g_draw_seq,1,4)==0);
   assert(g_inline_failures==0);
   cb_forget(0x3000);
   puts("{\"versions\":2,\"sharedPages\":true,\"subrange\":true,\"wrap\":true,\"logging\":true}");nx_mem_free();
