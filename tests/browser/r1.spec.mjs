@@ -22,6 +22,13 @@ test('R1: RomFS index + synchronous HTTP Range bridge', async ({ page }) => {
   }
   fs.closeSync(fd);
 
+  // Delay nested-worker startup while the index endpoint remains fast.
+  // The parent must yield for readiness, rather than block child startup.
+  // This checks the actual Range bridge and all three existing file hashes.
+  await page.route('**/runtime/web/fs-worker.js', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await route.continue();
+  });
   await page.goto('/runtime/web/test-romfs.html');
   await page.waitForFunction(() => window.__romfsDone === true, null, { timeout: 60_000 });
   const r = await page.evaluate(() => window.__romfs);

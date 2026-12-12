@@ -22,3 +22,8 @@ self.onmessage = async (e) => {
     self.postMessage({ error: String(err) });
   }
 };
+
+// Nested workers may need their parent's event loop to finish startup.
+// Signal readiness only after the request handler is installed.
+// The parent must await this before entering its blocking Atomics.wait.
+self.postMessage({ type: 'ready' });

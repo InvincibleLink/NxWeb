@@ -3,6 +3,20 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-12（R1 子 worker 启动握手）
+
+- [x] **重复失败定位**：槽位追踪构建后的门禁中，R1 首轮及单独复核均在 `readBlocking` 的 30 s `Atomics.wait` 超时，其他 43 项通过；此前“服务器偶发抖动”的定性不足。R1 父 worker 创建子 worker 后未等待其脚本就绪，可能先阻塞父事件循环，使嵌套 worker 无法完成启动。
+- [x] **修复与针对验证**：fs-worker 安装请求处理器后发出 ready；父 worker 在首次阻塞读之前 await 握手，并为启动失败/超时给出明确错误。R1 回归人为延迟子脚本 250 ms，连续两轮通过（2.3 s），3 个 RomFS 文件大小及 SHA-256 均匹配。未增加读超时，也未改生产 guest 的 XHR 路径。证据 `/tmp/nxweb-20261212-provenance-{gates,r1-retry}.log`、`/tmp/nxweb-20261212-r1-ready.log`。
+- [x] **整套回归**：44 项非诊断门禁通过（13.1 s），`/tmp/nxweb-20261212-provenance-ready-gates.log`。
+
+## 继续执行 — 2026-12-12（A17 按物理槽位保留写入历史）
+
+- [x] **取证机制替换**：新增默认关闭的 `traceWrites=1` 只读诊断。按可配置物理范围（最多 64 KiB）的每个 8 字节槽保留最近 4 次写入，故障时输出 `[write-last]`，正常 publisher 不再消耗目标槽的历史。记录 guest VA、物理槽、PC/LR、线程、宽度和合并后的槽值。
+- [x] **覆盖与边界**：普通写入记录执行前意图；成功独占存储及宿主 memcpy/memset、文件读、NVN uniform update、MapMemory 记录写后采样。别名使用物理键，批量写只采样与目标范围相交的字节，不依赖旧全局扫描预算。序号只表示元数据观察顺序，不宣称线程间实际完成顺序；每槽最多 4 条、每次故障最多 8 槽。
+- [x] **最小回归**：实际 store/exclusive helpers 覆盖 10000 次邻槽发布、单字节修改、别名半字写、跨页 SIMD、CAS 成败和宿主 span；ASan/UBSan 通过。TLS 生命周期与 guest TLS 页隔离回归同时通过。证据 `/tmp/nxweb-20261212-provenance-native.log`。
+- [x] **构建**：O1 全量 136/136 编译、链接通过；lifter `e42f1642be7f9b35` / compiler `ce966e06b23cc1d8`，`/tmp/nxweb-20261212-provenance-build.log`。不修改已有生成 C，不改变实验推进开关。
+- [~] **实测**：44 项门禁通过，正在串行跑 `exp=0&traceWrites=1` 的 300 s 轮次；证据前缀 `/tmp/nxweb-20261212-c3-default-write-history`。读取坏槽最后写者后回到对应静态路径。
+
 ## 继续执行 — 2026-12-12（A17 写监视覆盖修正）
 
 - [x] **当前进度复核**：HEAD `4083430`；本轮接手时已有 10 个已跟踪文件的未提交改动，保留。最近留存默认运行证据 `/tmp/nxweb-20261207-c3-default-consumer-watch.log:161408–161415` 显示自然 stage 12，`desc=0xb6686a88/base=0x9fae2ec0/count=4`，坏记录 `0x9fae2ed8`，故障 PC `0x24eef84`；标题/可玩场景仍未验收。

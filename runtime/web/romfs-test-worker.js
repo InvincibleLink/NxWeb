@@ -10,6 +10,20 @@ const control = new Int32Array(controlSab, 0, 4);
 const data = new Uint8Array(controlSab, 16);
 const fsWorker = new Worker('/runtime/web/fs-worker.js');
 
+// Creating a nested worker does not guarantee that its code is running.
+// Await its handshake while the parent can still process startup messages.
+// Starting Atomics.wait earlier can prevent the child from becoming ready.
+const fsReady = new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('RomFS worker readiness timed out')), 30_000);
+  fsWorker.addEventListener('message', (event) => {
+    if (event.data?.type === 'ready') { clearTimeout(timer); resolve(); }
+  });
+  // A failed child must reject startup, rather than strand the blocking reader.
+  fsWorker.addEventListener('error', (event) => {
+    clearTimeout(timer); reject(new Error(event.message || 'RomFS worker startup failed'));
+  }, { once: true });
+});
+
 function readBlocking(offset, size) {
   if (size > MAX_READ) throw new Error(`read ${size} exceeds bridge buffer`);
   Atomics.store(control, 0, 0);
@@ -29,6 +43,8 @@ async function sha256(bytes) {
 }
 
 async function main() {
+  // Yield until the child is able to service the first synchronous read.
+  await fsReady;
   const index = await (await fetch(INDEX_URL)).json();
   const byPath = new Map(index.files.map((f) => [f.path, f]));
   const targets = ['System/Version.txt', 'System/RegionLangMask.txt', 'System/font/nvn_font/nvn_font.ntx'];

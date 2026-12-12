@@ -5,6 +5,15 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## R1 — Await nested Range worker readiness before blocking
+
+**Date:** 2026-12-12
+**Completed:** Two consecutive R1 runs timed out in the parent's first blocking read while the other 43 browser gates passed. The Range child now sends ready after installing its handler; the parent awaits that handshake before `Atomics.wait`, with explicit startup failure/timeout handling. The regression delays child-script startup by 250 ms and passes twice (2.3 s), retaining the three real file size/hash checks. The complete 44-test non-diagnostic suite then passes (13.1 s). No read timeout was increased; the game worker's production XHR path is unchanged.
+**Not completed:** The A17 bad-record fault remains under investigation. An independently opt-in physical-cell history recorder has built and passed native sanitizer tests; its full diagnostic run is in progress.
+**Evidence:** `/tmp/nxweb-20261212-provenance-gates.log`, `/tmp/nxweb-20261212-provenance-r1-retry.log`, `/tmp/nxweb-20261212-r1-ready.log`, `/tmp/nxweb-20261212-provenance-ready-gates.log`.
+
+---
+
 ## Runtime — Reset host SDK TLS on guest-page reuse
 
 **Date:** 2026-12-12
