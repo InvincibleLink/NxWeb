@@ -394,7 +394,9 @@ export class NvnReplayer {
     const v = (desc && desc.view) || {};
     const level = v.baseLevel || 0, layer = v.minLayer || 0;
     const volume = entry.tex.dimension === '3d';
-    const key = level + ':' + (volume ? 0 : layer);
+    // Even a 3D slice needs an independent first-use key. WebGPU takes
+    // depthSlice on the pass, but we keep one cached view per slice here.
+    const key = level + ':' + layer;
     if (!entry.attachments) entry.attachments = new Map();
     let view = entry.attachments.get(key);
     if (!view) {
@@ -1494,7 +1496,10 @@ export class NvnReplayer {
       }
       for (const f of [...byFrame.keys()].sort((a, b) => a - b)) {
         const items = byFrame.get(f);
-        const touched = new Set();     /* first pass per target this frame clears */
+        // Canonical attachment views identify allocation + mip + layer.
+        // Descriptor serials can change while a pass continues the same
+        // image. Only the first use of each subresource gets an implicit clear.
+        const touched = new Map();
         const groups = [];
         const keyOf = p => ((p.rtsnap||[]).some(x=>x)||p.depthsnap
           ? (p.rtsnap||[]).join(',')+'|'+(p.depthsnap||0) : '');
@@ -1548,12 +1553,20 @@ export class NvnReplayer {
               continue;
             }
             seenTex.set(t, serial);
-            const k = 'c' + serial;
-            const first = !touched.has(k);
-            touched.add(k);
-            const att = { view: t.msaa ? t.msaaView : this.attachmentView(t, serial),
-                          storeOp: t.msaa ? 'discard' : 'store',
-                          loadOp: first ? 'clear' : 'load',
+            const view = t.msaa ? t.msaaView : this.attachmentView(t, serial);
+            const previous = touched.get(view);
+            if (previous && previous !== serial) {
+              // Keep an observable count of descriptor changes that used to
+              // discard the previous pass. Limit output on repeated frames.
+              this.aliasLoads = (this.aliasLoads || 0) + 1;
+              if (this.aliasLoads <= 8)
+                this.push('[attachment-load] from_u32=' + previous + ' to_u32=' + serial +
+                          ' guest_frame_u32=' + f + ' format=' + t.format);
+            }
+            // A later MSAA pass may reload the multisampled attachment.
+            // Resolving to the single-sample view alone does not preserve it.
+            const att = { view, storeOp: 'store',
+                          loadOp: previous ? 'load' : 'clear',
                           clearValue: { r: clear[0], g: clear[1], b: clear[2], a: 1 } };
             if (t.msaa) att.resolveTarget = this.attachmentView(t, serial);
             if (t.tex.dimension === '3d') {
@@ -1624,9 +1637,8 @@ export class NvnReplayer {
           if (ds) {
             dt = this.depthTexture(device, ds, this.sampleCountFor(g.items[0].p));
             if (!dt) { this.skip('renderTarget'); continue; }
-            const dk = 'd' + ds;
-            const first = !touched.has(dk);
-            touched.add(dk);
+            // As with color, aliasing depth views preserve earlier writes.
+            const first = !touched.has(dt.view);
             depth = { view: dt.view, depthStoreOp: 'store',
                       depthLoadOp: first ? 'clear' : 'load', depthClearValue: 1.0 };
           }
@@ -1646,6 +1658,12 @@ export class NvnReplayer {
           const before = this.draws;
           for (const item of g.items) this.drawPacket(pass, item, device, cache, gpu, t0, snaps);
           pass.end();
+          // Only completed passes initialize their attachments. A failed
+          // MRT or depth setup must not turn the next clear into a load.
+          if (dt) touched.set(dt.view, ds);
+          for (const [slot, att] of colors.entries()) {
+            if (att) touched.set(att.view, slots[slot]);
+          }
           // Report pass participation, not rasterized fragments. A successful
           // draw may still be clipped, masked out, or completely black.
           for (const [entry, serial] of seenTex) {

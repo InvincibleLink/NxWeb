@@ -5,6 +5,22 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Retain color when the descriptor changes on the same subresource
+
+**Date** 2026-12-12
+
+**Observed** A bounded post-submit trace links the window to RGB10A2 storage `0x9d36ae00` and its main input RG11B10 storage `0x967eb200`. Three complete samples found all three images black. A separate trace inserted copies directly after individual passes in the same encoder. On each of guest frames 16165, 16167, 16169 and 16171, serial 1064 left 70,428 nonzero RGB pixels. Serial 1246 then used a clear load operation on the same allocation and left zero. Subsequent passes reloaded the black image. This narrows the loss to the transition between passes. Neither trace changes guest progression.
+
+**Completed** Track first use by the cached attachment view for each allocation, mip and layer or volume slice. Record initialization only after a pass ends. Preserve multisample contents for later loads. An isolated WebGPU regression initially lost a red pixel when the same layer returned through another serial. It now retains red while the other layer and mip each clear blue. The 52-test non-diagnostic suite passes in 12.1 s.
+
+**Live verification** Default strict run (211.998 s) reached stage 12/task 6 with 302,162 draws, 4,064 blits, zero GPU errors, unbound uniforms or queue drops. The aliases now load. The 1920×1080 window still reads black. A separate 185 s instrumented run recorded 213,981 draws with zero GPU errors. All 24 immediate pass samples on frames 15826, 15828, 15830 and 15832 were zero, including the draw by 0xa538aef0. These are different frames and the change also preserves depth. The original nonzero result cannot be assumed to persist.
+
+**Open** The replay still infers first use and lacks full explicit clear handling. Next, test the fixed less/write depth policy against recorded NVN bindings. No title acceptance yet.
+
+**Evidence** `/tmp/nxweb-20261212-c3-default-attachment.log` lines 124144, 124716–124719 and 157402–157464, `/tmp/nxweb-20261212-attachment-passes.log` lines 130830–131077. `/tmp/nxweb-20261212-window-chain.log` lines 134998–135005, 148170–148174 and 159598–159602. See `/tmp/nxweb-20261212-scene-passes.log` lines 131179–131379 and `/tmp/nxweb-20261212-attachment-{red,green,gates}.log`.
+
+---
+
 ## C3 — Complete draw packets and preserve depth-array data
 
 **Date** 2026-12-12
