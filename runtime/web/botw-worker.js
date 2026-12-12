@@ -871,6 +871,10 @@ try {
   if (new URLSearchParams(location.search).get('traceWrites') === '1') {
     const rc = m._nx_write_trace_config(0x9fae0000, 0x10000);
     if (rc !== 0) push('write provenance: configuration failed ' + rc);
+    // In this producer frame +0x3c is the saved workspace index (w4).
+    // Other PCs retain a raw stack observation, without assigning it meaning.
+    const stackRc = m._nx_write_trace_stack_offset(0x3c);
+    if (stackRc !== 0) push('write provenance: stack configuration failed ' + stackRc);
   }
   setupGpu();
   loadShaderManifest();

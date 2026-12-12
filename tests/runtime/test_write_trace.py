@@ -38,6 +38,8 @@ class WriteTraceTests(unittest.TestCase):
             # Checking the failed CAS PC prevents reporting a writer that lost.
             self.assertIn('snapshot_u64=0x1234567801', result.stderr)
             self.assertIn('va=0xf0000002', result.stderr)
+            # Spill bytes must describe the writer frame captured at the hook.
+            self.assertIn('sp_va=0x9000 stack_off_u32=0x3c stack_word_u32=0x7', result.stderr)
             self.assertIn('snapshot_u64=0xaaaa', result.stderr)
             self.assertIn('snapshot_u64=0xbbbb', result.stderr)
             self.assertIn('kind_u32=1 pc_va=0x1150', result.stderr)

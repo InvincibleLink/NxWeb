@@ -19,8 +19,8 @@ int g_jw_n;
    post-write observation for host/atomic spans. Kind distinguishes the two.
    The original VA is retained even when an alias selects this physical cell. */
 struct NxWriteEvent {
-  uint64_t seq, pc, lr, va, snapshot;
-  uint32_t size, tid, kind;
+  uint64_t seq, pc, lr, va, snapshot, sp;
+  uint32_t size, tid, kind, stack_word;
 };
 /* A dense ring avoids allocation and hash eviction on the write path.
    Its lock protects metadata only; it does not synchronize guest accesses.
@@ -34,6 +34,16 @@ static struct NxWriteCell nx_write_cells[NX_WRITE_TRACE_BYTES / 8];
 /* Gaps in one cell's sequence are normal: numbering is shared by all cells. */
 static uint64_t nx_write_base, nx_write_end, nx_write_seq;
 volatile unsigned nx_write_trace_enabled;
+/* An optional spill offset is diagnostic configuration, not an ABI claim.
+   Sample only identity-mapped stack bytes; unsupported addresses stay unknown. */
+static uint32_t nx_write_stack_offset = UINT32_MAX;
+int nx_write_trace_stack_offset(uint32_t offset) {
+  if ((offset & 3u) || offset > 0xffcu) return -1;
+  nx_write_stack_offset = offset;
+  fprintf(stderr, "[write-trace] stack_offset_u32=%#x\n", offset);
+  return 0;
+}
+
 
 /* Require complete aligned cells so snapshots never read outside the range.
    The configured address is physical: virtual aliases are resolved on access.
@@ -52,6 +62,7 @@ int nx_write_trace_config(uint32_t physical_base, uint32_t bytes) {
   memset(nx_write_cells, 0, sizeof nx_write_cells);
   nx_write_base = physical_base; nx_write_end = (uint64_t)physical_base + bytes;
   nx_write_seq = 0;
+  nx_write_stack_offset = UINT32_MAX;
   nx_write_trace_enabled = 1;
   fprintf(stderr, "[write-trace] armed base_phys=%#x bytes_u32=%u history_u32=%u\n",
           physical_base, bytes, NX_WRITE_TRACE_HISTORY);
@@ -65,6 +76,16 @@ int nx_write_trace_config(uint32_t physical_base, uint32_t bytes) {
 static void nx_write_trace_append(Ctx *c, uint64_t va, uint64_t cell,
                                   uint64_t snapshot, unsigned size, unsigned kind) {
   struct NxWriteCell *slot = &nx_write_cells[(cell - nx_write_base) / 8];
+  /* The selected stack word is captured at the write, not read after the
+     frame has returned. Bounds checks keep diagnostics from raising a fault. */
+  uint32_t stack_word = UINT32_MAX;
+  uint64_t sp = c->sp;
+  if (nx_write_stack_offset != UINT32_MAX && sp >= NX_NULL_PAGE &&
+      sp < nx_mem_size && nx_mem_size - sp >= 4 &&
+      nx_write_stack_offset <= nx_mem_size - sp - 4 &&
+      sp + nx_write_stack_offset < NX_ALIAS_BASE)
+    memcpy(&stack_word, nx_mem + sp + nx_write_stack_offset, 4);
+
   /* Only metadata is locked. Never hold this lock across guest execution,
      address translation, or logging; another guest can still write memory. */
   while (__atomic_test_and_set(&slot->lock, __ATOMIC_ACQUIRE)) {}
@@ -72,7 +93,7 @@ static void nx_write_trace_append(Ctx *c, uint64_t va, uint64_t cell,
   *event = (struct NxWriteEvent){
     .seq = __atomic_add_fetch(&nx_write_seq, 1, __ATOMIC_RELAXED),
     .pc = c->pc, .lr = c->x[30], .va = va, .snapshot = snapshot,
-    .size = size, .tid = nx_host_tid(), .kind = kind,
+    .size = size, .tid = nx_host_tid(), .kind = kind, .sp = sp, .stack_word = stack_word,
   };
   __atomic_clear(&slot->lock, __ATOMIC_RELEASE);
 }
@@ -159,10 +180,11 @@ void nx_write_trace_dump(uint64_t va, size_t bytes) {
     if (!n) fprintf(stderr, "[write-last] cell_phys=%#llx events_u32=0\n", (unsigned long long)cell);
     for (unsigned i = 0; i < n; i++) {
       struct NxWriteEvent *e = &events[(next - n + i) % NX_WRITE_TRACE_HISTORY];
-      fprintf(stderr, "[write-last] cell_phys=%#llx seq_u64=%llu va=%#llx size_u32=%u snapshot_u64=%#llx kind_u32=%u pc_va=%#llx lr_va=%#llx tid_u32=%u\n",
+      fprintf(stderr, "[write-last] cell_phys=%#llx seq_u64=%llu va=%#llx size_u32=%u snapshot_u64=%#llx kind_u32=%u pc_va=%#llx lr_va=%#llx tid_u32=%u sp_va=%#llx stack_off_u32=%#x stack_word_u32=%#x\n",
               (unsigned long long)cell, (unsigned long long)e->seq,
               (unsigned long long)e->va, e->size, (unsigned long long)e->snapshot, e->kind,
-              (unsigned long long)e->pc, (unsigned long long)e->lr, e->tid);
+              (unsigned long long)e->pc, (unsigned long long)e->lr, e->tid,
+              (unsigned long long)e->sp, nx_write_stack_offset, e->stack_word);
     }
   }
 }

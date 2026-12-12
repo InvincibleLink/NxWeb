@@ -168,3 +168,15 @@ The [libnx SVC memory types](https://github.com/switchbrew/libnx/blob/master/nx/
 NVN vertex format 0x69 follows the pinned nxnative engine's `nvn_mtl.m::vfmt` mapping to signed normalized 10:10:10:2. The local WebGPU representation keeps the original stream prefix and appends decoded float fields; no native backend code is copied. Synthetic GPU fixtures verify signed endpoints, half-UV preservation, sparse source slots, indexed ranges and conversion-cache identity.
 
 [Vulkan interface matching](https://docs.vulkan.org/spec/latest/chapters/interfaces.html#interfaces-matching) excludes interpolation decorations from ordinary matching, while [WGSL interpolation](https://www.w3.org/TR/WGSL/#interpolation) requires compatible vertex/fragment interpolation properties. Local linking follows the actual fragment input for a recognized matching location/type and changes only vertex-output attributes, preserving fragment code and shader operations. Unknown/mismatched interfaces remain explicit validation failures.
+
+## BOTW thread core-affinity semantics (2026-12-12)
+
+- `runtime/src/thread_core.{c,h}` reimplements core-id/mask validation from
+  the local MIT MacNativeGames `shared/runtime/threads.c` BOTW path, inspected
+  at commit `b621c144156495949e5ecee8c26809073e345746` (file SHA-256 `c6f9b92e0e8573ff9c1af2453eaf27e8b3e8d7c7f0992374c2aa6ffc1c7d39d8`).
+- Preserve CreateThread's w5 core, the process-default core 0 and allowed mask 7,
+  and distinct -1/-2/-3 SetThreadCoreMask semantics. Error results are
+  InvalidCoreId `0xe201`, InvalidCombination `0xe801`, and InvalidHandle `0xe401`.
+- No Darwin thread or virtual-core scheduling implementation is copied. This
+  change models per-thread affinity and a stable allowed current core; execution
+  serialization between guest threads sharing a core remains a separate concern.

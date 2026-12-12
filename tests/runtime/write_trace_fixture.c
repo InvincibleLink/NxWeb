@@ -6,6 +6,9 @@
 uint64_t nx_w_narr;
 int nx_w_narrn;
 unsigned long nx_excl_null_n;
+/* The optional JS diagnostic export is also exercised by this native fixture. */
+extern int nx_write_trace_stack_offset(uint32_t offset);
+
 
 /* Use a small identity arena; configured pages and their aliases are local.
    Synthetic pointer values are test data, independent of game assets. */
@@ -18,6 +21,11 @@ int main(void) {
   assert(nx_write_trace_config(0x5001, 4096) == -1);
   assert(!nx_write_trace_enabled);
   assert(nx_write_trace_config(0x5000, 8192) == 0);
+  /* Spill context must be copied before the writer's stack is reused. */
+  c.sp = 0x9000;
+  nx_pst32(c.sp + 0x3c, 7);
+  assert(nx_write_trace_stack_offset(0x3d) == -1);
+  assert(nx_write_trace_stack_offset(0x3c) == 0);
 
   /* Busy publishing cannot evict a different cell's history. A byte write
      must retain the high bytes of the pointer it modifies. */

@@ -5,6 +5,20 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Preserve guest virtual core affinity
+
+**Date** 2026-12-12
+
+**Evidence before the change** The optional physical write history now captures a bounded stack word at the time of each store. At record `0x9fae3088`, tid 7 published a pointer and tid 6 overwrote its low byte. These two publishers and tid 1 used separate stacks but saved workspace index zero at SP+0x3c. The run faulted after 152.275 s. See `/tmp/nxweb-20261212-c3-default-workspace-index.log` lines 123249–123266.
+
+**Completed** CreateThread retains w5. GetThreadCoreMask, SetThreadCoreMask and GetCurrentProcessorNumber use per-thread virtual affinity with a shared process mask of 7. The optional stack sample is disabled by default. Isolated staged sanitizer tests pass, as do the O1 runtime relink and all 44 browser gates. See `/tmp/nxweb-20261212-core-{index,native,build,gates}.log`.
+
+**Live verification** Both exp=0 runs naturally reached stage 12/task 6 with no bad slot, unlifted target, GPU error or uniform upload failure. With write history enabled, 303.016 s yielded 371,003 replay draws. With it disabled, 302.935 s yielded 384,018 draws. The two workers select cores 1 and 2 in both runs. No fault dump was generated to directly compare post-fix workspace indices. See `/tmp/nxweb-20261212-c3-default-core-{affinity,recheck}.{json,log,png}`, recheck lines 2526, 2543 and 216505. The abandoned core-default launch had no samples and is excluded.
+
+**Open** Host threads sharing one virtual core are not serialized. Window readbacks and screenshots remain black. Investigate packet completeness and window producers before title acceptance.
+
+---
+
 ## Runtime — Physical-cell provenance identifies the corrupting byte store
 
 **Date:** 2026-12-12

@@ -4,6 +4,7 @@
 #include "ipc.h"
 #include "romfs.h"
 #include "guest_layout.h"
+#include "thread_core.h"
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
@@ -74,6 +75,8 @@ typedef struct {
   uint32_t gen;
   pthread_t pt;
   uint64_t entry, arg, sp;
+  /* Kernel affinity belongs to the thread, not to the host pthread's CPU. */
+  NxCoreState core;
   /* TEMP DEBUG: current blocking wait of this guest thread (see svc_wait_key). */
   volatile uint32_t htid;
   volatile int waiting;
@@ -100,6 +103,54 @@ static int gt_lookup(uint32_t h) {
   uint32_t gen = (h >> GT_GEN_SHIFT) & GT_GEN_MASK;
   if (i >= MAX_GT || !gthreads[i].used || gthreads[i].gen != gen) return -1;
   return (int)i;
+}
+/* Core state is shared with parent-driven SetThreadCoreMask calls.
+   Handle one denotes the SDK boot thread; pseudo-current is resolved via Ctx. */
+#define NX_CORE_CURRENT_HANDLE 0xFFFF8000u
+#define NX_CORE_BAD_HANDLE 0xE401u
+static pthread_mutex_t g_core_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Boot has no recyclable worker slot and starts pinned to process core zero.
+   This is virtual affinity; browser/host CPU placement remains unrelated. */
+static NxCoreState g_boot_core = {.ideal = 0, .current = 0, .mask = 1};
+static NxCoreState *thread_core_locked(Ctx *c, uint32_t handle) {
+  /* The SDK boot handle is distinct from generation-tagged worker handles.
+     Resolve it before consulting the recyclable worker table. */
+  if (handle == 1) return &g_boot_core;
+  if (handle == NX_CORE_CURRENT_HANDLE) {
+    if (c == &g) return &g_boot_core;
+    GuestThread *t = gt_ctx(c);
+    return t ? &t->core : NULL;
+  }
+  /* Retain generation validation so a stale handle cannot change the core
+     of a new worker that reused the old thread-table reservation. */
+  int i = gt_lookup(handle);
+  return i >= 0 ? &gthreads[i].core : NULL;
+}
+/* Build output registers from a single snapshot while affinity is locked.
+   On a bad handle, leave the caller's output storage untouched. */
+static uint32_t thread_core_get(Ctx *c, uint32_t handle, NxCoreState *out) {
+  pthread_mutex_lock(&g_core_lock);
+  NxCoreState *state = thread_core_locked(c, handle);
+  if (state) *out = *state;
+  pthread_mutex_unlock(&g_core_lock);
+  return state ? 0 : NX_CORE_BAD_HANDLE;
+}
+/* Parent threads can retarget a worker, so policy validation and assignment
+   share one lock. The policy preserves all fields when a request is invalid. */
+static uint32_t thread_core_set(Ctx *c, uint32_t handle, int32_t ideal, uint64_t mask) {
+  NxCoreState next = {0};
+  pthread_mutex_lock(&g_core_lock);
+  NxCoreState *state = thread_core_locked(c, handle);
+  uint32_t result = state ? nx_core_set(state, ideal, mask) : NX_CORE_BAD_HANDLE;
+  if (state) next = *state;
+  pthread_mutex_unlock(&g_core_lock);
+  /* Mask updates are infrequent; keep a bounded record of real requests.
+     Log after unlocking so diagnostics cannot hold up affinity readers. */
+  static unsigned reported;
+  if (__atomic_fetch_add(&reported, 1, __ATOMIC_RELAXED) < 64)
+    fprintf(stderr, "[core] set handle=%#x requested_i32=%d mask_u64=%#llx current_i32=%d result=%#x tid=%u\n",
+            handle, ideal, (unsigned long long)mask, next.current, result, nx_host_tid());
+  return result;
 }
 /* Boot runs on its own host thread; the dispatch code identifies it so
    diagnostics can distinguish the main guest thread from workers. */
@@ -179,7 +230,7 @@ static void *guest_thread_main(void *p) {
   return NULL;
 }
 
-static int thread_create(uint64_t entry, uint64_t arg, uint64_t sp) {
+static int thread_create(uint64_t entry, uint64_t arg, uint64_t sp, const NxCoreState *core) {
   sp &= ~0xFull;  /* Horizon aligns the initial SP down from the supplied stack top */
   { /* TEMP DEBUG: guest thread table occupancy (leaks exhaust MAX_GT). */
     static unsigned tc, tf;
@@ -213,6 +264,16 @@ static int thread_create(uint64_t entry, uint64_t arg, uint64_t sp) {
       gthreads[i].gen = (gthreads[i].gen + 1) & GT_GEN_MASK;
       if (!gthreads[i].gen) gthreads[i].gen = 1;
       gthreads[i].entry = entry; gthreads[i].arg = arg; gthreads[i].sp = sp;
+      /* Preserve the requested virtual core before the worker can start.
+         Recycled reservations must not retain the previous owner's affinity.
+         StartThread follows only after this handle is returned to the SDK. */
+      pthread_mutex_lock(&g_core_lock);
+      gthreads[i].core = *core;
+      pthread_mutex_unlock(&g_core_lock);
+      static unsigned core_created;
+      if (__atomic_fetch_add(&core_created, 1, __ATOMIC_RELAXED) < 40)
+        fprintf(stderr, "[core] create slot_u32=%u ideal_i32=%d mask_u64=%#llx tid=%u\n",
+                (unsigned)i, core->ideal, (unsigned long long)core->mask, nx_host_tid());
       return (int)(GT_HANDLE_TAG | (gthreads[i].gen << GT_GEN_SHIFT) | (uint32_t)i);
     }
   }
@@ -1111,7 +1172,12 @@ void nx_svc(Ctx *c, uint32_t imm) {
           fputc('\n', stderr);
         }
       }
-      int h = thread_create(x1, x2, x3);
+      /* SVC 0x08 receives its ideal core in w5, not in the stack argument.
+         Reject invalid ids before consuming a thread/TLS reservation. */
+      NxCoreState core;
+      uint32_t result = nx_core_init(&core, (int32_t)c->x[5]);
+      if (result) { c->x[0] = result; c->x[1] = 0; break; }
+      int h = thread_create(x1, x2, x3, &core);
       c->x[0] = h ? 0 : NX_RESULT_OUT_OF_RESOURCE; c->x[1] = (uint64_t)h; break;
     }
     case 0x09: { /* StartThread(handle) */
@@ -1134,8 +1200,24 @@ void nx_svc(Ctx *c, uint32_t imm) {
       c->x[0] = 0; break;
     }
     case 0x0c: c->x[0] = 0; c->x[1] = 44; break;
-    case 0x0e: c->x[0] = 0; c->x[1] = 0; c->x[2] = 15; break;
-    case 0x10: c->x[0] = 0; break;
+    case 0x0e: { /* GetThreadCoreMask(out ideal, out mask, handle) */
+      /* The input handle is x2; x1/x2 become the returned ideal and mask.
+         Keep zeroed outputs on failure and propagate the real Result in x0. */
+      NxCoreState core = {0};
+      uint32_t result = thread_core_get(c, (uint32_t)x2, &core);
+      c->x[0] = result; c->x[1] = (uint32_t)core.ideal; c->x[2] = core.mask;
+      break;
+    }
+    case 0x0f: /* SetThreadCoreMask(handle, ideal, mask) */
+      c->x[0] = thread_core_set(c, (uint32_t)x0, (int32_t)x1, x2); break;
+    case 0x10: { /* GetCurrentProcessorNumber: a core index, not a Result. */
+      /* Use the running Ctx identity; an unknown context is a kernel-model
+         error and must not silently become another core-zero observation. */
+      NxCoreState core = {0};
+      uint32_t result = thread_core_get(c, NX_CORE_CURRENT_HANDLE, &core);
+      if (result) nx_fault(0, 0, c->pc, "current core context");
+      c->x[0] = (uint32_t)core.current; break;
+    }
     case 0x11: nx_event_signal((uint32_t)x0); c->x[0] = 0; break;      /* SignalEvent */
     case 0x12: case 0x17: nx_event_reset((uint32_t)x0); c->x[0] = 0; break; /* ClearEvent / ResetSignal */
     case 0x13: { /* MapSharedMemory(handle, addr, size, perm) */
@@ -1427,7 +1509,7 @@ void nx_svc(Ctx *c, uint32_t imm) {
     case 0x29: {                        /* GetInfo(out, id, handle) */
       uint64_t value = 0;
       switch ((unsigned)x1) {
-        case 0: value = 7; break;
+        case 0: value = NX_CORE_ALLOWED_MASK; break;
         case 1: value = 0x0ffffffff0000000ull; break;
         case 2: value = NX_ALIAS_BASE; break;                 /* AliasRegionAddress */
         case 3: value = NX_ALIAS_SIZE; break;                 /* AliasRegionSize */
