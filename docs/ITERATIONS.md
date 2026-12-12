@@ -5,6 +5,17 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Runtime — Physical-cell provenance identifies the corrupting byte store
+
+**Date:** 2026-12-12
+**Completed:** Optional `traceWrites=1` keeps four events per physical eight-byte cell across a bounded 64 KiB range; aliases share history and unrelated publishing cannot evict the corrupt slot. Ordinary store intents and completed exclusive/host/FS/NVN/MapMemory spans are distinguished. Default runs keep tracing disabled. Native ASan/UBSan tests cover 10,000 unrelated publications, byte mutation, aliases, cross-page SIMD, CAS success/failure, and host spans; the independently staged source passes too. O1 136/136 build passes; all 44 browser gates pass after the separate R1 readiness fix.
+**New evidence:** The traced default run naturally reaches stage 12 and faults after 146.126 s. At record `0x9fae3080`, seq 72826 records tid 7 publishing `0xca6741b8` at PC `0x24e8da4`; seq 72919 records tid 1 writing one byte at the same address from PC `0x24e8d94`, yielding `0xca674101`. Tid 6 also writes that cell. Static code identifies the latter as `strb w8,[x9,#0x10]`: one record's +16 field overlaps another record's object pointer. This withdraws the earlier claim that no explicit write produced the corrupt pointer. Metadata order alone is not architectural completion order, but the observed intents and actual fault-time value establish the overlapping byte-store path.
+**Not completed:** Why the threads reuse overlapping record storage. The final complete 140 s sample has 26,795 replay draws and zero GPU errors; title/playable acceptance remains open.
+**Next goal:** Capture the writer's saved workspace index at `[sp+0x3c]` and compare per-index cursor ownership. SVC 0x10 returning constant core zero is a candidate semantic gap, not yet an established cause.
+**Evidence:** `/tmp/nxweb-20261212-provenance-{native,index,build,ready-gates}.log`, `/tmp/nxweb-20261212-c3-default-write-history.{json,log,png,progress.jsonl}`, log lines 124367–124385.
+
+---
+
 ## R1 — Await nested Range worker readiness before blocking
 
 **Date:** 2026-12-12

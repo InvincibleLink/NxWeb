@@ -237,6 +237,10 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
     ok = (nx_ld16(c, a) == (uint16_t)c->excl_val);
     if (ok) nx_st16(c, a, (uint16_t)v);
   }
+  /* Aligned CAS bypasses the ordinary store helpers. Record only successful
+     writes, after completion; failed exclusives must leave no writer record. */
+  if (ok && nx_write_trace_enabled && (size == 4 || size == 8) && !(p & (size - 1)))
+    nx_write_trace_span(c, a, p, (size_t)size, 1);
   /* TEMP DEBUG (A17): aligned exclusive CAS writes bypass nx_watch_store.
      Watch only the runtime-resolved load-task status field; compare physical
      addresses so a guest alias of d8+0x40 is included. This is observational

@@ -865,6 +865,13 @@ try {
     if (exp && typeof m._nx_set_experiments === 'function')
       m._nx_set_experiments(exp);
   }
+  // Read-only write provenance is opt-in and configured before guest threads.
+  // The bounded physical range covers the late graphics workspace in this build.
+  // Guest state and experimental progression switches are independent of tracing.
+  if (new URLSearchParams(location.search).get('traceWrites') === '1') {
+    const rc = m._nx_write_trace_config(0x9fae0000, 0x10000);
+    if (rc !== 0) push('write provenance: configuration failed ' + rc);
+  }
   setupGpu();
   loadShaderManifest();
   setInterval(scanShaderRing, 100);

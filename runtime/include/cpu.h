@@ -50,6 +50,15 @@ extern uint8_t *nx_mem;
 extern uint64_t nx_mem_size;
 extern uint32_t *nx_alias_map;  // page -> physical offset, or NX_PAGE_UNMAPPED
 
+/* Optional write provenance: configured before boot, disabled by default.
+   History is keyed by physical 8-byte cells, never by a transient list index.
+   Store events are intents; span events sample completed host/atomic writes. */
+extern volatile unsigned nx_write_trace_enabled;
+int nx_write_trace_config(uint32_t physical_base, uint32_t bytes);
+void nx_write_trace_store(Ctx *c, uint64_t va, unsigned size, uint64_t value);
+void nx_write_trace_span(Ctx *c, uint64_t va, uint64_t physical, size_t bytes, unsigned kind);
+void nx_write_trace_dump(uint64_t va, size_t bytes);
+
 void nx_fault(uint64_t addr, size_t size, uint64_t pc, const char *what) __attribute__((noreturn));
 void nx_unsupported(Ctx *c, uint64_t pc, uint32_t word, const char *what) __attribute__((noreturn));
 void nx_dispatch(Ctx *c);
@@ -232,6 +241,9 @@ extern int nx_w_rqn;
 extern uint64_t nx_w_smobj;  /* scene readiness object passed to vt+0x10 */
 /* TEMP DEBUG: watch the one-time flag byte [[0x3ce0e78]+0x419]. */
 static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
+  /* Recording precedes the write and changes host diagnostic state only.
+     Keep the ordinary path to one disabled flag check. */
+  if (nx_write_trace_enabled) nx_write_trace_store(c, a, sz, v);
   static int n;
   static int ln;
   /* TEMP DEBUG: within the currently armed external element table, log only

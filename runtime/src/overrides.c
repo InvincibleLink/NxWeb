@@ -992,6 +992,9 @@ int nx_override(Ctx *c, uint64_t a) {
           uint8_t *s = nx_mem + nx_g2p(src, (size_t)n, c->pc);
           memmove(d, s, (size_t)n);
         }
+        /* Completed bulk writes bypass the lifted store helpers. */
+        if (nx_write_trace_enabled)
+          nx_write_trace_span(c, dst, (uint64_t)(d - nx_mem), (size_t)n, 2);
         c->x[0] = dst;
         { static unsigned mc;
           if (mc++ < 8)

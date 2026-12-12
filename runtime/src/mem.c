@@ -9,6 +9,164 @@ uint32_t *nx_alias_map = NULL;
 uint64_t g_jw_ev[16];
 int g_jw_n;
 
+/* Optional bounded memory provenance. Configure while no guest is running.
+   Each physical 8-byte cell keeps its own four events: busy cells cannot
+   evict an unrelated corrupt slot, and aliases share the same history.
+   No guest memory is changed; ordinary stores record intent before writing. */
+#define NX_WRITE_TRACE_BYTES 65536u
+#define NX_WRITE_TRACE_HISTORY 4u
+/* Snapshot is the complete cell after merging one intended store, or a
+   post-write observation for host/atomic spans. Kind distinguishes the two.
+   The original VA is retained even when an alias selects this physical cell. */
+struct NxWriteEvent {
+  uint64_t seq, pc, lr, va, snapshot;
+  uint32_t size, tid, kind;
+};
+/* A dense ring avoids allocation and hash eviction on the write path.
+   Its lock protects metadata only; it does not synchronize guest accesses.
+   Four events bound both memory use and the fault report for one cell. */
+struct NxWriteCell {
+  unsigned char lock;
+  unsigned next;
+  struct NxWriteEvent events[NX_WRITE_TRACE_HISTORY];
+};
+static struct NxWriteCell nx_write_cells[NX_WRITE_TRACE_BYTES / 8];
+/* Gaps in one cell's sequence are normal: numbering is shared by all cells. */
+static uint64_t nx_write_base, nx_write_end, nx_write_seq;
+volatile unsigned nx_write_trace_enabled;
+
+/* Require complete aligned cells so snapshots never read outside the range.
+   The configured address is physical: virtual aliases are resolved on access.
+   Disabling or rejecting a range never writes into the guest arena.
+   Enable last, before any guest threads start reading the configuration. */
+int nx_write_trace_config(uint32_t physical_base, uint32_t bytes) {
+  /* Configuration is a pre-boot ABI, not a concurrent reconfiguration API.
+     Invalid ranges leave tracing disabled rather than changing guest state. */
+  nx_write_trace_enabled = 0;
+  if (!bytes) return 0;
+  if ((physical_base & 7u) || (bytes & 7u) || bytes > NX_WRITE_TRACE_BYTES ||
+      (uint64_t)physical_base + bytes > NX_ALIAS_BASE) {
+    fprintf(stderr, "[write-trace] invalid base_phys=%#x bytes_u32=%u\n", physical_base, bytes);
+    return -1;
+  }
+  memset(nx_write_cells, 0, sizeof nx_write_cells);
+  nx_write_base = physical_base; nx_write_end = (uint64_t)physical_base + bytes;
+  nx_write_seq = 0;
+  nx_write_trace_enabled = 1;
+  fprintf(stderr, "[write-trace] armed base_phys=%#x bytes_u32=%u history_u32=%u\n",
+          physical_base, bytes, NX_WRITE_TRACE_HISTORY);
+  return 0;
+}
+
+/* Callers validate the dense cell index before entering this hot helper.
+   Context fields are sampled at the writer hook, not at fault-report time.
+   The global sequence distinguishes repeated writes with equal data values.
+   It is an observation order, not a cross-thread completion guarantee. */
+static void nx_write_trace_append(Ctx *c, uint64_t va, uint64_t cell,
+                                  uint64_t snapshot, unsigned size, unsigned kind) {
+  struct NxWriteCell *slot = &nx_write_cells[(cell - nx_write_base) / 8];
+  /* Only metadata is locked. Never hold this lock across guest execution,
+     address translation, or logging; another guest can still write memory. */
+  while (__atomic_test_and_set(&slot->lock, __ATOMIC_ACQUIRE)) {}
+  struct NxWriteEvent *event = &slot->events[slot->next++ % NX_WRITE_TRACE_HISTORY];
+  *event = (struct NxWriteEvent){
+    .seq = __atomic_add_fetch(&nx_write_seq, 1, __ATOMIC_RELAXED),
+    .pc = c->pc, .lr = c->x[30], .va = va, .snapshot = snapshot,
+    .size = size, .tid = nx_host_tid(), .kind = kind,
+  };
+  __atomic_clear(&slot->lock, __ATOMIC_RELEASE);
+}
+
+/* Lifted SIMD stores arrive as two eight-byte halves via nx_st128.
+   Null-page stores are discarded by the runtime and must not claim a writer.
+   Low-bit range rejection is only an optimization; nx_g2p owns translation.
+   Preserve the original tagged/alias VA in the resulting metadata. */
+void nx_write_trace_store(Ctx *c, uint64_t va, unsigned size, uint64_t value) {
+  if (!nx_write_trace_enabled || !size || size > 8 || nx_on_null_page(va, size)) return;
+  uint64_t low = (uint32_t)va;
+  /* Most stores are unrelated. Avoid translation and history scans unless
+     the VA intersects the configured range or could be its virtual alias. */
+  if (low < NX_ALIAS_BASE && (low >= nx_write_end || low + size <= nx_write_base)) return;
+  uint64_t physical = nx_g2p(va, size, c->pc);
+  uint64_t end = physical + size;
+  if (end <= nx_write_base || physical >= nx_write_end) return;
+  uint64_t first = physical > nx_write_base ? physical : nx_write_base;
+  uint64_t limit = end < nx_write_end ? end : nx_write_end;
+  /* A partial or unaligned store may touch two physical cells. Merge only
+     the bytes it intends to replace, retaining the untouched byte values. */
+  for (uint64_t cell = first & ~7ull; cell < limit; cell += 8) {
+    uint64_t snapshot = nx_phys64(cell);
+    uint64_t begin = cell > physical ? cell : physical;
+    uint64_t stop = cell + 8 < end ? cell + 8 : end;
+    unsigned n = (unsigned)(stop - begin);
+    memcpy((uint8_t *)&snapshot + begin - cell,
+           (const uint8_t *)&value + begin - physical, n);
+    nx_write_trace_append(c, va + begin - physical, cell, snapshot, n, 0);
+  }
+}
+
+/* The caller supplies the destination it already resolved for its write.
+   Reusing that physical address avoids reinterpreting a host buffer as a VA.
+   Invalid spans yield no observation; the write path owns guest fault policy.
+   Sample the destination, so source-scan budgets cannot hide a late overwrite. */
+void nx_write_trace_span(Ctx *c, uint64_t va, uint64_t physical,
+                         size_t bytes, unsigned kind) {
+  if (!nx_write_trace_enabled || !bytes || physical >= nx_mem_size ||
+      bytes > nx_mem_size - physical) return;
+  uint64_t end = physical + bytes;
+  if (end <= nx_write_base || physical >= nx_write_end) return;
+  uint64_t first = physical > nx_write_base ? physical : nx_write_base;
+  uint64_t limit = end < nx_write_end ? end : nx_write_end;
+  /* Host copies/fills and successful atomics are sampled after completion.
+     Clamp to the watched range, so a multi-megabyte copy costs at most 64 KiB.
+     kind: 1=exclusive, 2=host copy/fill, 3=file read, 4=NVN, 5=MapMemory. */
+  for (uint64_t cell = first & ~7ull; cell < limit; cell += 8) {
+    uint64_t begin = cell > physical ? cell : physical;
+    uint64_t stop = cell + 8 < end ? cell + 8 : end;
+    nx_write_trace_append(c, va + begin - physical, cell, nx_phys64(cell),
+                          (unsigned)(stop - begin), kind);
+  }
+}
+
+/* Resolve without raising another guest fault from the reporting path.
+   Print oldest retained events first, after copying each ring under its lock.
+   An empty cell means no covered write was observed, not proof of no writer.
+   Reading history does not advance its cursor or change guest bytes. */
+void nx_write_trace_dump(uint64_t va, size_t bytes) {
+  if (!nx_write_trace_enabled || !bytes) return;
+  uint64_t physical = (uint32_t)va;
+  /* A fault dump must not fault again while resolving an unmapped alias.
+     The dump is bounded to eight cells even if the caller gives a large span. */
+  if (physical >= NX_ALIAS_BASE) {
+    if (!nx_alias_map) return;
+    uint32_t page = nx_alias_map[(physical - NX_ALIAS_BASE) >> 12];
+    if (page == NX_PAGE_UNMAPPED) return;
+    physical = page + (physical & 0xfffull);
+  }
+  if (physical < nx_write_base || physical >= nx_write_end) return;
+  uint64_t limit = physical + (bytes < 64 ? bytes : 64);
+  if (limit > (physical & ~7ull) + 64) limit = (physical & ~7ull) + 64;
+  if (limit > nx_write_end) limit = nx_write_end;
+  for (uint64_t cell = physical & ~7ull; cell < limit; cell += 8) {
+    struct NxWriteCell *slot = &nx_write_cells[(cell - nx_write_base) / 8];
+    struct NxWriteEvent events[NX_WRITE_TRACE_HISTORY];
+    /* Copy one consistent cell history, then release its lock before I/O.
+       Sequence numbers order observed metadata, not architectural completion. */
+    while (__atomic_test_and_set(&slot->lock, __ATOMIC_ACQUIRE)) {}
+    unsigned next = slot->next, n = next < NX_WRITE_TRACE_HISTORY ? next : NX_WRITE_TRACE_HISTORY;
+    memcpy(events, slot->events, sizeof events);
+    __atomic_clear(&slot->lock, __ATOMIC_RELEASE);
+    if (!n) fprintf(stderr, "[write-last] cell_phys=%#llx events_u32=0\n", (unsigned long long)cell);
+    for (unsigned i = 0; i < n; i++) {
+      struct NxWriteEvent *e = &events[(next - n + i) % NX_WRITE_TRACE_HISTORY];
+      fprintf(stderr, "[write-last] cell_phys=%#llx seq_u64=%llu va=%#llx size_u32=%u snapshot_u64=%#llx kind_u32=%u pc_va=%#llx lr_va=%#llx tid_u32=%u\n",
+              (unsigned long long)cell, (unsigned long long)e->seq,
+              (unsigned long long)e->va, e->size, (unsigned long long)e->snapshot, e->kind,
+              (unsigned long long)e->pc, (unsigned long long)e->lr, e->tid);
+    }
+  }
+}
+
 int nx_mem_init(size_t bytes) {
   nx_mem = (uint8_t *)calloc(1, bytes);
   if (!nx_mem) return -1;
@@ -47,6 +205,10 @@ __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, con
     fprintf(stderr, "[nx] tail x25=%#llx x26=%#llx x27=%#llx x28=%#llx\n",
             (unsigned long long)c->x[25], (unsigned long long)c->x[26],
             (unsigned long long)c->x[27], (unsigned long long)c->x[28]);
+    /* Preserve the faulting record's last writers independently of log quotas.
+       x23 points sixteen bytes past the record in the diagnosed consumer. */
+    if (c->x[23] >= 0x10)
+      nx_write_trace_dump(c->x[23] - 0x10, 24);
     { /* TEMP DEBUG: last consumer dispatches of this faulting host thread. */
       extern void nx_dump_entry_ring(void) __attribute__((weak));
       if (nx_dump_entry_ring) nx_dump_entry_ring();

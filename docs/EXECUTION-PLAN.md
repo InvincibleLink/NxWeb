@@ -15,7 +15,10 @@
 - [x] **覆盖与边界**：普通写入记录执行前意图；成功独占存储及宿主 memcpy/memset、文件读、NVN uniform update、MapMemory 记录写后采样。别名使用物理键，批量写只采样与目标范围相交的字节，不依赖旧全局扫描预算。序号只表示元数据观察顺序，不宣称线程间实际完成顺序；每槽最多 4 条、每次故障最多 8 槽。
 - [x] **最小回归**：实际 store/exclusive helpers 覆盖 10000 次邻槽发布、单字节修改、别名半字写、跨页 SIMD、CAS 成败和宿主 span；ASan/UBSan 通过。TLS 生命周期与 guest TLS 页隔离回归同时通过。证据 `/tmp/nxweb-20261212-provenance-native.log`。
 - [x] **构建**：O1 全量 136/136 编译、链接通过；lifter `e42f1642be7f9b35` / compiler `ce966e06b23cc1d8`，`/tmp/nxweb-20261212-provenance-build.log`。不修改已有生成 C，不改变实验推进开关。
-- [~] **实测**：44 项门禁通过，正在串行跑 `exp=0&traceWrites=1` 的 300 s 轮次；证据前缀 `/tmp/nxweb-20261212-c3-default-write-history`。读取坏槽最后写者后回到对应静态路径。
+- [x] **实测捕获实际覆盖路径**：`exp=0&traceWrites=1` 计划 300 s，146.126 s 自然到 stage 12 后同一故障中止。坏记录 `0x9fae3080/count=7/iter=0`。`[write-last]` 显示 seq 72826：tid=7、`pc=0x24e8da4` 向该槽发布 `0xca6741b8`；seq 72919：tid=1、`pc=0x24e8d94` 对同一地址写 1 字节 `1`，合并值变成 `0xca674101`（此前 tid=6 亦有同地址字节写）。该指令实际为 `strb w8,[x9,#0x10]`，所以另一条记录的 +16 字段覆盖了消费者的指针槽。证据 `/tmp/nxweb-20261212-c3-default-write-history.log:124367–124385`。
+- [x] **边界与结论修正**：确认是普通 guest 单字节写覆盖，不是未知批量拷贝/未初始化快照；旧“从未显式写入”结论作废。观察顺序不能替代跨线程完成顺序，但实际 fault-time 槽值、合法发布意图和重叠 `strb` 意图一致指向多线程记录区重叠。最后 140 s 完整采样 replay draws=26795/GPU errors=0，仍未完成标题/可玩验收。
+- [x] **提交隔离验证**：不含原有临时诊断的暂存版本通过同一 ASan/UBSan 回归，`/tmp/nxweb-20261212-provenance-index.log`。
+- [ ] **下一步**：对齐各写者保存的工作区索引（publisher 的 `[sp+0x3c]`）与 `[[0x3cc2928]+index*0x58+0x40]` 游标。SVC `0x10` 当前恒返回 core 0，`CreateThread` 未保留 core 参数；这是相关候选缺口，尚未证明它直接导致此处索引相同，不能先随意给线程分配索引。
 
 ## 继续执行 — 2026-12-12（A17 写监视覆盖修正）
 

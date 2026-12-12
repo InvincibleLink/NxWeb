@@ -1035,6 +1035,8 @@ void nx_svc(Ctx *c, uint32_t imm) {
             nx_scan_tagged(c, src, size, "mapmem"); }
           memcpy(nx_mem + d, nx_mem + s, (size_t)size);
         }
+        /* MapMemory uses host copies/fills rather than lifted stores. */
+        if (nx_write_trace_enabled) nx_write_trace_span(c, dst, d, (size_t)(src_zero ? msize : size), 5);
         g_stack_maps[g_stack_map_count].dst = dst;
         g_stack_maps[g_stack_map_count].src = src;
         g_stack_maps[g_stack_map_count].size = msize;

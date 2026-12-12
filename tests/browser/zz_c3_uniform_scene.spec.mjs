@@ -18,6 +18,9 @@ const startupHeapRoot = Number(process.env.NXWEB_SCENE_HEAP_STARTUP_ROOT) || 0;
 if(startupHeapRoot&&(!Number.isSafeInteger(startupHeapRoot)||startupHeapRoot<0x1000||startupHeapRoot>0xffffffff||startupHeapRoot%8))
   throw new Error('NXWEB_SCENE_HEAP_STARTUP_ROOT must be an aligned guest VA');
 const traceLateStacks = process.env.NXWEB_SCENE_TRACE_STACKS === '1';
+// Optional provenance captures writes without changing guest progression.
+// Keep it explicit in the URL so the default acceptance path stays untraced.
+const traceWrites = process.env.NXWEB_SCENE_TRACE_WRITES === '1';
 const stallMs = Number(process.env.NXWEB_SCENE_STOP_ON_STALL_MS) || 0;
 const progressInterval = Number(process.env.NXWEB_SCENE_PROGRESS_INTERVAL_MS) || 0;
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
@@ -29,7 +32,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     const errors = [];
     page.on('pageerror', (e) => errors.push(String(e)));
     const stem = `${prefix}-${name}${suffix}`;
-    await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}${traceLateStacks?'&traceStacks=1':''}`);
+    await page.goto(`/runtime/web/botw.html?limit=${duration}&exp=${experiment}${traceLateStacks?'&traceStacks=1':''}${traceWrites?'&traceWrites=1':''}`);
     const progress = [], heapEvidence = [];
     const heapCells = new Set();
     let capturing = false, capture = Promise.resolve(), logCursor = 0;

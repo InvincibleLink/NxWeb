@@ -1200,6 +1200,8 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
         { extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
           nx_scan_tagged(c, source, a4, "nvn-ub"); }
         memmove(nx_mem + d, nx_mem + source, (size_t)a4);
+        /* NVN update destinations may alias the watched workspace. */
+        if (nx_write_trace_enabled) nx_write_trace_span(c, a1 + a3, d, (size_t)a4, 4);
         inline_update(cb_state(a0), a1, a2, a3, a4, nx_mem + d);
       }
       else {

@@ -238,6 +238,8 @@ static uint32_t fs_read(Ctx *c, uint64_t h, uint64_t off, uint64_t buf, uint64_t
     } else {
       memcpy(nx_mem + dst, f->data + off, (size_t)n);
     }
+    /* Record only bytes actually returned, including short host reads. */
+    if (nx_write_trace_enabled) nx_write_trace_span(c, buf, dst, (size_t)n, 3);
     /* TEMP DEBUG: direct RomFS/file reads write through host pointers and
        bypass nx_watch_store. Scan only destinations in guest stack/model-heap
        ranges for the exact tagged pointer under investigation. */
