@@ -15,6 +15,8 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 **Verification** O1 build succeeded with the previous generated dispatch and runtime warnings. All 54 non-diagnostic browser tests passed in 12.4 s. All eight NVN sanitizer fixtures passed in 42.782 s after correcting the standalone linkage. See `/tmp/nxweb-20261212-depth-state-{red,build,gates,native-suite,link-red,native-green}.log`.
 
+**Live verification** A strict default 210 s run completed in 214.278 s and reached stage 12/task 6 with exp=0, 42,560 draws and 3,010 frames. GPU errors, unbound or unreflected uniforms, upload failures and inline failures were all zero. The replay recorded 595 depth clears and depth-mode counts of 6,098 (9), 3,789 (11), 1,297 (13), 422 (16), 1,652 (17), 3,422 (19), 80 (25) and 239 (35). All eight window identity checks passed; the 1920×1080 window still read back black with maximum RGB 0. Remaining skips were 3,439 pipeline-budget deferrals, 230 render-target reasons and 36 missing programs, with 186 texture defaults. The draw count was lower than the prior 241.945 s run; the guest still reached stage 12 naturally. See `/tmp/nxweb-20261215-c3-default-depth-state.{log,json,png,progress.jsonl}`, `/tmp/nxweb-20261215-depth-state-{build,run}.log`.
+
 ---
 
 ## C3 — Retain color when the descriptor changes on the same subresource

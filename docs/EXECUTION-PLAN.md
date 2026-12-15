@@ -17,7 +17,7 @@
 - [x] **像素基线**：同程序同目标下 never 和 greater 两列都误画红，见 `/tmp/nxweb-20261212-depth-state-red.log`。附件保留修复已提交 `ceb6a41`。
 - [x] **原生层**：追加 8 字节（3192 字节包），绑定时保存深度测试、比较和写开关。深度清除独立占用一个有序槽，不依赖后续 draw。命令缓冲区隔离、描述符重用、仅清模板、0.25 深度值通过 ASan/UBSan，见 `/tmp/nxweb-20261212-depth-state-native.log`。
 - [x] **重放与验证**：按深度格式、比较方式、写入开关缓存流水线。显式清深度单独分组，不占用着色器预算。旧包、截断包、零值、帧内二次清除及七列像素通过，54 项非诊断门禁全过（12.4 s）。O1 构建通过，0/136 分片重编，lifter `e42f1642be7f9b35`，compiler `ce966e06b23cc1d8`。见 `/tmp/nxweb-20261212-depth-state-{build,gates}.log`。
-- [~] **真实窗口**：严格默认路径 210 s，检查状态分布、清除次数、GPU 错误及窗口像素。同时检查原生 NVN 全套夹具。
+- [x] **真实窗口**：严格默认路径 210 s 通过，214.278 s 自然 stage 12/task 6，exp=0，42,560 draws、3,010 frames，GPU 错误、未绑定 uniform、上传失败、内联失败均为 0。深度状态分布 `{9:6098,11:3789,13:1297,16:422,17:1652,19:3422,25:80,35:239}`，清除 595 次；8 条窗口身份检查通过，1920×1080 窗口读回仍全黑（RGB 最大 0）。剩余原因 pipelineBudget=3439、renderTarget=230、noProgram=36，纹理默认替代=未绑定=186。证据 `/tmp/nxweb-20261215-c3-default-depth-state.{log,json,png,progress.jsonl}`，构建 `/tmp/nxweb-20261215-depth-state-build.log`，运行 `/tmp/nxweb-20261215-depth-state-run.log`。
 - [x] **补齐原生门禁**：原生 8 项中 sampler、uniform_update、window、write 4 项链接失败，缺少生产监控回调和浏览器入口的两个监控变量。见 `/tmp/nxweb-20261212-depth-state-{native-suite,link-red}.log`。统一链接并新增深度清除覆盖旧环槽的测试，8 项均通过（42.782 s），见 `/tmp/nxweb-20261212-depth-state-native-green.log`。
 
 ## 继续执行 — 2026-12-12（C3 重放完整性与黑屏）
