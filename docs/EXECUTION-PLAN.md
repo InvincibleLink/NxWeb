@@ -16,6 +16,7 @@
 - [x] **合成程序键定位**：窗口链程序 `0xa538a278` 在 HLE 记录到 vs=`af34a859`（stage 0）、ps=`ecb4242e`（stage 1），两键均在 manifest 中；120 s 的 `npdiag` 报告“没有程序因未编译键而缺失管线”，因此早期 noProgram 属编译排队瞬态，不是永久 miss。证据 `/tmp/nxweb-20261215-c3-default-pss.log:78103–78106、78208、92373`。
 - [x] **合成目标绑定实测（2026-12-15）**：guest 确实把 0x9d36ae00 绑定为 slot 0 渲染目标（serial 44，1280×720，RGB10A2），但只出现在 st=10/11，共 24 次绑定，分布在 cb `0x9efe3d0/0x674eca0/0x9eff420/0xe2ad3e0`；st=12 之后不再绑定。证据 `/tmp/nxweb-20261215-c3-default-rtb2.log:95670–96296`。
 - [x] **没有绘制进入该目标**：新增 `[d44]` 探针（`nvn_capture_draw` 中 `rtsnap[0]==44` 时记录）在整轮 200 s 内 **0 命中**；JS 侧 `enqueue` 观测同样显示没有任何包携带 serial 44（`[rt44] pkts=0`）。即 guest 绑定该目标后没有记录任何 draw，窗口程序采样的始终是未被绘制的内容。证据 `/tmp/nxweb-20261215-c3-default-d44b.log`（0 条）、`/tmp/nxweb-20261215-rt44-run.log`。
+- [~] **绑定后命令追踪受阻**：`[w44]` 探针（绑定 0x9d36ae00 后记录随后 6 条 draw/clear）本轮在 st=11 停滞（steps 冻结于 1129025338，draws 14422），未取得日志。该停滞与历史 A17 stage-11 间歇停顿一致，暂不能归因于探针；下一轮重试并同时保留 guest 停顿证据。
 - [ ] **下一步（合成目标无绘制）**：核查绑定与绘制不在同一命令缓冲区的情形——NVN 父 CB `SetRenderTargets` 后经 `CallCommands` 调用子 CB 绘制时，父状态是否应作用于子绘制；当前 HLE 为每个 CB 独立保存渲染目标，子 CB 绘制沿用自身旧目标。用父/子 cb 配对日志确认，再决定是否把父状态在 `CallCommands` 时继承到子 CB。临时诊断 `[rtb]`/`[d44]`/`[pss]` 位于 `runtime/src/nvn_hle.c`，均有上限，调查结束后删除。
 
 ## 继续执行 — 2026-12-15（着色器 c1 常数段与帧内保序）
