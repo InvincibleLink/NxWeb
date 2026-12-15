@@ -19,6 +19,7 @@
 - [~] **绑定后命令追踪受阻**：`[w44]` 探针（绑定 0x9d36ae00 后记录随后 6 条 draw/clear）本轮在 st=11 停滞（steps 冻结于 1129025338，draws 14422），未取得日志。该停滞与历史 A17 stage-11 间歇停顿一致，暂不能归因于探针；下一轮重试并同时保留 guest 停顿证据。
 - [x] **合成目标确有绘制（按存储而非 serial）**：`[w44]` 显示绑定后紧随 `ClearColor(index 0)`（此前误把 a1 当 mask，实际 ABI 为 `(cb,index,rgba,mask)`）与窗口 blit；同存储 0x9d36ae00 的绘制使用 **serial 1309**、程序 `0xa538cc08`（`cb=0x674eca0/0x6646ca0`，3 个顶点）。此前 `[d44]` 只匹配 serial 44 才 0 命中，结论作废：目标是按存储复用、serial 会变，后续诊断一律用存储地址或 `storageKey`。
 - [x] **队列丢弃**：lane4 严格轮 `queueStats.dropped=8821`（maxBatch 4095，oversized 56），而此前较瘦轮次为 0；合成 pass 每帧 3 个绘制，若在丢弃时段被淘汰，窗口只能采样到未渲染内容。证据 `/tmp/nxweb-20261215-c3-default-lane4.json`、日志 119017 行 `[draw-queue] overflow`。
+- [~] **合成器计数上线但复测被 guest 故障打断**：`nvn-replay.js` 新增 `compositor {enqueued,drawn}` 计数（随快照输出），用于区分“从未入队”与“入队后被跳过/丢弃”。两次 200 s 复测均在 stage 12 达到后因同一 guest 野调用中止（`pc=0x3040f34`，指令 `blr x8`，`x8=[[x27]+0x70]=0xffffffffffffffff`），未取得计数。该 PC 属既有 A17 野调用类，需与 `0xca674101` 一并追踪对象生命周期；本轮不归因于 lifter/合成器改动。
 - [ ] **下一步（合成目标无绘制）**：区分两类原因：①队列丢弃集中在 stage 11→12 过渡（丢弃最旧包，恰好淘汰合成 pass）还是稳态持续；②`0xa538cc08` 是否因 noProgram/pipelineBudget 被跳过。先统计每分钟 dropped 与合成 pass 的入队/绘制比，再决定扩大队列、回压 guest 录制，或按帧优先级丢弃。临时诊断 `[rtb]`/`[w44]`/`[pss]` 位于 `runtime/src/nvn_hle.c`，均有上限，调查结束后删除。
 
 ## 继续执行 — 2026-12-15（着色器 c1 常数段与帧内保序）

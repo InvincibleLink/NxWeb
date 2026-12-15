@@ -99,6 +99,10 @@ export class NvnReplayer {
     this.depthOnlyPasses = 0;
     this.depthClears = 0;
     this.depthModes = {};
+    /* Bounded accounting for the scene compositor that feeds the window:
+       it is recorded rarely, so distinguishing "never enqueued" from
+       "enqueued but skipped/dropped" needs its own counters. */
+    this.compositor = { enqueued: 0, drawn: 0 };
     this.mergedVertexStreams = 0;
     this.aliasedColorSlots = 0;
     this.bindingDiagnostics = [];
@@ -129,6 +133,7 @@ export class NvnReplayer {
   enqueue(pkt) {
     // Clears participate in frame ordering without contributing geometry.
     if (pkt.depthClear === undefined && (!pkt.count || !pkt.prog)) return;
+    if ((pkt.prog >>> 0) === 0xa538cc08) this.compositor.enqueued++;
     this.pending.push(pkt);
     if (this.pending.length > this.pendingMax) {
       this.pending.shift();
@@ -2006,6 +2011,7 @@ export class NvnReplayer {
       if (!this.depthModes[bits]) this.push('[depth-state] bits_u32=' + bits + ' serial_u32=' + p.depthsnap);
       this.depthModes[bits] = (this.depthModes[bits] || 0) + 1;
     }
+    if ((p.prog >>> 0) === 0xa538cc08) this.compositor.drawn++;
     this.draws++;
     this.stats.last = { prog: p.prog, count: p.count, indexed: !!p.indexed,
                         buffers: bufs.length, ub: p.ub.length };
