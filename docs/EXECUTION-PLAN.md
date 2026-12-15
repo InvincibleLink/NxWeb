@@ -14,7 +14,9 @@
 - [x] **严格默认 210 s**：211.713 s 自然 stage 12/task 6，217,843 draws、3,889 frames，GPU 错误、未绑定 uniform、上传失败均为 0；c1 绑定 222,535，深度清除 668，8 条窗口身份检查通过。修复前同一构建在 161.8 s 因 `cmeq`、更早因 `ld4` 直接 abort；现已消除。窗口 1920×1080 仍全黑（non-black 0.0% max 0）。证据 `/tmp/nxweb-20261215-c3-default-lane4.{log,json,png}`。
 - [~] **窗口仍黑（2026-12-15 续查）**：只读链式观测显示 0x9d36ae00 在 stage 12 无写入者、读回全 0；窗口 uniform 0x9d74c000 的内存实值已有正确缩放矩阵（对角线 2,2,2,1），但包内快照 `member[3]` 行滞后，说明该行由绘制录制之后的写入提供，需按帧序复核。
 - [x] **合成程序键定位**：窗口链程序 `0xa538a278` 在 HLE 记录到 vs=`af34a859`（stage 0）、ps=`ecb4242e`（stage 1），两键均在 manifest 中；120 s 的 `npdiag` 报告“没有程序因未编译键而缺失管线”，因此早期 noProgram 属编译排队瞬态，不是永久 miss。证据 `/tmp/nxweb-20261215-c3-default-pss.log:78103–78106、78208、92373`。
-- [ ] **下一步**：在 stage 12 按帧统计 `0xa538a278` 及其他写入 0x9d36ae00 的 pass 是否进入编码；若被 `renderTarget`/`pipelineBudget` 跳过，按具体 reason 修；若已进入但输出仍 0，检查该 pass 的附件/视口/采样输入（`af34a859` 的反射与 `d14b1c38` 的输入链）。临时 `[pss]` 诊断位于 `runtime/src/nvn_hle.c`，仅命中 `0xa538a278`，上限 8 次，调查结束后删除。
+- [x] **合成目标绑定实测（2026-12-15）**：guest 确实把 0x9d36ae00 绑定为 slot 0 渲染目标（serial 44，1280×720，RGB10A2），但只出现在 st=10/11，共 24 次绑定，分布在 cb `0x9efe3d0/0x674eca0/0x9eff420/0xe2ad3e0`；st=12 之后不再绑定。证据 `/tmp/nxweb-20261215-c3-default-rtb2.log:95670–96296`。
+- [x] **没有绘制进入该目标**：新增 `[d44]` 探针（`nvn_capture_draw` 中 `rtsnap[0]==44` 时记录）在整轮 200 s 内 **0 命中**；JS 侧 `enqueue` 观测同样显示没有任何包携带 serial 44（`[rt44] pkts=0`）。即 guest 绑定该目标后没有记录任何 draw，窗口程序采样的始终是未被绘制的内容。证据 `/tmp/nxweb-20261215-c3-default-d44b.log`（0 条）、`/tmp/nxweb-20261215-rt44-run.log`。
+- [ ] **下一步（合成目标无绘制）**：核查绑定与绘制不在同一命令缓冲区的情形——NVN 父 CB `SetRenderTargets` 后经 `CallCommands` 调用子 CB 绘制时，父状态是否应作用于子绘制；当前 HLE 为每个 CB 独立保存渲染目标，子 CB 绘制沿用自身旧目标。用父/子 cb 配对日志确认，再决定是否把父状态在 `CallCommands` 时继承到子 CB。临时诊断 `[rtb]`/`[d44]`/`[pss]` 位于 `runtime/src/nvn_hle.c`，均有上限，调查结束后删除。
 
 ## 继续执行 — 2026-12-15（着色器 c1 常数段与帧内保序）
 
