@@ -12,7 +12,9 @@
 - [x] **覆盖扫描**：`tools/lifter/coverage.py --module main --sample-mb 34` 显示 8,693,304/8,693,481 指令可 lift（100.00%），剩余 177 条为反汇编边界（`CsError`），不再是语义缺口。
 - [x] **构建与门禁**：全量 relift revision `f05806b786bd486e`，136/136 分片 O1 编译、链接 exit=0；56 项非诊断门禁通过（13.1 s）。证据 `/tmp/nxweb-20261215-lifter-fix4-build.log`、`/tmp/nxweb-20261215-lifter4-gates.log`。
 - [x] **严格默认 210 s**：211.713 s 自然 stage 12/task 6，217,843 draws、3,889 frames，GPU 错误、未绑定 uniform、上传失败均为 0；c1 绑定 222,535，深度清除 668，8 条窗口身份检查通过。修复前同一构建在 161.8 s 因 `cmeq`、更早因 `ld4` 直接 abort；现已消除。窗口 1920×1080 仍全黑（non-black 0.0% max 0）。证据 `/tmp/nxweb-20261215-c3-default-lane4.{log,json,png}`。
-- [ ] **下一步（窗口仍黑）**：只读链式观测显示窗口程序 `95a08128` 的 uniform 快照（0x9d74c000）在 16..79 字节仍无 4×4 变换矩阵，中间合成程序由 `a538cc08` 变为未命中的 `a538a278`。需确认该矩阵是由 CPU 经 UpdateUniformBuffer 写入、还是 GPU compute 生成（阶段 12 存在大量 cs 未命中），再决定补 cs 回放还是修写入时序。
+- [~] **窗口仍黑（2026-12-15 续查）**：只读链式观测显示 0x9d36ae00 在 stage 12 无写入者、读回全 0；窗口 uniform 0x9d74c000 的内存实值已有正确缩放矩阵（对角线 2,2,2,1），但包内快照 `member[3]` 行滞后，说明该行由绘制录制之后的写入提供，需按帧序复核。
+- [x] **合成程序键定位**：窗口链程序 `0xa538a278` 在 HLE 记录到 vs=`af34a859`（stage 0）、ps=`ecb4242e`（stage 1），两键均在 manifest 中；120 s 的 `npdiag` 报告“没有程序因未编译键而缺失管线”，因此早期 noProgram 属编译排队瞬态，不是永久 miss。证据 `/tmp/nxweb-20261215-c3-default-pss.log:78103–78106、78208、92373`。
+- [ ] **下一步**：在 stage 12 按帧统计 `0xa538a278` 及其他写入 0x9d36ae00 的 pass 是否进入编码；若被 `renderTarget`/`pipelineBudget` 跳过，按具体 reason 修；若已进入但输出仍 0，检查该 pass 的附件/视口/采样输入（`af34a859` 的反射与 `d14b1c38` 的输入链）。临时 `[pss]` 诊断位于 `runtime/src/nvn_hle.c`，仅命中 `0xa538a278`，上限 8 次，调查结束后删除。
 
 ## 继续执行 — 2026-12-15（着色器 c1 常数段与帧内保序）
 
