@@ -5,6 +5,18 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## Lifter — Preserve NEON lane indices in moves and single-lane structure access
+
+**Date** 2026-12-15
+
+**Observed** The window/view matrices the guest builds with channel moves came out wrong. The emitter wrote `mov vD.s[3], vN.s[1]` as a write to lane 0, so every matrix built with lane inserts was silently corrupted. A new 210 s run then aborted at an unsupported `ld4 {v16.4s, ...}` (the register list was split on commas inside the braces, so the instruction was never lifted) and later at `cmeq d4, d3, d2` (capstone prints scalar registers as `d3`, which the compare path could not parse). Single-lane `ld1/st1` forms were also emitted as 128-bit whole-register moves without their post-index update.
+
+**Completed** Indexed destination lanes now write exactly that lane at the source element width, and `dup` converts from the source element width. Structure load/store parses the brace-delimited register list, honours explicit and implicit 64-bit element counts, moves only the addressed lane for single-lane forms, and applies the post-index immediate read from the disassembly text when capstone omits it. Scalar compares accept `dN/sN` and indexed `vN.elem[i]` operands. New differential fixtures `tests/guest/simd_lane.c` and `tests/differential/test_simd_lane.py` cover lane moves, single-lane load/store with post-index, and `ld4 {v.2s,...}` de-interleaving; all 3 cases pass.
+
+**Verification** A full relift (revision `f05806b786bd486e`) compiled 136/136 parts at O1 and linked with exit 0. The 56 non-diagnostic browser gates passed in 13.1 s, and the instruction coverage scan reports 8,693,304 of 8,693,481 main-module instructions liftable (100.00%; the remaining 177 are disassembly boundaries). A strict default 210 s run reached stage 12/task 6 in 211.713 s with 217,843 draws, 3,889 frames, zero GPU errors, 222,535 c1 bindings, 668 depth clears and eight present identity checks. The 1920×1080 window still read back black (0.0% non-black, maximum 0); the captured window uniform block has no 4×4 transform in bytes 16..79, and the intermediate composite program changed to an unmapped `a538a278`. See `/tmp/nxweb-20261215-lifter-fix4-build.log`, `/tmp/nxweb-20261215-lifter4-gates.log`, `/tmp/nxweb-20261215-c3-default-lane4.{log,json,png}`.
+
+---
+
 ## C3 — Bind static shader c1 constants and preserve frame order across budget deferrals
 
 **Date** 2026-12-15

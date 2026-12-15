@@ -3,6 +3,17 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-15（lifter NEON lane 修复）
+
+- [x] **根因（矩阵写坏）**：`tools/lifter/emit.py` 的 `emit_vec_mov` 把 `mov vD.s[3], vN.s[1]` 生成为写 lane 0，视图/窗口矩阵在 guest 侧被静默破坏。修复为按目的 lane 与实际元素宽度逐 lane 赋值；`emit_dup` 同步改为按源元素宽度取值。
+- [x] **单 lane 结构载入/存储**：`ld1/st1 {vD.s}[i], [xN], #imm` 原先按 128-bit 整向量搬运且丢失 post-index。现按 lane 宽度逐 lane 访问并从反汇编文本补读 post-index 立即数；64-bit 形式（未写 lane 数的 `vD.s`）只搬低半寄存器，不再覆盖高半。`ld2/ld3/ld4/st2/st3/st4` 的寄存器列表改为按大括号整体解析（原按逗号切分导致整条指令未 lift）。
+- [x] **标量比较**：`cmeq d4, d3, d2` 这类 capstone 打印为 `d3` 的标量形式此前直接抛 `NotImplementedError`。现同时识别 `dN/sN` 与 `vN.elem[i]`，立即数比较保持原语义。
+- [x] **差分回归**：新增 `tests/guest/simd_lane.c` 与 `tests/differential/test_simd_lane.py`，覆盖 lane 搬移、单 lane `ld1/st1` 含 post-index、`ld4 {v.2s,...}` 解交织，3/3 通过。
+- [x] **覆盖扫描**：`tools/lifter/coverage.py --module main --sample-mb 34` 显示 8,693,304/8,693,481 指令可 lift（100.00%），剩余 177 条为反汇编边界（`CsError`），不再是语义缺口。
+- [x] **构建与门禁**：全量 relift revision `f05806b786bd486e`，136/136 分片 O1 编译、链接 exit=0；56 项非诊断门禁通过（13.1 s）。证据 `/tmp/nxweb-20261215-lifter-fix4-build.log`、`/tmp/nxweb-20261215-lifter4-gates.log`。
+- [x] **严格默认 210 s**：211.713 s 自然 stage 12/task 6，217,843 draws、3,889 frames，GPU 错误、未绑定 uniform、上传失败均为 0；c1 绑定 222,535，深度清除 668，8 条窗口身份检查通过。修复前同一构建在 161.8 s 因 `cmeq`、更早因 `ld4` 直接 abort；现已消除。窗口 1920×1080 仍全黑（non-black 0.0% max 0）。证据 `/tmp/nxweb-20261215-c3-default-lane4.{log,json,png}`。
+- [ ] **下一步（窗口仍黑）**：只读链式观测显示窗口程序 `95a08128` 的 uniform 快照（0x9d74c000）在 16..79 字节仍无 4×4 变换矩阵，中间合成程序由 `a538cc08` 变为未命中的 `a538a278`。需确认该矩阵是由 CPU 经 UpdateUniformBuffer 写入、还是 GPU compute 生成（阶段 12 存在大量 cs 未命中），再决定补 cs 回放还是修写入时序。
+
 ## 继续执行 — 2026-12-15（着色器 c1 常数段与帧内保序）
 
 - [x] **c1 根因**：缓存中 5,658 个着色器的资源表引用 Maxwell 槽 1（c1），本地参考实现将其作为着色器包自带的静态常数段（256 字节）绑定，而重放层按 reserved 绑定 64 KiB 全零。manifest 增加可选 `c1` 十六进制字段，`translate_wgsl.py --refresh-c1` 从本地 inventory 回填 5,621/10,047 项；重放层按设备/着色器缓存零填充 64 KiB 常数缓冲，缺失 c1 时保持原 reserved 计数与零缓冲。新增浏览器像素回归（[255,128,191,255]，`uniforms.c1=1`）与 Python 单测通过，56 项非诊断门禁通过（13.7 s）。证据 `/tmp/nxweb-20261215-c1-gates.log`、`/tmp/nxweb-20261215-deferral-gates.log`。

@@ -1666,19 +1666,29 @@ class Emitter:
             im = "s" if dn[0] == "s" else "d"
             sty = "int32_t" if ebits == 32 else "int64_t"
             d = int(dn[1:])
-            segs = [x.strip() for x in ins.op_str.split(",")]
-            m = _VEC.search(segs[1])
-            if not m:
+
+            def scalar_src(op):
+                # Capstone prints scalar vector registers as "d3"/"s5";
+                # indexed forms keep "v3.d[0]".
+                nm = ins.reg_name(op.reg) if op.type == ARM64_OP_REG else ""
+                if nm[:1] in ("s", "d") and nm[1:].isdigit():
+                    return f"c->v[{int(nm[1:])}].{nm[0]}[0]"
+                if nm[:1] == "v":
+                    vm = _VEC.search(f"{nm}" + (f"[{op.vector_index}]" if getattr(op, "vector_index", -1) >= 0 else ""))
+                    if vm:
+                        idx = getattr(op, "vector_index", -1)
+                        lane = vm.group(3)
+                        return f"c->v[{int(vm.group(1))}].{lane}[{idx if idx >= 0 else 0}]"
+                return None
+
+            av = scalar_src(ops[1])
+            if av is None:
                 raise NotImplementedError(mn)
-            an = int(m.group(1))
-            av = f"c->v[{an}].{im}[0]"
-            if len(segs) > 2:
-                m2 = _VEC.search(segs[2])
-                if m2:
-                    bv = f"c->v[{int(m2.group(1))}].{im}[0]"
-                elif ops[2].type == ARM64_OP_IMM:
+            if len(ops) > 2:
+                bv = scalar_src(ops[2])
+                if bv is None and ops[2].type == ARM64_OP_IMM:
                     bv = f"{ops[2].imm & 0xFFFFFFFFFFFFFFFF:#x}ull"
-                else:
+                if bv is None:
                     raise NotImplementedError(mn)
                 cond = {
                     "cmeq": f"({av} == {bv})",
@@ -1851,11 +1861,24 @@ class Emitter:
         si = vec_info(segs[1]) if len(segs) > 1 else None
         if di and si:
             el = di["elem"]
-            imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
+            imem = {"b": "b", "h": "h", "s": "s", "d": "d"}
+            cmap = {"b": "uint8_t", "h": "uint16_t", "s": "uint32_t", "d": "uint64_t"}
+            # Indexed destination lane: copy only that lane, preserving the
+            # lane number and the source element width (mov vD.s[3], vN.s[1]).
+            if di["idx"] is not None:
+                se = si["elem"]
+                if si["idx"] is not None:
+                    src = f"c->v[{si['n']}].{imem[se]}[{si['idx']}]"
+                else:
+                    src = f"c->v[{si['n']}].{imem[el]}[{di['idx']}]"
+                self.w(f"c->v[{di['n']}].{imem[el]}[{di['idx']}] = ({cmap[el]}){src};")
+                return
             if si["idx"] is not None:
-                self.w(f"for (c->nx_i = 0; c->nx_i < {di['lanes']}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = c->v[{si['n']}].{imem}[{si['idx']}];")
-            else:
-                self.w(f"c->v[{di['n']}] = c->v[{si['n']}];")
+                se = si["elem"]
+                src = f"({cmap[el]})c->v[{si['n']}].{imem[se]}[{si['idx']}]"
+                self.w(f"for (c->nx_i = 0; c->nx_i < {di['lanes']}; c->nx_i++) c->v[{di['n']}].{imem[el]}[c->nx_i] = {src};")
+                return
+            self.w(f"c->v[{di['n']}] = c->v[{si['n']}];")
             return
         if di and di["idx"] is not None:
             src = ins.operands[1]
@@ -1921,8 +1944,10 @@ class Emitter:
         lanes = di["lanes"]
         el = di["elem"]
         imem = {"b": "b", "h": "h", "s": "s", "d": "d"}[el]
+        cmap = {"b": "uint8_t", "h": "uint16_t", "s": "uint32_t", "d": "uint64_t"}
         if src and src["idx"] is not None:
-            val = f"c->v[{src['n']}].{imem}[{src['idx']}]"
+            se = src["elem"]
+            val = f"({cmap[el]})c->v[{src['n']}].{se}[{src['idx']}]"
         else:
             # scalar register source: its width follows the element size
             name = ins.reg_name(ins.operands[1].reg) or ""
@@ -1937,56 +1962,122 @@ class Emitter:
         self.w(f"for (c->nx_i = 0; c->nx_i < {lanes}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = {val};")
 
     def emit_struct_ldst(self, ins, mn):
-        regs = re.findall(r"v(\d+)\.(\d*)([bhsdq])(?:\[(0x[0-9a-fA-F]+|\d+)\])?", ins.op_str)
+        # The register list is brace-delimited and may itself contain commas
+        # (ld4 {v0.s, v1.s, v2.s, v3.s}), so split after the closing brace.
+        gm = re.match(r"^\{(.*?)\}\s*(?:\[(0x[0-9a-fA-F]+|\d+)\])?", ins.op_str)
+        if gm:
+            inner = gm.group(1)
+            global_idx = int(gm.group(2), 0) if gm.group(2) else None
+        else:
+            inner = ins.op_str.split(",")[0].strip()
+            global_idx = None
+        regs = []
+        for item in inner.split(","):
+            m = re.match(r"^\s*v(\d+)\.(\d*)([bhsdq])(?:\[(0x[0-9a-fA-F]+|\d+)\])?\s*$", item)
+            if not m:
+                raise NotImplementedError(mn + " reg")
+            idx = int(m.group(4), 0) if m.group(4) else global_idx
+            # No explicit count means the 64-bit register form (v0.s = 2 lanes).
+            regs.append((int(m.group(1)), int(m.group(2)) if m.group(2) else 0,
+                         m.group(3), idx))
         if not regs:
             raise NotImplementedError(mn)
         mem = [o for o in ins.operands if o.type == ARM64_OP_MEM]
         if not mem:
             raise NotImplementedError(mn + " no mem")
-        addr = self.mem_addr(ins, mem[-1])
+        memop = mem[-1]
+        addr = self.mem_addr(ins, memop)
         self.set_pc(ins.address)
+        writeback = getattr(ins, "writeback", False)
+        post = getattr(ins, "post_index", False)
+        imm_after = 0
+        if post:
+            for o in ins.operands:
+                if o.type == ARM64_OP_IMM:
+                    imm_after = o.imm
+                    break
+            if not imm_after:
+                # Some struct forms keep the post-index immediate only in the
+                # disassembly text ("[x0], #8"), not in the operand list.
+                pm = re.search(r"\]\s*,\s*#(0x[0-9a-fA-F]+|\d+)\s*$", ins.op_str)
+                if pm:
+                    imm_after = int(pm.group(1), 0)
+        base_lv = None
+        if writeback:
+            bn = ins.reg_name(memop.mem.base) if memop.mem.base else None
+            if bn == "sp":
+                base_lv = "c->sp"
+            elif bn in FUNC_REGS:
+                base_lv = f"c->x[{FUNC_REGS[bn]}]"
+            elif bn and bn[1:].isdigit():
+                base_lv = f"c->x[{int(bn[1:])}]"
+            self.w("{")
+            self.indent += 1
+            self.w(f"a = {addr};")
+            addr = "a"
         el0 = regs[0][2]
-        lanes = int(regs[0][1]) if regs[0][1] else 1
-        if el0 == "q":
-            bits = 128
-        else:
-            bits = {"b": 8, "h": 16, "s": 32, "d": 64}[el0]
-        idx = int(regs[0][3], 0) if regs[0][3] else None
+        elem_bits = {"b": 8, "h": 16, "s": 32, "d": 64}.get(el0, 128)
+        # An uncounted element list names the 64-bit register form.
+        lanes = regs[0][1] or (1 if el0 == "q" else 64 // elem_bits)
+        idx = regs[0][3]
         nregs = len(regs)
         store = mn.startswith("st")
         if idx is not None:
-            lane_off = bits // 8
-            for r, (rn, _l, _e, _i) in enumerate(regs):
-                off = f"({addr}) + {r * lane_off}" if r else f"({addr})"
+            for r, (rn, _lanes, el, ri) in enumerate(regs):
+                use_idx = ri if ri is not None else 0
+                bits = {"b": 8, "h": 16, "s": 32, "d": 64}.get(el, elem_bits)
+                off = addr if r == 0 else f"({addr}) + {r * (bits // 8)}"
                 if store:
-                    self.w(f"nx_st{bits}(c, {off}, c->v[{rn}].{el0}[{idx}]);")
+                    self.w(f"nx_st{bits}(c, {off}, c->v[{rn}].{el}[{use_idx}]);")
                 else:
-                    self.w(f"c->v[{rn}].{el0}[{idx}] = nx_ld{bits}(c, {off});")
-            return
-        if mn == "ld1r":
-            for r, (rn, _l, _e, _i) in enumerate(regs):
-                off = f"({addr}) + {r * (bits // 8)}" if r else f"({addr})"
-                self.w(f"for (c->nx_i = 0; c->nx_i < {lanes}; c->nx_i++) c->v[{rn}].{el0}[c->nx_i] = nx_ld{bits}(c, {off});")
-            return
-        if mn in ("ld1", "st1"):
-            for r, (rn, _l, _e, _i) in enumerate(regs):
-                off = f"({addr}) + {r * 16}" if r else f"({addr})"
-                if store:
-                    self.w(f"nx_st128(c, {off}, c->v[{rn}]);")
-                else:
+                    self.w(f"c->v[{rn}].{el}[{use_idx}] = nx_ld{bits}(c, {off});")
+        elif mn == "ld1r":
+            for r, (rn, rlanes, el, _ri) in enumerate(regs):
+                bits = {"b": 8, "h": 16, "s": 32, "d": 64}.get(el, elem_bits)
+                ridx = rlanes or (1 if el == "q" else 64 // bits)
+                off = addr if r == 0 else f"({addr}) + {r * (bits // 8)}"
+                if bits == 128:
                     self.w(f"c->v[{rn}] = nx_ld128(c, {off});")
-            return
-        # ld2/ld3/ld4/st2/st3/st4: de-interleave/interleave `nregs` streams
-        esz = bits // 8
-        stride = nregs
-        for i in range(lanes):
-            for r, (rn, _l, _e, _i) in enumerate(regs):
-                off = (i * stride + r) * esz
-                a = f"({addr}) + {off}" if off else f"({addr})"
-                if store:
-                    self.w(f"nx_st{bits}(c, {a}, c->v[{rn}].{el0}[{i}]);")
+                    continue
+                self.w(f"for (c->nx_i = 0; c->nx_i < {ridx}; c->nx_i++) c->v[{rn}].{el}[c->nx_i] = nx_ld{bits}(c, {off});")
+        elif mn in ("ld1", "st1"):
+            # A full 128-bit lane list moves the whole register; the 64-bit
+            # form moves only the low half and must not clobber the rest.
+            whole = lanes * elem_bits == 128
+            total = lanes * (elem_bits // 8)
+            for r, (rn, _rlanes, el, _ri) in enumerate(regs):
+                off = addr if r == 0 else f"({addr}) + {r * total}"
+                if whole:
+                    if store:
+                        self.w(f"nx_st128(c, {off}, c->v[{rn}]);")
+                    else:
+                        self.w(f"c->v[{rn}] = nx_ld128(c, {off});")
                 else:
-                    self.w(f"c->v[{rn}].{el0}[{i}] = nx_ld{bits}(c, {a});")
+                    for i in range(lanes):
+                        lane_off = off if i == 0 else f"({off}) + {i * (elem_bits // 8)}"
+                        if store:
+                            self.w(f"nx_st{elem_bits}(c, {lane_off}, c->v[{rn}].{el}[{i}]);")
+                        else:
+                            self.w(f"c->v[{rn}].{el}[{i}] = nx_ld{elem_bits}(c, {lane_off});")
+        else:
+            # ld2/ld3/ld4/st2/st3/st4: de-interleave/interleave `nregs` streams
+            esz = elem_bits // 8
+            stride = nregs
+            for i in range(lanes):
+                for r, (rn, _rlanes, el, _ri) in enumerate(regs):
+                    off = (i * stride + r) * esz
+                    a = f"({addr}) + {off}" if off else f"({addr})"
+                    if store:
+                        self.w(f"nx_st{elem_bits}(c, {a}, c->v[{rn}].{el}[{i}]);")
+                    else:
+                        self.w(f"c->v[{rn}].{el}[{i}] = nx_ld{elem_bits}(c, {a});")
+        if writeback:
+            if post:
+                self.w(f"{base_lv} += {imm_after};")
+            else:
+                self.w(f"{base_lv} = a;")
+            self.indent -= 1
+            self.w("}")
 
     def emit_sysreg(self, ins, mn):
         s = ins.op_str
