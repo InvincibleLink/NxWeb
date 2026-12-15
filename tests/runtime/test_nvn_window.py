@@ -11,6 +11,10 @@ class NvnWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder)/'window-test'
             subprocess.run(['clang','-std=c11','-O1','-fsanitize=address,undefined',
+                            # Link the real watch callbacks used by NVN and
+                            # mem.c. Discard unrelated browser-only SDK code.
+                            '-ffunction-sections','-fdata-sections','-Wl,-dead_strip',
+                            str(root/'runtime/src/overrides.c'),str(root/'tests/runtime/nvn_host.c'),
                             '-I',str(root/'runtime/include'),str(root/'tests/runtime/nvn_window_fixture.c'),
                             str(root/'runtime/src/mem.c'),str(root/'runtime/src/sha256.c'),
                             str(root/'tests/differential/host_support.c'),'-o',str(binary)],

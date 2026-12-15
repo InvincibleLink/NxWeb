@@ -53,3 +53,15 @@ export function readDrawUniforms(base, size, u64) {
   }
   return bindings;
 }
+
+// The depth extension follows the complete v2 uniform table. Do not
+// inspect padding or borrow bytes from the next slot in an older ring.
+// A valid state can be zero and a valid clear can also be zero.
+export function readDrawDepth(dv, base, size, packet) {
+  if (size < EXTENDED_SIZE + 8) return;
+  const flags = dv.getUint32(base + EXTENDED_SIZE, true);
+  // A clear has no associated shader, geometry or comparison function.
+  // Draws without a guest binding keep the original replay defaults.
+  if (flags & 0x200) packet.depthClear = dv.getFloat32(base + EXTENDED_SIZE + 4, true);
+  else if (flags & 0x100) packet.depthState = flags & 0x3f;
+}

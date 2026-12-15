@@ -1,7 +1,7 @@
 // Runs the wasm game in a Web Worker so synchronous Range reads (XHR) and
 // Atomics.wait are legal, and the page stays responsive. The guest boots on its
 // own thread so this worker can report progress while it runs.
-import { NVN_DRAW_SIZE, NVN_SNAPSHOT_END, readDrawTextures, readDrawUniforms } from './nvn-draw.js';
+import { NVN_DRAW_SIZE, NVN_SNAPSHOT_END, readDrawDepth, readDrawTextures, readDrawUniforms } from './nvn-draw.js';
 import { NvnReplayer } from './nvn-replay.js';
 import { requestGameDevice } from './gpu-device.js';
 import { threadSnapshots, guestMemorySnapshot } from './guest-diagnostics.js';
@@ -441,7 +441,7 @@ const NVN_DRAW_SAMPLE_MAX = 32;
 let drawSeen = 0;
 let drawLayout = null;
 let nvnColorOff = 0, nvnBlendOff = 0;   /* packet offsets of the blend state */
-const drawStats = { total: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
+const drawStats = { total: 0, depthClears: 0, depthBindings: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
                     withUb: 0, extendedUb: 0, withTex: 0, wideTextures: 0, withColor: 0, withDepth: 0, inlineUniforms: 0, inlineBytes: 0 };
 let drawSamples = [];
 const drawSampleRoom = { all: 8, prog: 8, vb: 8, va: 8 };
@@ -549,8 +549,17 @@ function scanDraws() {
       ? dv.getUint32(p + nvnColorOff, true) : 0;
     pkt.blendState = (nvnBlendOff && size >= nvnBlendOff + 8)
       ? u64(p + nvnBlendOff) : 0;
+    readDrawDepth(dv, p, size, pkt);
     if (dv.getUint32(p, true) !== seq) continue;              /* overwritten mid-read */
     drawSeen = i + 1;
+    // Consume clear records in sequence even without geometry. Keep them
+    // out of all draw counters and out of program/vertex sample quotas.
+    if (pkt.depthClear !== undefined) {
+      drawStats.depthClears++;
+      if (nvnReplay) nvnReplay.enqueue(pkt);
+      continue;
+    }
+    if (pkt.depthState !== undefined) drawStats.depthBindings++;
     for (const u of pkt.ub) if (u.snapshot) {
       drawStats.inlineUniforms++;drawStats.inlineBytes += u.snapshot.bytes.length;
     }
@@ -699,6 +708,8 @@ function shaderSnapshot() {
                                  interpolationLinks: nvnReplay.interpolationLinks,
                                  mixedTargetPipelines: nvnReplay.mixedTargetPipelines,
                                  depthOnlyPasses: nvnReplay.depthOnlyPasses,
+                                 depthClears: nvnReplay.depthClears,
+                                 depthModes: { ...nvnReplay.depthModes },
                                  mergedVertexStreams: nvnReplay.mergedVertexStreams || 0,
                                  aliasedColorSlots: nvnReplay.aliasedColorSlots || 0,
                                  feedbackSnapshots: nvnReplay.feedbackSnapshots || 0,

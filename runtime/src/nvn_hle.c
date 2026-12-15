@@ -397,6 +397,8 @@ typedef struct NvnCbState {
      enables standard SRC_ALPHA/ONE_MINUS_SRC_ALPHA blending for the UI/title
      passes, which the replay must reproduce per target. */
   uint32_t color_state;
+  /* A bound but disabled test differs from a legacy packet with no state. */
+  uint32_t depth_state;
   uint64_t blend_state;
   NvnUbBinding *inline_uniforms;
   struct NvnCbState *next;
@@ -504,6 +506,10 @@ static void inline_refresh_locked(NvnUbBinding *binding) {
 }
 
 #define NVN_DRAW_SLOTS 2048
+/* Low six bits match the guest descriptor built by the setters below.
+   Commands share a sequence with draws so a clear needs no later draw. */
+#define NVN_DEPTH_BOUND 0x100u
+#define NVN_DEPTH_CLEAR 0x200u
 typedef struct {
   uint32_t seq;        /* published last (release store) */
   uint32_t indexed;    /* 1 = DrawElements*, 0 = DrawArrays */
@@ -528,11 +534,16 @@ typedef struct {
   /* Append stage-major address/length pairs. Nothing after the original
      uniform fields (textures, targets, blend state) moves in older readers. */
   struct { uint64_t address, size; } extra_ub[NVN_STAGES][NVN_UB_EXTRA];
+  /* Keep all prior fields at their v2 offsets. A separate float preserves
+     zero and fractional clears without a sentinel or a quantization step. */
+  uint32_t depth_flags;
+  float depth_clear;
 } NvnDrawPacket;
 /* Keep the extension detectable from the existing draw-size export.
    Both ends are checked to prevent a padding change masquerading as v2. */
 _Static_assert(offsetof(NvnDrawPacket, extra_ub) == 2224 &&
-               sizeof(NvnDrawPacket) == 3184, "NVN uniform packet extension");
+               offsetof(NvnDrawPacket, depth_flags) == 3184 &&
+               sizeof(NvnDrawPacket) == 3192, "NVN depth packet extension");
 static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
 static volatile uint32_t g_draw_seq;
 typedef struct { NvnUbImage *image; uint32_t offset, size; } NvnDrawUniform;
@@ -540,6 +551,35 @@ static NvnDrawUniform g_draw_uniforms[NVN_DRAW_SLOTS][NVN_STAGES][NVN_UB_PER_STA
 static uint8_t g_uniform_scratch[NVN_INLINE_BYTES];
 static uint32_t g_uniform_scratch_version;
 static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence);
+
+/* A clear occupies a ring slot, but carries no shader or resource bindings.
+   Invalidate the prior sequence before recycling any referenced images.
+   Leave the slot unpublished until every field, including frame, is set. */
+static void nvn_capture_depth_clear(const NvnCbState *s, float value) {
+  obj_lock();
+  unsigned sequence = __atomic_fetch_add(&g_draw_seq, 1, __ATOMIC_RELAXED) + 1;
+  unsigned slot = (sequence - 1) % NVN_DRAW_SLOTS;
+  NvnDrawPacket *d = &g_draws[slot];
+  __atomic_store_n(&d->seq, 0, __ATOMIC_RELEASE);
+  /* The previous occupant can be an ordinary draw with inline versions.
+     Clear all owning references before exposing an empty binding table. */
+  for (unsigned i = 0; i < NVN_STAGES; i++)
+    for (unsigned k = 0; k < NVN_UB_PER_STAGE; k++)
+      inline_release(g_draw_uniforms[slot][i][k].image);
+  memset(g_draw_uniforms[slot], 0, sizeof g_draw_uniforms[slot]);
+  /* Keep the publication word atomic. Reset only the payload, including
+     the previous draw's program, geometry and uniform address tables. */
+  const size_t payload = offsetof(NvnDrawPacket, indexed);
+  memset((uint8_t *)d + payload, 0, sizeof *d - payload);
+  d->cb = s->cb;
+  d->frame = (uint32_t)g_presents;
+  d->depth = s->depth;
+  d->depthsnap = s->depthsnap;
+  d->depth_flags = NVN_DEPTH_CLEAR;
+  d->depth_clear = value;
+  __atomic_store_n(&d->seq, sequence, __ATOMIC_RELEASE);
+  obj_unlock();
+}
 
 static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
                              uint32_t itype, uint32_t count, uint32_t instances,
@@ -593,6 +633,9 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   memcpy(d->sc, s->sc, sizeof d->sc);
   d->color_state = s->color_state;
   d->blend_state = s->blend_state;
+  /* Overwrite both extension fields on ring wrap, including unbound draws. */
+  d->depth_flags = s->depth_state;
+  d->depth_clear = 0;
   NvnDrawPacket diagnostic = *d;
   __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
   obj_unlock();
@@ -965,6 +1008,34 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
   uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
   uint64_t a4 = c->x[4], a5 = c->x[5], a6 = c->x[6], a7 = c->x[7];
 
+  if (name_is(n, "nvnCommandBufferBindDepthStencilState")) {
+    /* Snapshot at bind time. Guest code can edit or reuse the descriptor
+       before the first draw. Stencil operations remain independent. */
+    NvnCbState *s = cb_state(a0);
+    uint64_t address;
+    /* A state pointer is a guest VA, not a packed texture handle.
+       Reject upper bits before the shared address translator sees it. */
+    if (a1 && a1 <= UINT32_MAX && tex_guest_addr(a1, 4, &address)) {
+      uint32_t word;
+      memcpy(&word, nx_mem + address, sizeof word);
+      s->depth_state = NVN_DEPTH_BOUND | (word & 0x3fu);
+    } else {
+      /* Never reuse the previous binding after an unreadable guest pointer. */
+      s->depth_state = 0;
+      static unsigned invalid;
+      if (__atomic_fetch_add(&invalid, 1, __ATOMIC_RELAXED) < 4)
+        fprintf(stderr, "[depth-bind] invalid state_va=%#llx\n", (unsigned long long)a1);
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferClearDepthStencil")) {
+    /* AAPCS64 assigns the float to s0 and the depth mask to w1.
+       Stencil-only clears must not alter any depth subresource. */
+    const NvnCbState *s = cb_state(a0);
+    if ((a1 & 0xffu) && s->depthsnap)
+      nvn_capture_depth_clear(s, c->v[0].fs[0]);
+    c->x[0] = 0; return 1;
+  }
   if (name_is(n, "nvnCommandBufferBindBlendState") ||
       name_is(n, "nvnCommandBufferBindColorState") ||
       name_is(n, "nvnCommandBufferSetBlendState") ||
@@ -1040,7 +1111,10 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       uint32_t start = end > NVN_DRAW_SLOTS ? end - NVN_DRAW_SLOTS : 0;
       for (uint32_t q = start; q < end; q++) {
         NvnDrawPacket *d = &g_draws[q % NVN_DRAW_SLOTS];
-        if (__atomic_load_n(&d->seq, __ATOMIC_ACQUIRE) == q + 1 && d->cb == cb) nd++;
+        /* This diagnostic counts draws, whereas the sequence also covers
+           non-drawing commands such as depth clears. */
+        if (__atomic_load_n(&d->seq, __ATOMIC_ACQUIRE) == q + 1 &&
+            d->cb == cb && !(d->depth_flags & NVN_DEPTH_CLEAR)) nd++;
       }
       if (cb) {
         static uint64_t seen_cb[64]; static unsigned seen_n;

@@ -5,6 +5,18 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Record guest depth state and ordered depth clears
+
+**Date** 2026-12-12
+
+**Observed** NVN setters wrote the depth descriptor, but binding it had no effect. Every depth pipeline used less with writes enabled. The initial GPU test painted red in the columns that should have failed never and greater.
+
+**Completed** Append eight bytes after the complete uniform table (3192 total). Snapshot the low six descriptor bits at bind time. Place depth clears in their own ordered slots, preserving zero, fractional values and clears without a following draw. Release prior inline references on slot reuse. Match pipeline identity to the effective compare and write modes, preserving legacy defaults for absent bindings. A disabled depth test never writes. Seven GPU columns cover the old default, never, greater, disabled testing, write masking and mid-frame clears to zero and one. Native fixtures now share the missing browser watch cells and link production callbacks.
+
+**Verification** O1 build succeeded with the previous generated dispatch and runtime warnings. All 54 non-diagnostic browser tests passed in 12.4 s. All eight NVN sanitizer fixtures passed in 42.782 s after correcting the standalone linkage. See `/tmp/nxweb-20261212-depth-state-{red,build,gates,native-suite,link-red,native-green}.log`.
+
+---
+
 ## C3 — Retain color when the descriptor changes on the same subresource
 
 **Date** 2026-12-12

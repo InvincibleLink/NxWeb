@@ -8,9 +8,6 @@ static int fixture_fprintf(FILE *stream,const char *format,...);
 #define fprintf fixture_fprintf
 #include NXWEB_NVN_SOURCE
 #undef fprintf
-// Native fixtures omit main_wasm.c, which owns these optional watch cells.
-uint64_t nx_w_narr;
-int nx_w_narrn;
 static unsigned log_callbacks;
 static int fixture_fprintf(FILE *stream,const char *format,...) {
   if (strstr(format,"[draw-input]")) {
@@ -88,6 +85,19 @@ int main(void) {
   // must clear both the previous extended address and its snapshot.
   assert(g_draws[0].extra_ub[1][0].address==0);
   assert(nx_nvn_draw_uniform_read(g_draw_seq,1,4)==0);
+  // A depth clear can also recycle an occupied draw slot. The old
+  // uniform must disappear for both the expired and current sequences.
+  const unsigned expired = g_draw_seq + 1 - NVN_DRAW_SLOTS;
+  assert(nx_nvn_draw_uniform_read(expired,1,0)==16);
+  s->depthsnap=10;
+  nvn_capture_depth_clear(s,0.0f);
+  assert(nx_nvn_draw_uniform_read(expired,1,0)==0);
+  assert(nx_nvn_draw_uniform_read(g_draw_seq,1,0)==0);
+  // Inspect the recycled slot directly. No draw resources should remain
+  // pinned merely because the replacement record carries no bindings.
+  const unsigned slot=(g_draw_seq-1)%NVN_DRAW_SLOTS;
+  assert(!g_draw_uniforms[slot][1][0].image);
+  assert(!g_draws[slot].ub_addr[1][0]);
   assert(g_inline_failures==0);
   cb_forget(0x3000);
   puts("{\"versions\":2,\"sharedPages\":true,\"subrange\":true,\"wrap\":true,\"logging\":true}");nx_mem_free();

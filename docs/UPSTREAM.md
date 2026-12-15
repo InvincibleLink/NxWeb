@@ -11,6 +11,16 @@
 Vendored files will be copied under `third_party/<name>/` with their `LICENSE` and an
 `UPSTREAM.md` recording URL, commit, copied paths and local patches.
 
+## NVN depth comparison and clear arguments (2026-12-12)
+
+The depth comparison values and bind/clear parameter types were checked in
+MacNativeGames `shared/third_party/d2r_gfx/gfx/nvn/include/nvn.h` at
+`b621c144156495949e5ecee8c26809073e345746` (NVNdepthFunc,
+PFNNVNCOMMANDBUFFERBINDDEPTHSTENCILSTATEPROC and
+PFNNVNCOMMANDBUFFERCLEARDEPTHSTENCILPROC). The packet extension,
+ordered clear records and WebGPU pipeline mapping are local code.
+The state bits follow the existing NxWeb descriptor setters.
+
 ## NVN view and texture-slot adaptations (2026-11-29)
 
 - `runtime/include/nvn_view.h` and the view HLE in `runtime/src/nvn_hle.c`

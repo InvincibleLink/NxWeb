@@ -59,6 +59,11 @@ const NVN_BLEND = {
 };
 const NVN_BLEND_OP = { 1: 'add', 2: 'subtract', 3: 'reverse-subtract', 4: 'min', 5: 'max' };
 
+// NVNdepthFunc uses one-based values. Test and write enable occupy
+// bits 0 and 1 of the descriptor, followed by four comparison bits.
+const DEPTH_COMPARE = [null, 'never', 'less', 'equal', 'less-equal',
+                       'greater', 'not-equal', 'greater-equal', 'always'];
+
 const INDEX_BYTES = [1, 2, 4];
 
 function align4(n) { return (n + 3) & ~3; }
@@ -92,6 +97,8 @@ export class NvnReplayer {
     this.interpolationLinks = 0;
     this.mixedTargetPipelines = 0;
     this.depthOnlyPasses = 0;
+    this.depthClears = 0;
+    this.depthModes = {};
     this.mergedVertexStreams = 0;
     this.aliasedColorSlots = 0;
     this.bindingDiagnostics = [];
@@ -117,7 +124,8 @@ export class NvnReplayer {
   }
 
   enqueue(pkt) {
-    if (!pkt.count || !pkt.prog) return;
+    // Clears participate in frame ordering without contributing geometry.
+    if (pkt.depthClear === undefined && (!pkt.count || !pkt.prog)) return;
     this.pending.push(pkt);
     if (this.pending.length > this.pendingMax) {
       this.pending.shift();
@@ -984,6 +992,39 @@ export class NvnReplayer {
     return { en, src, dst, srcA, dstA, op, opA };
   }
 
+  depthFor(pkt) {
+    const format = this.depthFormatFor(pkt);
+    if (!format) return undefined;
+    // An unbound state from an older producer keeps its existing behavior.
+    // A disabled test still needs a format matching the pass attachment.
+    const bits = pkt.depthState;
+    if (bits === undefined) return { format, compare: 'less', write: true };
+    if (!(bits & 1)) return { format, compare: 'always', write: false };
+    const compare = DEPTH_COMPARE[(bits >>> 2) & 15];
+    if (!compare && !this.invalidDepthLogged) {
+      this.invalidDepthLogged = true;
+      this.push('[depth-state] unknown descriptor_u32=' + bits + ' fallback=less');
+    }
+    return { format, compare: compare || 'less', write: !!(bits & 2) };
+  }
+
+  // Depth clears are independent commands. Execute them even if a draw
+  // before or after the clear lacks a shader. Do not touch color or stencil.
+  clearDepth(device, enc, packet, touched) {
+    const target = this.depthTexture(device, packet.depthsnap, this.sampleCountFor(packet));
+    if (!target) { this.skip('depthClearTarget'); return; }
+    // WebGPU validates the normalized range. Invalid guest data must not
+    // invalidate the rest of this submission or mark the view initialized.
+    const value = packet.depthClear;
+    if (!(value >= 0 && value <= 1)) { this.skip('depthClearValue'); return; }
+    enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: {
+      view: target.view, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: value,
+    } }).end();
+    touched.set(target.view, packet.depthsnap);
+    if (++this.depthClears <= 4)
+      this.push('[depth-clear] serial_u32=' + packet.depthsnap + ' value_f32=' + value);
+  }
+
   async pipelineFor(pkt, budget) {
     const base = this.pipelines.get(pkt.prog);
     if (!base || !base.vs || !base.ps) {
@@ -1002,7 +1043,9 @@ export class NvnReplayer {
        part of the pipeline identity. */
     const tfmt = this.targetFormat(pkt);
     const colorFormats=this.targetFormats(pkt);
-    const dfmt = this.depthFormatFor(pkt);
+    // Depth compare and writes are immutable WebGPU pipeline properties.
+    const depth = this.depthFor(pkt);
+    const dkey = depth ? depth.format + ':' + depth.compare + ':' + Number(depth.write) : '-';
     const sc = this.sampleCountFor(pkt);
     const blend = this.blendFor(pkt);
     const bkey = blend
@@ -1015,7 +1058,7 @@ export class NvnReplayer {
     const strip = topology.includes('strip');
     const stripIndexFormat = strip && pkt.indexed
       ? ((INDEX_BYTES[pkt.itype] || 2) === 4 ? 'uint32' : 'uint16') : undefined;
-    const sig = base.vs+':'+base.ps+'|'+this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + (dfmt || '-') +
+    const sig = base.vs+':'+base.ps+'|'+this.layoutSignature(pkt.prog, buffers, topology) + ':' + tfmt + '|' + dkey +
                 '|s' + sc + '|b' + bkey + '|c' + colorFormats.join(',') +
                 (stripIndexFormat ? '|si' + stripIndexFormat : '');
     let cached = this.pipeCache.get(sig);
@@ -1029,7 +1072,7 @@ export class NvnReplayer {
           { code: psCode.code, label: 'ps:' + base.ps.slice(0, 8) },
           { format: tfmt, topology, vertexBuffers: buffers, sampleCount: sc,
             stripIndexFormat,
-            depth: dfmt ? { format: dfmt, compare: 'less', write: true } : undefined,
+            depth,
             colorCount, colorFormats, blend });
         if(r.interpolationAdjusted)this.interpolationLinks++;
         if(new Set(colorFormats.filter(Boolean)).size>1)this.mixedTargetPipelines++;
@@ -1470,6 +1513,9 @@ export class NvnReplayer {
       // The worker has bounded the batch at a frame boundary. Truncating
       // here would discard the final passes of an oversized frame.
       for (const p of ready) {
+        // Clear commands never consume compilation budget or require a
+        // dummy shader. Preserve their order alongside successful draws.
+        if (p.depthClear !== undefined) { todo.push({ p }); continue; }
         const pipe = await this.pipelineFor(p, budget);
         if (pipe) todo.push({ p, pipe });
         else if (this._lastReason === 'pipelineBudget') deferred.push(p);
@@ -1504,6 +1550,12 @@ export class NvnReplayer {
         const keyOf = p => ((p.rtsnap||[]).some(x=>x)||p.depthsnap
           ? (p.rtsnap||[]).join(',')+'|'+(p.depthsnap||0) : '');
         for (const item of items) {
+          // Even consecutive clears of one attachment are independent
+          // ordering barriers. A draw group cannot span either command.
+          if (item.p.depthClear !== undefined) {
+            groups.push({ clear: item.p });
+            continue;
+          }
           const key = keyOf(item.p);
           const last = groups[groups.length - 1];
           if (last && last.key === key) last.items.push(item);
@@ -1513,6 +1565,10 @@ export class NvnReplayer {
         for (const g of groups) {
           // Encode after prior groups finish writing, before either a
           // canvas pass or an offscreen pass starts reading the same data.
+          if (g.clear) {
+            this.clearDepth(device, enc, g.clear, touched);
+            continue;
+          }
           this.prepareDepthCopies(device, enc, g.items);
           if (!g.key) {
             const pass = enc.beginRenderPass({ colorAttachments: [{
@@ -1899,6 +1955,13 @@ export class NvnReplayer {
     const instances = Math.max(1, p.instances >>> 0);
     if (p.indexed) pass.drawIndexed(p.count, instances);
     else pass.draw(p.count, instances, p.first >>> 0, 0);
+    // Count only draws that reached the GPU with a real depth attachment.
+    // Log once per descriptor, bounded by the six-bit state space.
+    if (p.depthsnap && p.depthState !== undefined) {
+      const bits = p.depthState;
+      if (!this.depthModes[bits]) this.push('[depth-state] bits_u32=' + bits + ' serial_u32=' + p.depthsnap);
+      this.depthModes[bits] = (this.depthModes[bits] || 0) + 1;
+    }
     this.draws++;
     this.stats.last = { prog: p.prog, count: p.count, indexed: !!p.indexed,
                         buffers: bufs.length, ub: p.ub.length };
