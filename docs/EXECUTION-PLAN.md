@@ -17,7 +17,9 @@
 - [x] **合成目标绑定实测（2026-12-15）**：guest 确实把 0x9d36ae00 绑定为 slot 0 渲染目标（serial 44，1280×720，RGB10A2），但只出现在 st=10/11，共 24 次绑定，分布在 cb `0x9efe3d0/0x674eca0/0x9eff420/0xe2ad3e0`；st=12 之后不再绑定。证据 `/tmp/nxweb-20261215-c3-default-rtb2.log:95670–96296`。
 - [x] **没有绘制进入该目标**：新增 `[d44]` 探针（`nvn_capture_draw` 中 `rtsnap[0]==44` 时记录）在整轮 200 s 内 **0 命中**；JS 侧 `enqueue` 观测同样显示没有任何包携带 serial 44（`[rt44] pkts=0`）。即 guest 绑定该目标后没有记录任何 draw，窗口程序采样的始终是未被绘制的内容。证据 `/tmp/nxweb-20261215-c3-default-d44b.log`（0 条）、`/tmp/nxweb-20261215-rt44-run.log`。
 - [~] **绑定后命令追踪受阻**：`[w44]` 探针（绑定 0x9d36ae00 后记录随后 6 条 draw/clear）本轮在 st=11 停滞（steps 冻结于 1129025338，draws 14422），未取得日志。该停滞与历史 A17 stage-11 间歇停顿一致，暂不能归因于探针；下一轮重试并同时保留 guest 停顿证据。
-- [ ] **下一步（合成目标无绘制）**：核查绑定与绘制不在同一命令缓冲区的情形——NVN 父 CB `SetRenderTargets` 后经 `CallCommands` 调用子 CB 绘制时，父状态是否应作用于子绘制；当前 HLE 为每个 CB 独立保存渲染目标，子 CB 绘制沿用自身旧目标。用父/子 cb 配对日志确认，再决定是否把父状态在 `CallCommands` 时继承到子 CB。临时诊断 `[rtb]`/`[d44]`/`[pss]` 位于 `runtime/src/nvn_hle.c`，均有上限，调查结束后删除。
+- [x] **合成目标确有绘制（按存储而非 serial）**：`[w44]` 显示绑定后紧随 `ClearColor(index 0)`（此前误把 a1 当 mask，实际 ABI 为 `(cb,index,rgba,mask)`）与窗口 blit；同存储 0x9d36ae00 的绘制使用 **serial 1309**、程序 `0xa538cc08`（`cb=0x674eca0/0x6646ca0`，3 个顶点）。此前 `[d44]` 只匹配 serial 44 才 0 命中，结论作废：目标是按存储复用、serial 会变，后续诊断一律用存储地址或 `storageKey`。
+- [x] **队列丢弃**：lane4 严格轮 `queueStats.dropped=8821`（maxBatch 4095，oversized 56），而此前较瘦轮次为 0；合成 pass 每帧 3 个绘制，若在丢弃时段被淘汰，窗口只能采样到未渲染内容。证据 `/tmp/nxweb-20261215-c3-default-lane4.json`、日志 119017 行 `[draw-queue] overflow`。
+- [ ] **下一步（合成目标无绘制）**：区分两类原因：①队列丢弃集中在 stage 11→12 过渡（丢弃最旧包，恰好淘汰合成 pass）还是稳态持续；②`0xa538cc08` 是否因 noProgram/pipelineBudget 被跳过。先统计每分钟 dropped 与合成 pass 的入队/绘制比，再决定扩大队列、回压 guest 录制，或按帧优先级丢弃。临时诊断 `[rtb]`/`[w44]`/`[pss]` 位于 `runtime/src/nvn_hle.c`，均有上限，调查结束后删除。
 
 ## 继续执行 — 2026-12-15（着色器 c1 常数段与帧内保序）
 
