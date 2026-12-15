@@ -105,7 +105,10 @@ export class NvnReplayer {
     this.feedbackDiagnostics = [];
     this.targetDiagnostics = [];
     this.textureViewFits = 0;
-    this.uniforms = { support: 0, bound: 0, unbound: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
+    this.uniforms = { support: 0, bound: 0, unbound: 0, c1: 0, reserved: 0, unreflected: 0, uploadFailed: 0 };
+    this.c1Buffers = new WeakMap();
+    /* First-use attachment state survives a frame split by pipeline budget. */
+    this.frameTouched = new Map();
     this.uniformNotes = new Set();
     this.stats = { last: null };
     this.pipeCache = new Map();        /* layout signature -> pipeline | {error} */
@@ -1188,6 +1191,8 @@ export class NvnReplayer {
         let old = resource ? resource.old_binding : undefined;
         if (info.space === 'sampler' && (old === undefined || old >= 0x7fffffff))
           old = samplerOld.get(b);
+        // c1 is the shader package's static constant segment, not a guest UBO.
+        const c1 = entry && typeof entry.c1 === 'string' && entry.c1.length ? entry.c1 : undefined;
         out.push({ binding: b + shift, space: info.space, stage,
                    wgslType: info.wgslType, name: info.name,
                    lodSources: info.space === 'texture' ? explicitTextureLods(code,info.name,info.wgslType) : null,
@@ -1197,6 +1202,7 @@ export class NvnReplayer {
                    supportLayout: info.name === 'support_buffer'
                      ? supportBufferLayout(this.compiled?.get(key)?.code || '', info.wgslType) : null,
                    cbufSlot: resource && resource.cbuf_slot,
+                   c1, c1Key: c1 ? key : undefined,
                    textureSlot: resource && resource.texture_slot,
                    textureHandle: resource && resource.texture_handle,
                    textureCbufSlot: resource && resource.texture_cbuf_slot,
@@ -1332,6 +1338,23 @@ export class NvnReplayer {
     return pipe.texOrd.has(b.binding) ? pipe.texOrd.get(b.binding) : -1;
   }
 
+  /* c1 holds the shader's own constant segment at offset zero in a zeroed
+     buffer matching the declared uniform size. Keep it per device/shader. */
+  c1Buffer(device, key, hex) {
+    let byKey = this.c1Buffers.get(device);
+    if (!byKey) { byKey = new Map(); this.c1Buffers.set(device, byKey); }
+    let buf = byKey.get(key);
+    if (buf) return buf;
+    if (byKey.size >= 256) byKey.delete(byKey.keys().next().value);
+    buf = device.createBuffer({ size: 65536, usage: GPUBufferUsage.UNIFORM, mappedAtCreation: true });
+    const bytes = new Uint8Array(buf.getMappedRange());
+    const count = Math.min(hex.length >> 1, bytes.length);
+    for (let i = 0; i < count; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+    buf.unmap();
+    byKey.set(key, buf);
+    return buf;
+  }
+
   bindGroup(device, pipe, pkt, cache, snaps) {
     const gpu = this.getGpu();
     const entries = [];
@@ -1359,8 +1382,9 @@ export class NvnReplayer {
         const idx = Number.isInteger(slot) && slot >= 3 && slot <= 16 ? slot - 3 : -1;
         const ub = idx >= 0 ? pkt.ub.find((u) => u.stage === b.stage && u.idx === idx) : null;
         const guest = ub ? ub.addr : 0;
-        const status = slot === undefined ? 'unreflected' : idx < 0 ? 'reserved' :
-                       guest ? 'bound' : 'unbound';
+        const useC1 = slot === 1 && b.c1;
+        const status = slot === undefined ? 'unreflected' : useC1 ? 'c1' :
+                       idx < 0 ? 'reserved' : guest ? 'bound' : 'unbound';
         this.uniforms[status]++;
         const note = b.stage + ':' + b.binding + ':' + slot + ':' + status;
         if (this.uniformNotes.size < 32 && !this.uniformNotes.has(note)) {
@@ -1368,6 +1392,11 @@ export class NvnReplayer {
           this.push('nvn-replay: uniform stage=' + b.stage + ' binding=' + b.binding +
                     ' cbuf=' + (slot === undefined ? '?' : slot) + ' index=' + idx +
                     ' source=' + status + ' guest=0x' + guest.toString(16));
+        }
+        if (useC1) {
+          entries.push({ binding: b.binding,
+                         resource: { buffer: this.c1Buffer(device, b.c1Key, b.c1) } });
+          continue;
         }
         const want = ub ? Math.min(Math.max(16, ub.size || 16), 65536) : 256;
         const key = this.uniformBufferKey(ub,want);
@@ -1512,13 +1541,19 @@ export class NvnReplayer {
       const budget = { left: 8 };      /* new pipeline layouts per tick */
       // The worker has bounded the batch at a frame boundary. Truncating
       // here would discard the final passes of an oversized frame.
-      for (const p of ready) {
+      for (let i = 0; i < ready.length; i++) {
+        const p = ready[i];
         // Clear commands never consume compilation budget or require a
         // dummy shader. Preserve their order alongside successful draws.
         if (p.depthClear !== undefined) { todo.push({ p }); continue; }
         const pipe = await this.pipelineFor(p, budget);
-        if (pipe) todo.push({ p, pipe });
-        else if (this._lastReason === 'pipelineBudget') deferred.push(p);
+        if (pipe) { todo.push({ p, pipe }); continue; }
+        if (this._lastReason === 'pipelineBudget') {
+          // Stop at the first deferred packet and retry the whole tail in
+          // order; rendering later draws first would reorder the frame.
+          deferred.push(...ready.slice(i));
+          break;
+        }
       }
       if (!todo.length) {
         this.prependPending(newest);
@@ -1545,7 +1580,13 @@ export class NvnReplayer {
         // Canonical attachment views identify allocation + mip + layer.
         // Descriptor serials can change while a pass continues the same
         // image. Only the first use of each subresource gets an implicit clear.
-        const touched = new Map();
+        let touched = this.frameTouched.get(f);
+        if (!touched) {
+          touched = new Map();
+          this.frameTouched.set(f, touched);
+          while (this.frameTouched.size > 4)
+            this.frameTouched.delete(this.frameTouched.keys().next().value);
+        }
         const groups = [];
         const keyOf = p => ((p.rtsnap||[]).some(x=>x)||p.depthsnap
           ? (p.rtsnap||[]).join(',')+'|'+(p.depthsnap||0) : '');
@@ -1733,6 +1774,9 @@ export class NvnReplayer {
           lastTarget = frameTarget;
         }
         this.frames++;
+        // Retain first-use state only when the same frame resumes later.
+        if (!deferred.length || (deferred[0].frame !== undefined ? deferred[0].frame : 0) !== f)
+          this.frameTouched.delete(f);
       }
 
       /* Present exactly the window image. Offscreen volume/LUT passes are

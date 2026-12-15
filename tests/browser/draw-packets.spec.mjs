@@ -99,6 +99,46 @@ test('batch ends at a complete frame and bounded queue losses remain visible', a
   expect(logs.filter(s => s.includes('overflow'))).toHaveLength(1);
 });
 
+test('budget deferral keeps draw order and attachment loads inside one frame', async () => {
+  const drawn = [], loads = [];
+  const view = {};
+  const entry = { tex: { dimension: '2d' }, format: 'rgba8unorm', width: 2, height: 2 };
+  const beginRenderPass = (desc) => {
+    loads.push(desc.colorAttachments[0].loadOp);
+    return { setViewport() {}, end() {} };
+  };
+  const device = {
+    createCommandEncoder: () => ({ beginRenderPass, finish() {} }),
+    queue: { submit() {} },
+  };
+  const replay = new NvnReplayer({ getGpu: () => ({ device }), getModule: () => ({}), push() {} });
+  // Deny the ninth new layout, matching the per-tick budget boundary.
+  replay.pipelineFor = async (_, budget) => {
+    if (budget.left <= 0) { replay._lastReason = 'pipelineBudget'; return null; }
+    budget.left--;
+    return {};
+  };
+  replay.targetTexture = () => entry;
+  replay.attachmentView = () => view;
+  replay.targetSlots = () => [1];
+  replay.textureDesc = () => ({ guest: 1, width: 2, height: 2, format: 0x25,
+                                target: 1, levels: 1, view: { baseLevel: 0, minLayer: 0 } });
+  replay.sampledView = (base) => base;
+  replay.blitToCanvas = () => {};
+  replay.drawPacket = (_, item) => drawn.push(item.p.seq);
+  const packets = Array.from({ length: 10 }, (_, i) => ({
+    seq: i + 1, frame: 1, prog: 1, count: 3, prim: 4, rtsnap: [1], depthsnap: 0,
+  }));
+  await replay.render(packets, [0, 0, 0, 1], true);
+  expect(drawn).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+  expect(replay.pending.map((p) => p.seq)).toEqual([9, 10]);
+  const tail = replay.pending.splice(0);
+  await replay.render(tail, [0, 0, 0, 1], true);
+  expect(drawn).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  expect(loads).toEqual(['clear', 'load']);
+  expect(replay.pending).toEqual([]);
+});
+
 test('window receives the ninth texture binding from the 513th draw', async ({ page }) => {
   await page.goto('/health');
   // The earlier tests isolate packet identity and scheduling. Here both

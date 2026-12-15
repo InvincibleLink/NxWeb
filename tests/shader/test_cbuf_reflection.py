@@ -41,6 +41,20 @@ class CbufReflectionTests(unittest.TestCase):
         self.assertNotIn("cbuf_slot", mapped[3])
         self.assertNotIn("cbuf_slot", resources[1])
 
+    def test_c1_segment_is_extracted_and_refreshed_from_inventory(self):
+        import struct
+        control = bytearray(0x800)
+        code = bytes((i * 7) & 0xff for i in range(512))
+        struct.pack_into("<II", control, 0x700, 64, 320)
+        self.assertEqual(shader.shader_c1(bytes(control), code), code[64:320])
+        manifest = {"schema": 1, "shaders": {"synthetic": {"resources": []}}}
+        meta = {"shaders": {"synthetic": ["ps", "source", 0, len(control),
+                                          len(control), len(code)]}}
+        blob = bytes(control) + code
+        self.assertEqual(shader.refresh_c1(manifest, meta, blob), 1)
+        self.assertEqual(manifest["shaders"]["synthetic"]["c1"], code[64:320].hex())
+        self.assertEqual(shader.refresh_c1(manifest, meta, blob), 0)
+
     def test_refresh_existing_cache_without_inventory_or_translator(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

@@ -3,6 +3,13 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-15（着色器 c1 常数段与帧内保序）
+
+- [x] **c1 根因**：缓存中 5,658 个着色器的资源表引用 Maxwell 槽 1（c1），本地参考实现将其作为着色器包自带的静态常数段（256 字节）绑定，而重放层按 reserved 绑定 64 KiB 全零。manifest 增加可选 `c1` 十六进制字段，`translate_wgsl.py --refresh-c1` 从本地 inventory 回填 5,621/10,047 项；重放层按设备/着色器缓存零填充 64 KiB 常数缓冲，缺失 c1 时保持原 reserved 计数与零缓冲。新增浏览器像素回归（[255,128,191,255]，`uniforms.c1=1`）与 Python 单测通过，56 项非诊断门禁通过（13.7 s）。证据 `/tmp/nxweb-20261215-c1-gates.log`、`/tmp/nxweb-20261215-deferral-gates.log`。
+- [x] **管线预算保序**：只读逐 pass 观测 `/tmp/nxweb-20261215-scene-pass-summary.json` 显示 0x967eb200 曾有 14962 个非零像素，随后一个因预算被推迟的包（seq 30196 在 30197 之后执行）在新的 `render` 调用中以全新 `touched` 映射重新开始，使用 `loadOp=clear` 把附件清回 0。修复为遇到首个 `pipelineBudget` 即按原顺序推迟整段尾部，并在同一帧跨 `render` 调用保留首次使用状态（有界 4 帧）。新增回归通过；真实运行 `pipelineBudget` 跳过计数 3439→16，210 s 绘制数 42560→269693。
+- [x] **实测**：严格默认 210 s 运行通过，212.155 s 自然 stage 12/task 6，269,693 draws、4,641 frames，GPU 错误 0，c1 绑定 91,163，reserved/unbound/unreflected/uploadFailed 均为 0，深度清除 2,449 次，8 条窗口身份检查通过；1920×1080 窗口仍全黑（non-black 0.0% max 0）。同轮另一次运行在 158 s 命中既有间歇 guest 故障 `unlifted target addr=0x1000000000e pc=0x2ffbfdc`（stage 11/task 3），与 JS/manifest 修改无关，归入 A17 既有故障继续追踪。证据 `/tmp/nxweb-20261215-c3-default-ordered.{log,json,png,progress.jsonl}`、`/tmp/nxweb-20261215-ordered-run.log`。
+- [ ] **下一步**：窗口仍黑。逐 pass 观测已证明 0x967eb200 有非零内容；需确认跨 descriptor serial 的纹理/G-buffer 目标身份（1043/1225/1049）及最终合成（0x9d36ae00、0x96d8b800、窗口程序 0x95a08128）在帧末的读回内容与采样绑定。
+
 ## 继续执行 — 2026-12-12（C3 窗口输入读回）
 
 - [x] **重放里程碑**：`a58a6c9` 已提交，严格轮 stage 12/task 6、GPU 错误 0，标题仍黑。

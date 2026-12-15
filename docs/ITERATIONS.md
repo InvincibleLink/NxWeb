@@ -5,6 +5,18 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Bind static shader c1 constants and preserve frame order across budget deferrals
+
+**Date** 2026-12-15
+
+**Observed** 5,658 cached shaders reference Maxwell constant bank 1 (c1). The local reference runtime treats c1 as the shader package's own static constant segment (256 bytes for 5,612 of them) and binds it at offset zero of a zero-padded buffer. The WebGPU replay classified cbuf_slot 1 as reserved and bound 64 KiB of zeros, so shaders read zero for luminance, fade and tint constants. Separately, a read-only pass trace of target 0x967eb200 showed 14,962 nonzero pixels, then a budget-deferred packet (seq 30196 executed after seq 30197) re-entered a fresh render call with an empty touched map and used loadOp clear, wiping the target to zero.
+
+**Completed** The offline manifest carries an optional c1 hex segment, backfilled from the local inventory with `translate_wgsl.py --refresh-c1` for 5,621 of 10,047 entries. The replayer decodes it into a per-device, per-shader 64 KiB uniform buffer; entries without c1 keep the previous reserved counter and zero buffer. Pipeline-budget exhaustion now defers the entire remaining tail in original order instead of rendering later packets first, and per-frame first-use attachment state survives across render calls for a split frame. Synthetic tests cover c1 pixel readback [255,128,191,255] and deferral load order clear→load.
+
+**Verification** All 56 non-diagnostic browser gates passed in 13.7 s and the shader reflection unit tests passed. A strict default 210 s run completed in 212.155 s at stage 12/task 6 with 269,693 draws, 4,641 frames, zero GPU errors, 91,163 c1 bindings, zero reserved or unbound uniforms, 2,449 depth clears and eight present identity checks. The pipelineBudget skip counter fell from 3,439 to 16 and the window still read back black at 0.0% non-black, maximum 0. A separate run in the same build hit the pre-existing intermittent guest fault `unlifted target addr=0x1000000000e pc=0x2ffbfdc` at 158 s in stage 11/task 3. See `/tmp/nxweb-20261215-c3-default-ordered.{log,json,png,progress.jsonl}`, `/tmp/nxweb-20261215-{c1,deferral}-gates.log`, `/tmp/nxweb-20261215-scene-pass-summary.json`.
+
+---
+
 ## C3 — Record guest depth state and ordered depth clears
 
 **Date** 2026-12-12

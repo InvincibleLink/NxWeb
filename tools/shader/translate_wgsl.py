@@ -46,15 +46,21 @@ def early_fragment_tests(stage: str, control: bytes) -> bool:
     return stage == "ps" and key_len == 0x880 and len(control) > 0x718 and bool(control[0x718] & 1)
 
 
+def shader_c1(control: bytes, code: bytes) -> bytes:
+    """Return the shader package's static c1 constant segment."""
+    c1, length = struct.unpack_from("<II", control, 0x700)
+    return code[c1:length]
+
+
 def job_for(key: str, stage: str, control: bytes, code: bytes, code_path: Path) -> dict:
     """The translator job for one shader, as the seed's translation_request builds it."""
-    c1, length = struct.unpack_from("<II", control, 0x700)
+    _c1, length = struct.unpack_from("<II", control, 0x700)
     if stage == "cs":
         code_path.write_bytes(code[0:length])
     else:
         code_path.write_bytes(code[0x30:length])
     job = dict(key=key, stage=stage, code=str(code_path.resolve()),
-               c1=code[c1:length].hex(), depth_minus_w=True, **ANSWERS)
+               c1=shader_c1(control, code).hex(), depth_minus_w=True, **ANSWERS)
     job["debug"] = False
     if stage == "cs":
         job["local"] = list(struct.unpack_from("<III", control, 0x748))
@@ -218,6 +224,27 @@ def texture_slot(handle: int, cbuf_slot: int) -> int | None:
     return None
 
 
+def refresh_c1(manifest: dict, meta: dict, blob: bytes) -> int:
+    """Attach each cached shader's static c1 segment from the inventory."""
+    changed = 0
+    for key, entry in manifest.get("shaders", {}).items():
+        item = meta.get("shaders", {}).get(key)
+        if not item:
+            continue
+        stage, _source, c, cn, d, dn = item
+        if stage not in ("vs", "ps", "cs"):
+            continue
+        value = shader_c1(blob[c:c + cn], blob[d:d + dn]).hex()
+        if value:
+            if entry.get("c1") != value:
+                entry["c1"] = value
+                changed += 1
+        elif "c1" in entry:
+            del entry["c1"]
+            changed += 1
+    return changed
+
+
 def refresh_cbuf_slots(manifest: dict, folder: Path) -> int:
     """Upgrade resumed caches from saved reflection, without retranslation."""
     changed = 0
@@ -243,6 +270,8 @@ def main() -> int:
     ap.add_argument("--keep-jobs", action="store_true")
     ap.add_argument("--refresh-reflection", action="store_true",
                     help="update existing manifest cbuf slots only; no inventory or translator needed")
+    ap.add_argument("--refresh-c1", action="store_true",
+                    help="attach static c1 shader constants from the inventory; no translator needed")
     args = ap.parse_args()
 
     if args.refresh_reflection:
@@ -255,6 +284,13 @@ def main() -> int:
 
     folder = args.inventory if (args.inventory / "inventory.json").is_file() else args.inventory / "botw160.inventory"
     meta, blob = load_inventory(folder)
+    if args.refresh_c1:
+        path = args.out / "manifest.json"
+        manifest = json.loads(path.read_text())
+        changed = refresh_c1(manifest, meta, blob)
+        path.write_text(json.dumps(manifest, indent=1))
+        print(f"refreshed c1 constants: {changed}/{len(manifest['shaders'])} shaders")
+        return 0
     keys = select(meta, args.keys, args.startup, args.limit, args.skip)
     # Chunked/resumed runs: keep what earlier runs already converted, both to
     # avoid repeating the translator and so a killed long run loses nothing.
@@ -276,7 +312,7 @@ def main() -> int:
     keys = [k for k in keys if k not in done]
     print(f"{len(keys)} shaders from {folder} ({resumed} already converted)")
 
-    jobs, stages = [], {}
+    jobs, stages, c1_hex = [], {}, {}
     jobs_dir = args.out / "_jobs"
     shutil.rmtree(jobs_dir, ignore_errors=True)
     jobs_dir.mkdir(parents=True)
@@ -286,7 +322,10 @@ def main() -> int:
             continue
         control, code = blob[c:c + cn], blob[d:d + dn]
         stages[key] = stage
-        jobs.append(job_for(key, stage, control, code, jobs_dir / f"{key}.bin"))
+        job = job_for(key, stage, control, code, jobs_dir / f"{key}.bin")
+        if job["c1"]:
+            c1_hex[key] = job["c1"]
+        jobs.append(job)
 
     if not jobs:
         print("nothing to do")
@@ -318,6 +357,8 @@ def main() -> int:
                                     "sbufs": len(res.get("sbufs", [])),
                                     "samplers": sampler_of,
                                     "resources": reflect_cbuf_slots(rep.get("resources", []), res)}
+        if key in c1_hex:
+            manifest["shaders"][key]["c1"] = c1_hex[key]
     manifest_path.write_text(json.dumps(manifest, indent=1))
     if not args.keep_jobs:
         shutil.rmtree(jobs_dir, ignore_errors=True)
