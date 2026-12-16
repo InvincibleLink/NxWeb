@@ -3,6 +3,13 @@
 目标：BOTW 1.6.0 在 Chrome 中从启动走到可玩场景（大高原），持续以“定位 → 修复 → 构建 → 测试 → 提交”的闭环推进。
 规则：本清单是唯一进度源；每完成一步立即勾选并继续下一步；发现新问题时**插入**到相应位置并继续，不中断询问。
 
+## 继续执行 — 2026-12-17（stage 12 上游全黑与 0xff 野调用）
+
+- [x] **300 s 严格轮通过**：302.923 s，stage 12/task 6，220,944 draws、3,038 frames；GPU 错误、未绑定 uniform、上传失败均为 0；8 条窗口身份检查通过，窗口仍 0.0% max 0。合成器计数 `compositor {enqueued:47, drawn:46}`；队列 `dropped=8436`（maxBatch 4095、oversized 57），说明合成 pass 基本都进入了绘制，没有被丢弃。证据 `/tmp/nxweb-20261216-c3-default-tlsobj.{log,json}`。
+- [x] **逐级读回（replay frame 3001，guest frame 15242）**：窗口 95a08128 → 合成 a538cc08（rt serial 1309，输入 0x967eb200 / 0x96d8b800）→ 0x967eb200 由 95a5a068 采样（1×1 RGBA32F a5b91480 + 128² BC3 4c308e00）→ a5b91480 由 95a4d920 的 MRT 输出、采样 9642b000（1280×720 r16float）→ 9642b000 读回 nz=0。整条链在 stage 12 早期全部为 0；此前出现过非零 14962 像素的采样属于更晚的 replay 帧（>4300），当前机器高负载下 300 s 只到 ~3038 帧。观察器已支持 r16float 读回。证据 `/tmp/nxweb-20261215-chain2.log`。
+- [x] **0xff 野调用族**：stage 12 后约 frame 3000–3100 连续出现三处故障：`0x3040f34`（`[[x27]+0x70]=0xffffffffffffffff`）、`0x2ed479c`（TLS 值对象 `+0x58` 的 `[0]=0xffff0030`）、`0x44cb958`（`__memcpy_device` 目的地址 `base + (w9-1)<<8`，容器计数 `w9=0` 下溢成 -256）。全部位于同一子系统 `0x2ed4xxx/0x2ed5xxx`，0xffff 形态与“零计数减一后按有符号下标取址”一致，指向共享容器/状态的瞬时不一致（与 A17 并发类一致，待验证是否 HLE 同步语义缺口）。证据 `/tmp/nxweb-20261216-c3-default-x27c.log:128494–128503`、`x27d.log:128068–128075`、`/tmp/nxweb-20261215-chain2.log:125530–125533`。
+- [ ] **下一步**：①给 0x2ed5ad0 前的容器写入与读取加只读 ring（w9 计数、x26 基址、tid/pc），确认谁把它清零/未初始化；②在故障前增加读回采样频率，确认 replay 帧 4000+ 后上游是否转为非零（机器降载后跑 600 s）。
+
 ## 继续执行 — 2026-12-15（lifter NEON lane 修复）
 
 - [x] **根因（矩阵写坏）**：`tools/lifter/emit.py` 的 `emit_vec_mov` 把 `mov vD.s[3], vN.s[1]` 生成为写 lane 0，视图/窗口矩阵在 guest 侧被静默破坏。修复为按目的 lane 与实际元素宽度逐 lane 赋值；`emit_dup` 同步改为按源元素宽度取值。

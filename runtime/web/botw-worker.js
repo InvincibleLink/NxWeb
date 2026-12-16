@@ -709,6 +709,7 @@ function shaderSnapshot() {
                                  mixedTargetPipelines: nvnReplay.mixedTargetPipelines,
                                  depthOnlyPasses: nvnReplay.depthOnlyPasses,
                                  depthClears: nvnReplay.depthClears,
+                                 compositor: nvnReplay.compositor,
                                  depthModes: { ...nvnReplay.depthModes },
                                  mergedVertexStreams: nvnReplay.mergedVertexStreams || 0,
                                  aliasedColorSlots: nvnReplay.aliasedColorSlots || 0,
