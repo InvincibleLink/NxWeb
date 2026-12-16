@@ -85,6 +85,9 @@ export class NvnReplayer {
     // Views can differ between render and present. Associate evidence with
     // the GPU allocation itself without keeping retired textures alive.
     this.depthCopies = new DepthCopies();
+    /* Float reads of a rendered depth allocation copy into r16float. */
+    this.depthFloatCopies = new WeakMap();
+    this.depthFloatCopyCount = 0;
     this.targetWriters = new WeakMap();
     this.queueStats = { oversized: 0, maxBatch: 0, dropped: 0 };
     this.frames = 0;
@@ -696,6 +699,82 @@ export class NvnReplayer {
 
   // Select only reflected depth inputs, not unused bindings left on a
   // command buffer. The conversion must run outside the consumer pass.
+  /* A depth allocation bound to texture_2d<f32> cannot use the depth format
+     directly in WebGPU. Copy the rendered attachment into r16float before
+     the consumer pass, outside the pass, in encoder order. */
+  prepareDepthFloatReads(device, encoder, items) {
+    let prepared;
+    for (const { p, pipe } of items) {
+      if (!p.tex?.length) continue;
+      if (!pipe.depthFloatInputs) {
+        pipe.depthFloatInputs = this.planFor(pipe).filter(b => b.space === 'texture' &&
+          bindingSampleType(b.wgslType) !== 'depth');
+      }
+      for (const b of pipe.depthFloatInputs) {
+        const ord = this.textureOrdinal(pipe, b);
+        const bound = p.tex.find(t => t.stage === b.stage && t.idx === ord);
+        const desc = bound && this.textureDesc(bound.handle, bound.serial);
+        if (!desc || desc.format === R16_UNORM || !depthFormat(desc.format)) continue;
+        const src = this.store.get(this.depthKey(desc, 1));
+        if (!src || !src.tex) continue;
+        if (!prepared) prepared = new Set();
+        if (prepared.has(src.tex)) continue;
+        prepared.add(src.tex);
+        this.copyDepthToFloat(device, encoder, src.tex);
+      }
+    }
+  }
+
+  copyDepthToFloat(device, encoder, srcTex) {
+    if (!this._depthFloatPipe) {
+      const module = device.createShaderModule({ code: `
+        @group(0) @binding(0) var src: texture_depth_2d;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+          let p = array<vec2<f32>,3>(vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.));
+          return vec4(p[i],0.,1.);
+        }
+        @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+          return vec4<f32>(textureLoad(src, vec2<i32>(p.xy), 0), 0., 0., 1.);
+        }` });
+      this._depthFloatPipe = device.createRenderPipeline({
+        layout: 'auto', vertex: { module, entryPoint: 'vs' },
+        fragment: { module, entryPoint: 'fs', targets: [{ format: R16_COLOR }] },
+      });
+    }
+    let entry = this.depthFloatCopies.get(srcTex);
+    if (!entry) {
+      const tex = device.createTexture({
+        size: [srcTex.width, srcTex.height, srcTex.depthOrArrayLayers],
+        format: R16_COLOR, mipLevelCount: srcTex.mipLevelCount,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING |
+               GPUTextureUsage.COPY_SRC,
+      });
+      const planes = [];
+      for (let mip = 0; mip < srcTex.mipLevelCount; mip++)
+        for (let layer = 0; layer < srcTex.depthOrArrayLayers; layer++) {
+          const view = { dimension: '2d', baseMipLevel: mip, mipLevelCount: 1,
+                         baseArrayLayer: layer, arrayLayerCount: 1 };
+          const plane = { sview: srcTex.createView(view), dview: tex.createView(view), group: null };
+          plane.group = device.createBindGroup({ layout: this._depthFloatPipe.getBindGroupLayout(0),
+            entries: [{ binding: 0, resource: plane.sview }] });
+          planes.push(plane);
+        }
+      entry = { tex, planes, format: R16_COLOR, width: srcTex.width, height: srcTex.height };
+      this.depthFloatCopies.set(srcTex, entry);
+    }
+    for (const plane of entry.planes) {
+      const pass = encoder.beginRenderPass({ colorAttachments: [{
+        view: plane.dview, clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        loadOp: 'clear', storeOp: 'store' }] });
+      pass.setPipeline(this._depthFloatPipe);
+      pass.setBindGroup(0, plane.group);
+      pass.draw(3);
+      pass.end();
+    }
+    this.depthFloatCopyCount = (this.depthFloatCopyCount || 0) + 1;
+    return entry;
+  }
+
   prepareDepthCopies(device, encoder, items) {
     let prepared;
     for (const { p, pipe } of items) {
@@ -1465,7 +1544,14 @@ export class NvnReplayer {
           // float reads keep the independent color conversion path.
           const depth = bindingSampleType(b.wgslType) === 'depth'
             ? this.sampledDepth(desc, expected) : null;
-          const t = depth || this.textureFor(device, bound.handle, bound.serial, expected,lod?.count,layer?.count);
+          let depthColor = null;
+          if (!depth && desc && bindingSampleType(b.wgslType) !== 'depth' &&
+              desc.format !== R16_UNORM && depthFormat(desc.format)) {
+            const srcEntry = this.store.get(this.depthKey(desc, 1));
+            const copy = srcEntry && this.depthFloatCopies.get(srcEntry.tex);
+            if (copy) depthColor = this.sampledView(copy, desc, expected, lod?.count, layer?.count);
+          }
+          const t = depth || depthColor || this.textureFor(device, bound.handle, bound.serial, expected,lod?.count,layer?.count);
           const extent = desc && textureExtent({ ...desc, target: desc.view?.target ?? desc.target });
           const actual = t?.viewDimension || extent?.viewDimension;
           if (aliases?.length && this.feedbackDiagnostics.length < 16) {
@@ -1615,6 +1701,7 @@ export class NvnReplayer {
             this.clearDepth(device, enc, g.clear, touched);
             continue;
           }
+          this.prepareDepthFloatReads(device, enc, g.items);
           this.prepareDepthCopies(device, enc, g.items);
           if (!g.key) {
             const pass = enc.beginRenderPass({ colorAttachments: [{

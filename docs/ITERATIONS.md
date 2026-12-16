@@ -5,6 +5,18 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+---
+
+## C3 — Copy rendered depth attachments for float texture reads
+
+**Date** 2026-12-17
+
+**Observed** The 1×1 RGBA32F producer `95a4d920` samples a 1280×720 depth allocation (format 0x34, D32F) through a `texture_2d<f32>` vertex binding. The replay only routed `texture_depth_*` bindings through the rendered depth attachment; float bindings fell back to the CPU-decoded r16float store entry, which is all zeros because depth is written on the GPU. The zero propagated through RG11B10, the RGB10A2 composite and the window blit.
+
+**Completed** Added `prepareDepthFloatReads`/`copyDepthToFloat` in `nvn-replay.js`: before each consumer pass, a full-screen fragment `textureLoad` copies the depth attachment into an r16float color texture per mip/layer; `bindGroup` selects that cached copy for non-depth float bindings whose descriptor is a depth format (the R16_UNORM conversion path is unchanged). A D32F sampler regression reads back [64,0,0,255] from a 0.25 depth value, and all 57 non-diagnostic browser gates pass in 12.9 s.
+
+**Live check** A strict default run recorded 563 depth-float copies with zero GPU errors. The copied 1280×720 texture reads 921,600 nonzero pixels (max 0x3b97), and `95a4d920` binds the copy (`snap=false copy=true`). Its 1×1 RGBA32F outputs `a5b91480/a5b91500` still read zero, as do `0x967eb200` and the window; the vertex shader's sampled-value condition remains to be traced. See `/tmp/nxweb-20261217-c3-default-depthfloat.{log,json}`, `/tmp/nxweb-20261217-depthfloat-gates2.log`.
+
 ## Lifter — Preserve NEON lane indices in moves and single-lane structure access
 
 **Date** 2026-12-15

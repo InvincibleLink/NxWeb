@@ -718,6 +718,7 @@ function shaderSnapshot() {
                                  // from color conversions and unbound defaults.
                                  depthColorCopies: nvnReplay.depthCopies.copies,
                                  depthAttachmentReads: nvnReplay.depthReads || 0,
+                                 depthFloatCopies: nvnReplay.depthFloatCopyCount || 0,
                                  extendedUniformPackets: drawStats.extendedUb,
                                  wideTexturePackets: drawStats.wideTextures,
                                  textureUnbound: nvnReplay.texUnbound||0,

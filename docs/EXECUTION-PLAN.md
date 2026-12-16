@@ -10,6 +10,12 @@
 - [x] **0xff 野调用族**：stage 12 后约 frame 3000–3100 连续出现三处故障：`0x3040f34`（`[[x27]+0x70]=0xffffffffffffffff`）、`0x2ed479c`（TLS 值对象 `+0x58` 的 `[0]=0xffff0030`）、`0x44cb958`（`__memcpy_device` 目的地址 `base + (w9-1)<<8`，容器计数 `w9=0` 下溢成 -256）。全部位于同一子系统 `0x2ed4xxx/0x2ed5xxx`，0xffff 形态与“零计数减一后按有符号下标取址”一致，指向共享容器/状态的瞬时不一致（与 A17 并发类一致，待验证是否 HLE 同步语义缺口）。证据 `/tmp/nxweb-20261216-c3-default-x27c.log:128494–128503`、`x27d.log:128068–128075`、`/tmp/nxweb-20261215-chain2.log:125530–125533`。
 - [ ] **下一步**：①给 0x2ed5ad0 前的容器写入与读取加只读 ring（w9 计数、x26 基址、tid/pc），确认谁把它清零/未初始化；②在故障前增加读回采样频率，确认 replay 帧 4000+ 后上游是否转为非零（机器降载后跑 600 s）。
 
+## 继续执行 — 2026-12-17（深度附件按浮点纹理采样）
+
+- [x] **链上根因**：`95a4d920`（VS `590001db`，绑定 `texture_2d<f32>`）采样存储 `0x9642b000`（格式 0x34 = D32F，1280×720）的深度附件。重放只对 `texture_depth_*` 绑定走深度路径；普通 `texture_2d<f32>` 走了 `textureFor` 的 CPU 解码上传，得到全 0 的 r16float 纹理，而渲染出的真实深度在独立 depth 存储中，导致后续 1×1 RGBA32F → RG11B10 → 合成 → 窗口整链为 0。
+- [x] **修复**：新增 `prepareDepthFloatReads`/`copyDepthToFloat`：消费 pass 前把深度附件用全屏 `textureLoad` 复制到 r16float 颜色纹理，按 (mip,layer) 生成视图；`bindGroup` 在绑定为非 depth 浮点类型且描述符为深度格式（R16_UNORM 除外）时改用该复制。新增回归用例：D32F 写入 0.25 后以 `texture_2d<f32>` 采样读回 `[64,0,0,255]`；57 项非诊断门禁通过（12.9 s）。证据 `/tmp/nxweb-20261217-depthfloat-gates2.log`。
+- [x] **实测**：默认严格轮 `depthFloatCopies=563`，GPU 错误 0；读回 1280×720 深度复制纹理 `nz=921600 max=0x3b97`（非零），`95a4d920` 绑定 `copy=true snap=false`。但 1×1 RGBA32F 输出 `a5b91480/a5b91500` 读回仍为 0，`0x967eb200` 与窗口仍 0；说明该 VS 的输出/条件路径（`590001db` 中基于采样值与大矩阵 `member[4..16]` 的计算）仍需继续核对。证据 `/tmp/nxweb-20261217-c3-default-depthfloat.{log,json}`、观察器 `/tmp/nxweb-20261215-chain2.log`。
+
 ## 继续执行 — 2026-12-17 续（stage 12 多子系统野调用）
 
 - [x] **池探针**：在 `0x2ed5aa4`/`0x2ed5aac` 加入 `[pool]`/`[pool-fb]` 只读探针并全量 relift（revision `4ab09a9f90fdb7f2`，136/136 O1）。正常调用显示 `x24=0xecb9f00`、`x27=1`、`[x22]` 回退槽值 2，槽位计数正常；300 s 轮在 5 次正常分配后于 `0x3041c08` 故障，未复现 `w9=0` 的下溢现场。证据 `/tmp/nxweb-20261217-c3-default-pool.log:126479–127167`。
