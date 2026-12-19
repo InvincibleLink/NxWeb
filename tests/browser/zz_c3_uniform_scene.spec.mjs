@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
+import { screenPixels } from './screen-pixels.mjs';
 
 // Local evidence only. These bounded runs check upload health, not title-screen
 // acceptance. exp23 changes guest state progression and is kept explicit.
@@ -24,6 +25,9 @@ const traceLateStacks = process.env.NXWEB_SCENE_TRACE_STACKS === '1';
 // Keep it explicit in the URL so the default acceptance path stays untraced.
 const traceWrites = process.env.NXWEB_SCENE_TRACE_WRITES === '1';
 const stallMs = Number(process.env.NXWEB_SCENE_STOP_ON_STALL_MS) || 0;
+// The final canvas can be black during a transition. Keep a bounded
+// sequence of actual canvas samples independent of texture readbacks.
+const captureScreens = process.env.NXWEB_SCENE_CAPTURE_SCREENS === '1';
 const progressInterval = Number(process.env.NXWEB_SCENE_PROGRESS_INTERVAL_MS) || 0;
 for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 300000, 23]]
   .filter(([name]) => !filter || name === filter)
@@ -147,6 +151,8 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         const row={elapsedMs:Date.now()-started,...r};progress.push(row);
         fs.appendFileSync(stem+'.progress.jsonl',JSON.stringify(row)+'\n');
         console.log('progress',JSON.stringify(row));
+        if (captureScreens && r.draws >= 100000 && progress.length <= 60)
+          await page.locator('#screen').screenshot({path:stem+'-'+row.elapsedMs+'.png'});
         if (stallMs && r.watchdog) {
           // CPU steps advance even when a guest job spins without presenting.
           // Keep loading transitions and guest submissions as independent
@@ -175,7 +181,9 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
       { logs: window.__nxLogs, shaders: window.__nxShaders }), nvnFirstFrame: window.__nxNvn }));
     const logs = (result.logs || []).join('\n');
     fs.writeFileSync(stem + '.log', logs + '\n');
-    await page.locator('#screen').screenshot({ path: stem + '.png' });
+    const png = await page.locator('#screen').screenshot({ path: stem + '.png' });
+    // A successful intermediate probe cannot certify the final canvas.
+    const finalScreen = requireWindowProgress ? await screenPixels(page, png) : undefined;
     const replay = result.shaders?.replay || {};
     const presentRows = [...logs.matchAll(/\[pres\] win=(0x[0-9a-f]+) idx=(\d+) tex=(0x[0-9a-f]+) snapshot=(\d+) storage=(0x[0-9a-f]+) (\d+)x(\d+)/g)]
       .map((m) => ({window:Number(m[1]),index:Number(m[2]),texture:Number(m[3]),
@@ -197,7 +205,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
           percent:Number(read[1]),max:Number(read[2])});
       }
     }
-    const summary = { experiment, duration, windowPixels, elapsedMs: Date.now() - started, stalled,
+    const summary = { experiment, duration, windowPixels, finalScreen, elapsedMs: Date.now() - started, stalled,
       error: result.error, errors, replay, transitions, presentRows, progress, nvnFirstFrame: result.nvnFirstFrame,
       exclusiveWrites: logs.split('\n').filter((l) => l.includes('[d8x]')),
       heapEvidence,
@@ -253,6 +261,7 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
       const visible = windowPixels.filter(row => row.max > 0 && row.percent > 0);
       expect(visible.length, 'non-black window samples').toBeGreaterThan(1);
       expect(visible.at(-1).guestFrame).toBeGreaterThan(visible[0].guestFrame);
+      expect(finalScreen.nonBlack, 'final canvas must not be entirely black').toBeGreaterThan(0);
       expect(windowPixels.at(-1).max, 'last sampled window must remain non-black').toBeGreaterThan(0);
     }
     expect(replay.inlineFailures || 0).toBe(0);

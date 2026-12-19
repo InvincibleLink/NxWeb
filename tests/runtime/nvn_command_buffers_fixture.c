@@ -104,6 +104,29 @@ static void test_shader_pool_offsets(void) {
   assert(!call("nvnMemoryPoolGetBufferAddress",0x1a0300,0,0,0,0));
 }
 
+// The combined table crosses the original 16-slot packet boundary.
+// Test the guest bind calls and wire offsets separately from the JS decoder.
+static void test_high_textures(void) {
+  const uint64_t cb=0x150000, handles=0x160000;
+  const unsigned start=g_draw_seq;
+  nx_pst64(handles,0x201);
+  nx_pst64(handles+8,0x100000202ull);
+  call("nvnCommandBufferBindTextures",cb,1,15,2,handles);
+  call("nvnCommandBufferBindTexture",cb,5,31,0x203,0);
+  // Freeze a nonzero serial without relying on a texture registry fixture.
+  assert(NVN_TEX_PER_STAGE>=32);
+  cb_state(cb)->texsnap[1][16]=78;
+  call("nvnCommandBufferDrawArrays",cb,4,0,3,0);
+  call("nvnCommandBufferBindTexture",cb,1,16,0,0);
+  call("nvnCommandBufferDrawArrays",cb,4,0,3,0);
+  // Rebinding must leave the previous packet and adjacent stages intact.
+  const NvnDrawPacket *d=&g_draws[start];
+  assert(d->tex[1][15]==0x201 && !d->tex[2][0]);
+  assert(d->extra_tex[1][0]==0x100000202ull && d->extra_texsnap[1][0]==78);
+  assert(d->extra_tex[5][15]==0x203);
+  assert(!d[1].extra_tex[1][0] && !d[1].extra_texsnap[1][0]);
+}
+
 int main(void) {
   assert(nx_mem_init(1u<<26)==0);
   for(unsigned i=0;i<1024;i++) {
@@ -124,6 +147,7 @@ int main(void) {
   assert(cb_state(0x100000)->prog==0 && cb_state(0x100000)->ub_addr[1][0]==0);
   call("nvnCommandBufferFinalize",0x100000,0,0,0,0);
   test_depth_packets();
+  test_high_textures();
   test_shader_pool_offsets();
   pthread_t threads[4];
   for(unsigned t=0;t<4;t++)assert(pthread_create(&threads[t],NULL,worker,(void *)(uintptr_t)t)==0);

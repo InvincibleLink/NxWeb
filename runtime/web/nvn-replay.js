@@ -88,6 +88,11 @@ export class NvnReplayer {
     // packet of the next frame closes the previous one, so the queue
     // needs headroom beyond a single frame even when replay is idle.
     this.pendingMax = 8192;
+    this.partialBatches = 0;
+    this.refreshPrograms = opts.refreshPrograms;
+    this.programPending = opts.programPending;
+    this.shaderDeadline = 0;
+    this.shaderTimeouts = 0;
     this.inFlight = 0;
     this.busy = false;
     // This is a tick budget, not a bound on the size of a guest frame.
@@ -152,12 +157,9 @@ export class NvnReplayer {
   // compilation may still return its entire tail, so reserve it until submit.
   captureRoom(slots) {
     const room = this.pendingMax - this.pending.length - this.inFlight;
-    if (room > 0) return Math.min(slots, room);
-    // A frame larger than the hard limit needs one packet of lookahead
-    // to reach its boundary. Existing eviction accounting stays active.
-    const first = this.pending[0];
-    const open = first?.frame !== undefined && first.frame === this.pending.at(-1).frame;
-    return !this.busy && open ? 1 : 0;
+    // A full recording frame drains in renderPending. Granting even
+    // one lookahead packet here would evict a still-needed draw.
+    return Math.max(0, Math.min(slots, room));
   }
 
   enqueue(pkt) {
@@ -191,6 +193,35 @@ export class NvnReplayer {
     }
   }
 
+  // The shader and draw rings have independent polling intervals. On the
+  // first unresolved program, catch up once for the entire scheduled batch.
+  // Leave the packets in order while their modules compile. A failed or
+  // absent key must still reach the ordinary noProgram diagnostics.
+  waitingForPrograms(count) {
+    if (!this.refreshPrograms) return false;
+    let refreshed = false;
+    for (let i = 0; i < count; i++) {
+      const prog = this.pending[i].prog;
+      if (!prog || this.pipelines.has(prog)) continue;
+      if (!refreshed) {
+        this.refreshPrograms();
+        refreshed = true;
+      }
+      if (this.programPending(prog)) {
+        // Bound the entire batch wait below the producer's one-second
+        // watchdog, including when a shader request never resolves.
+        const now = performance.now();
+        if (!this.shaderDeadline) this.shaderDeadline = now + 250;
+        if (now < this.shaderDeadline) return true;
+        if (!this.shaderTimeouts++)
+          this.push('[draw-queue] shader wait expired prog=0x' + prog.toString(16));
+        break;
+      }
+    }
+    this.shaderDeadline = 0;
+    return false;
+  }
+
   // Inspect the next frame BEFORE slicing the queue. Otherwise a frame of
   // >= maxDraws packets is perpetually mistaken for the open recording tail.
   // Prefer a boundary within budget. A single larger closed frame may use
@@ -198,6 +229,7 @@ export class NvnReplayer {
   async renderPending(clear) {
     if (this.busy || !this.pending.length || !this.getGpu()) return;
     const queue = this.pending;
+    let partial = false;
     let count = Math.min(this.maxDraws, queue.length);
     if (queue[0].frame !== undefined) {
       count = 0;
@@ -210,19 +242,28 @@ export class NvnReplayer {
         }
         if (count && i >= this.maxDraws) break;
       }
-      // No boundary yet. Leave the recording frame in place for the next tick.
-      if (!count) return;
+      // A full queue containing one open frame cannot receive its own
+      // boundary. Submit a prefix, retaining the tail and attachment state
+      // until the next frame arrives. Never display that prefix on its own.
+      if (!count) {
+        if (queue.length < this.pendingMax) return;
+        count = Math.floor(queue.length / 2);
+        partial = true;
+      }
     }
+    if (this.waitingForPrograms(count)) return;
+    if (partial && !this.partialBatches++)
+      this.push('[draw-queue] partial frame_u32=' + queue[0].frame + ' packets_u32=' + count);
     // The first oversized frame is useful evidence in real scenes.
     // Later frames contribute to the counters without per-frame logging.
     this.queueStats.maxBatch = Math.max(this.queueStats.maxBatch, count);
-    if (count > this.maxDraws && ++this.queueStats.oversized === 1)
+    if (!partial && count > this.maxDraws && ++this.queueStats.oversized === 1)
       this.push('[draw-queue] closed frame_u32=' + queue[0].frame + ' packets_u32=' + count);
-    // Only this entry point has already observed the next frame. Direct
-    // render callers still need to retain their newest, potentially open tail.
+    // The scheduler owns the tail here. Direct render callers still
+    // need to separate their newest, potentially open frame.
     this.inFlight = count;
     try {
-      await this.render(queue.splice(0, count), clear, true);
+      await this.render(queue.splice(0, count), clear, true, partial);
     } finally {
       this.inFlight = 0;
     }
@@ -1634,6 +1675,13 @@ export class NvnReplayer {
         const ord = this.textureOrdinal(pipe, b);
         const bound = ord >= 0 ? pkt.tex.find((t) => t.stage === b.stage && t.idx === ord) : null;
         if (bound) {
+          // Record the first real consumer of the extended table. A
+          // reflected slot alone does not establish a live guest binding.
+          if (ord >= 16 && !this.loggedHighTexture) {
+            this.loggedHighTexture = true;
+            this.push('[texture-slot] stage=' + b.stage + ' idx=' + ord +
+                      ' serial=' + bound.serial + ' frame=' + pkt.frame);
+          }
           const snapDesc = this.textureDesc(bound.handle, bound.serial);
           const snapFb = snapDesc && formatBinding(snapDesc.format);
           const snapKey = snapDesc && snapFb ? this.storageKey(snapDesc, snapFb.wgsl) : null;
@@ -1720,7 +1768,7 @@ export class NvnReplayer {
 
   /* ---------- batch ---------- */
 
-  async render(packets, clear, closed = false) {
+  async render(packets, clear, scheduled = false, partial = false) {
     if (this.busy) return;
     const gpu = this.getGpu();
     if (!gpu || !packets.length) return;
@@ -1732,9 +1780,9 @@ export class NvnReplayer {
       this.drainWrites(device);
       this.refreshTextures(device);
 
-      /* Only render complete guest frames: the newest frame may still be
-         recording. Without frame ids (older builds) treat everything as one. */
-      const hasFrames = !closed && packets.some((p) => p.frame !== undefined);
+      /* Direct calls can include the newest recording frame. Scheduled
+         batches already exclude that tail, including on a partial drain. */
+      const hasFrames = !scheduled && packets.some((p) => p.frame !== undefined);
       const maxFrame = hasFrames ? Math.max(...packets.map((p) => p.frame)) : 0;
       const ready = hasFrames ? packets.filter((p) => p.frame < maxFrame) : packets;
       const newest = hasFrames ? packets.filter((p) => p.frame === maxFrame) : [];
@@ -2003,6 +2051,9 @@ export class NvnReplayer {
           if(!colors.length)this.depthOnlyPasses++;
           if (colors.length && !t0.storeBlocks) frameTarget = t0;
         }
+        // Resume with loadOp=load on the same subresources. The worker
+        // must neither count nor present this unfinished guest frame.
+        if (partial) continue;
         if (frameTarget && !explicitPresent && frameTarget.tex.dimension !== '3d') {
           this.blitToCanvas(device, enc, gpu, frameTarget);
           lastTarget = frameTarget;
@@ -2018,7 +2069,7 @@ export class NvnReplayer {
          The window snapshot also resolves images not previously used as RTs. */
       {
         const mod = this.getModule();
-        if (mod && typeof mod._nx_nvn_present_storage_lo === 'function') {
+        if (!partial && mod && typeof mod._nx_nvn_present_storage_lo === 'function') {
           const lo = mod._nx_nvn_present_storage_lo() >>> 0;
           const hi = (typeof mod._nx_nvn_present_storage_hi === 'function')
             ? mod._nx_nvn_present_storage_hi() >>> 0 : 0;
@@ -2031,7 +2082,9 @@ export class NvnReplayer {
               ? (desc && desc.guest === g ? this.textureFor(device, 0, serial, '2d') : null)
               : this.presentedEntry(g);
             if (e && e.view) {
-              this.blitToCanvas(device, enc, gpu, e);
+              // The window crop only affects presentation. Diagnostics
+              // and later texture reads still see the full allocation.
+              this.blitToCanvas(device, enc, gpu, e, mod._nx_nvn_present_crop?.() ?? 0n);
               lastTarget = e;
               windowStorage = g;
             } else if (this.presMiss !== g) {
@@ -2057,8 +2110,9 @@ export class NvnReplayer {
         this.lastProbeDraw = this.draws;
         this.lastProbe = this.frames;
         // Pair the existing readback with the last pass on this allocation.
-        // Limit output independently of frame rate, with no extra GPU copies.
-        if (windowStorage && (this.windowSamples || 0) < 64) {
+        // Only dense sampling is capped. Keep the writer for each regular
+        // 120-frame probe so a late black frame cannot lose its identity.
+        if (windowStorage) {
           this.windowSamples = (this.windowSamples || 0) + 1;
           const writer = this.targetWriters.get(lastTarget.tex);
           this.push('[window-pass] storage_va=0x' + windowStorage.toString(16) +
@@ -2289,17 +2343,25 @@ export class NvnReplayer {
   }
 
   /* Copy the final target onto the swapchain with a fullscreen triangle. */
-  blitToCanvas(device, enc, gpu, src) {
+  blitToCanvas(device, enc, gpu, src, crop = 0n) {
     if (!this._blit) {
       const code = '@group(0) @binding(0) var samp: sampler;\n' +
         '@group(0) @binding(1) var img: texture_2d<f32>;\n' +
+        '@group(0) @binding(2) var<uniform> rect: vec4<f32>;\n' +
         'struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };\n' +
         '@vertex fn vs(@builtin(vertex_index) i: u32) -> V {\n' +
         '  var p = array<vec2<f32>,3>(vec2(-1.0,-1.0), vec2(-1.0,3.0), vec2(3.0,-1.0));\n' +
         '  var t = array<vec2<f32>,3>(vec2(0.0,1.0), vec2(0.0,-1.0), vec2(2.0,1.0));\n' +
         '  return V(vec4<f32>(p[i], 0.0, 1.0), t[i]);\n' +
         '}\n' +
-        '@fragment fn fs(v: V) -> @location(0) vec4<f32> { return textureSample(img, samp, v.uv); }\n';
+        // Clamp to texel centers so linear filtering cannot bleed the
+        // surrounding padding into an upscaled window.
+        '@fragment fn fs(v: V) -> @location(0) vec4<f32> {\n' +
+        '  let size = vec2<f32>(textureDimensions(img));\n' +
+        '  let extent = select(size, rect.zw, rect.z > 0.0);\n' +
+        '  let uv = rect.xy + clamp(v.uv * extent, vec2(0.5), extent - vec2(0.5));\n' +
+        '  return textureSample(img, samp, uv / size);\n' +
+        '}\n';
       const mod = device.createShaderModule({ code });
       this._blit = device.createRenderPipeline({
         layout: 'auto',
@@ -2307,12 +2369,25 @@ export class NvnReplayer {
         fragment: { module: mod, entryPoint: 'fs', targets: [{ format: gpu.format }] },
         primitive: { topology: 'triangle-list' },
       });
+      this._blitRect = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       this._blitSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    }
+    // One explicit window per submission. Update only when the packed
+    // Wasm rectangle changes. Zero also resets the fallback present path.
+    if (this._blitCrop !== crop) {
+      const rect = new Float32Array([0n, 16n, 32n, 48n].map(shift => Number((crop >> shift) & 0xffffn)));
+      device.queue.writeBuffer(this._blitRect, 0, rect);
+      this._blitCrop = crop;
+      if (crop && !this._loggedCrop) {
+        this._loggedCrop = true;
+        this.push('[window-blit] crop=' + rect.join(',') + ' source=' + src.width + 'x' + src.height);
+      }
     }
     const bg = device.createBindGroup({
       layout: this._blit.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: this._blitSampler },
-                { binding: 1, resource: src.view }],
+                { binding: 1, resource: src.view },
+                { binding: 2, resource: { buffer: this._blitRect } }],
     });
     const pass = enc.beginRenderPass({ colorAttachments: [{
       view: gpu.ctx.getCurrentTexture().createView(),

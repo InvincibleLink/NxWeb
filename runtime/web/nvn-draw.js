@@ -5,6 +5,11 @@ const TEXTURE_OFFSET = 904;
 const STAGE_SLOTS = 16;
 const TEXTURE_COUNT = 6 * STAGE_SLOTS;
 export const NVN_SNAPSHOT_END = NVN_DRAW_SIZE + TEXTURE_COUNT * 4;
+// Combined slots 16..31 follow the depth payload. The earlier table
+// remains at its original offsets even in extended packets.
+const HIGH_HANDLES = 3192;
+const HIGH_SERIALS = HIGH_HANDLES + TEXTURE_COUNT * 8;
+const HIGH_END = HIGH_SERIALS + TEXTURE_COUNT * 4;
 
 // Read every bound slot, preserving holes and per-stage indices. The number
 // of color attachments (eight) does not limit the sampled texture table.
@@ -19,6 +24,18 @@ export function readDrawTextures(dv, base, size, u64) {
     // Never read the next ring entry when the legacy packet has no serials.
     const serial = hasSnapshots ? dv.getUint32(base + NVN_DRAW_SIZE + slot * 4, true) : 0;
     textures.push({ stage: Math.floor(slot / STAGE_SLOTS), idx: slot % STAGE_SLOTS, handle, serial });
+  }
+  // Require the complete extension, including the final snapshot, before
+  // touching it. Keep low bindings first for consumers of legacy samples.
+  if (size >= HIGH_END) {
+    for (let slot = 0; slot < TEXTURE_COUNT; slot++) {
+      const handle = u64(base + HIGH_HANDLES + slot * 8);
+      if (handle) {
+        const serial = dv.getUint32(base + HIGH_SERIALS + slot * 4, true);
+        textures.push({ stage: Math.floor(slot / STAGE_SLOTS),
+          idx: STAGE_SLOTS + slot % STAGE_SLOTS, handle, serial });
+      }
+    }
   }
   return textures;
 }

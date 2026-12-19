@@ -57,6 +57,24 @@ test('draw textures retain sparse fragment and final stage bindings beyond eight
   expect(texturePacket(1784, [95])).toEqual([{ stage: 5, idx: 15, handle: 0x100000060, serial: 0 }]);
 });
 
+test('combined texture slots 16 to 31 keep stage, handle and snapshot across the packet extension', () => {
+  // Simulate a fragment cube in slot 16 plus the last compute slot.
+  // A legacy packet stops exactly before the first high handle.
+  const base = 64, size = 4344;
+  const dv = new DataView(new ArrayBuffer(base + size));
+  for (const slot of [16, 95]) {
+    dv.setBigUint64(base + 3192 + slot * 8, 0x100000000n + BigInt(slot), true);
+    dv.setUint32(base + 3960 + slot * 4, 100 + slot, true);
+  }
+  const decode = bytes => readDrawTextures(dv, base, bytes, off => Number(dv.getBigUint64(off, true)));
+  expect(decode(3192)).toEqual([]);
+  expect(decode(size - 1)).toEqual([]);
+  expect(decode(size)).toEqual([
+    { stage: 1, idx: 16, handle: 0x100000010, serial: 116 },
+    { stage: 5, idx: 31, handle: 0x10000005f, serial: 195 },
+  ]);
+});
+
 // Isolate scheduling from shader compilation. The real frame grouping and
 // render loop run, but pass encoding only records the order of draw calls.
 function replayQueue() {
@@ -207,10 +225,12 @@ test('capture credit protects deferred packets without blocking the frame bounda
   add(2, 1);
   expect(replay.pending.map(p => p.seq)).toEqual([2,3,4,5,6,7]);
   expect(replay.queueStats.dropped).toBe(0);
-  // A single recording frame must be allowed to publish its boundary.
+  // No lookahead credit before the partial batch frees real space.
   const full = replayQueue();
   full.replay.pendingMax = 3;
   full.add(7, 3);
+  expect(full.replay.captureRoom(8)).toBe(0);
+  await full.tick();
   expect(full.replay.captureRoom(8)).toBe(1);
 });
 
@@ -252,6 +272,22 @@ test('budget deferral keeps draw order and attachment loads inside one frame', a
   expect(drawn).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   expect(loads).toEqual(['clear', 'load']);
   expect(replay.pending).toEqual([]);
+
+  // A recording frame under queue pressure must preserve the same
+  // attachment across submissions, without displaying an unfinished pass.
+  let presents = 0;
+  replay.blitToCanvas = () => { presents++; };
+  replay.pendingMax = 4;
+  const tick = () => replay.renderPending([0, 0, 0, 1]);
+  for (const packet of packets.slice(0, 4)) replay.enqueue({ ...packet, frame: 2 });
+  await tick();
+  expect(presents).toBe(0);
+  expect(replay.frameTouched.has(2)).toBe(true);
+  replay.enqueue({ ...packets[4], frame: 3 });
+  await tick();
+  expect(presents).toBe(1);
+  expect(loads.slice(2)).toEqual(['clear', 'load']);
+  expect(replay.frameTouched.has(2)).toBe(false);
 });
 
 test('window receives the ninth texture binding from the 513th draw', async ({ page }) => {
@@ -289,6 +325,12 @@ test('window receives the ninth texture binding from the 513th draw', async ({ p
       getManifest: () => ({ shaders: { p: { resources: [{ binding: 0, old_binding: 1, texture_slot: 2 }] } } }),
       pipelines: new Map([[1, { vs: 'v', ps: 'p' }]]),
       compiled: new Map([['v', { code: vs }], ['p', { code: ps }]]) });
+    // Regular samples still need their writer after the dense diagnostic
+    // budget is exhausted. Simulate a long run at the next 120-frame tick.
+    const logs = [];
+    replay.push = line => logs.push(line);
+    replay.windowSamples = 64;
+    replay.frames = 119;
     // Serial 1 is the window. Serial 2 stays red. Only the final draw in
     // the closed frame samples serial 3, which is green.
     replay.textureDesc = (_, serial) => ({ guest: 4096 * serial, width: 1, height: 1,
@@ -331,13 +373,67 @@ test('window receives the ninth texture binding from the 513th draw', async ({ p
     buffer.unmap(); buffer.destroy(); canvas.destroy();
     for (const entry of replay.store.values()) entry.tex.destroy();
     device.destroy();
-    return { pixel, errors, writer, reasons: replay.reasons, defaults: replay.textureDefaultsUsed || 0 };
+    return { pixel, errors, writer, logs, reasons: replay.reasons, defaults: replay.textureDefaultsUsed || 0 };
   });
   // A valid but incorrect fallback texture would still pass GPU validation.
   // Require the expected window writer and exact pixel, with no substitutions.
   expect(result.errors).toEqual([]);
   expect(result.reasons).toEqual({});
   expect(result.defaults).toBe(0);
+  expect(result.logs.some(line => line.includes('replay_frame_u32=120 guest_frame_u32=7'))).toBe(true);
   expect(result.writer).toEqual({ frame: 7, serial: 1, draws: 513 });
   expect(result.pixel).toEqual([0, 255, 0, 255]);
+});
+
+test('a single recording frame can exceed the queue without evicting its first passes', async () => {
+  const { replay, add, tick, drawn } = replayQueue();
+  // Fill the actual limit. A producer respecting credit cannot publish a
+  // frame boundary until replay consumes part of the recording frame.
+  add(12, 8192);
+  await tick();
+  expect(replay.frames).toBe(0);
+  expect(replay.captureRoom(2048)).toBe(2048);
+  add(12, 465);
+  add(13, 1);
+  await tick();
+  expect(replay.frames).toBe(1);
+  expect(replay.queueStats.dropped).toBe(0);
+  expect(replay.pending.map(p => p.seq)).toEqual([8658]);
+  expect(drawn).toEqual(Array.from({ length: 8657 }, (_, i) => i + 1));
+});
+
+test('scheduled replay waits for registered shader compilation before consuming the frame', async () => {
+  const { replay, add, tick, drawn } = replayQueue();
+  // A draw can be visible before the worker's periodic shader scan.
+  // Registration is synchronous but the WGSL fetch completes later.
+  replay.pipelines = new Map();
+  let scans = 0;
+  replay.refreshPrograms = () => { scans++; };
+  replay.programPending = prog => prog === 1 && !replay.pipelines.has(prog);
+  add(1, 2);
+  add(2, 1);
+  await tick();
+  expect(scans).toBe(1);
+  expect(drawn).toEqual([]);
+  expect(replay.pending.map(p => p.seq)).toEqual([1, 2, 3]);
+  replay.pipelines.set(1, { vs: 'v', ps: 'p' });
+  await tick();
+  expect(drawn).toEqual([1, 2]);
+  // Missing or failed keys have no compilation to wait for.
+  replay.pipelines.clear();
+  replay.programPending = () => false;
+  add(3, 1);
+  await tick();
+  expect(drawn).toEqual([1, 2, 3]);
+
+  // Expire the deadline deterministically. A stuck fetch cannot hold
+  // the producer indefinitely or turn into a silent queue eviction.
+  replay.programPending = () => true;
+  add(4, 1);
+  await tick();
+  replay.shaderDeadline = -1;
+  await tick();
+  expect(replay.shaderTimeouts).toBe(1);
+  expect(drawn).toEqual([1, 2, 3, 4]);
+  expect(replay.queueStats.dropped).toBe(0);
 });

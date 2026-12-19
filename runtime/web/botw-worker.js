@@ -114,6 +114,9 @@ async function setupGpu() {
       programs: shaderPrograms,
       pipelines: programPipelines,
       compiled: shaderCompiled,
+      // Resolve guest registrations before deciding to skip an early draw.
+      refreshPrograms: () => { scanShaderRing(); pumpShaderQueue(); },
+      programPending,
       push,
     });
     setInterval(renderFrame, 16);
@@ -394,6 +397,15 @@ function sweepPipelines() {
   }
 }
 
+// Wait only for reachable stage pairs with outstanding compilation.
+// Missing manifest entries and failed requests cannot complete on retry.
+function programPending(prog) {
+  const stages = shaderPrograms.get(prog)?.stages;
+  if (!stages || programPipelines.has(prog)) return false;
+  const vs = shaderSeen.get(stages.vs), ps = shaderSeen.get(stages.ps);
+  return !!(vs?.entry && ps?.entry && !vs.failed && !ps.failed && (!vs.module || !ps.module));
+}
+
 let compileInFlight = 0;
 let npDiagDone = false;   /* one-shot: why is a program missing its pipeline? */
 function pumpShaderQueue() {
@@ -421,6 +433,7 @@ function pumpShaderQueue() {
         });
       })
       .catch((e) => {
+        rec.failed = true;
         shaderStats.compileFailed++;
         if (shaderStats.errors.length < 8) {
           const s = 'shader-cache: compile failed ' + rec.stageName + ' ' +
@@ -530,7 +543,7 @@ function scanDraws() {
       }
     }
     // Keep the entire sampled table separate from the eight color outputs.
-    // The appended target and frame fields follow all 96 snapshot serials.
+    // The target and frame fields follow the original 96 snapshot serials.
     pkt.tex = readDrawTextures(dv, p, size, u64);
     const ntex = pkt.tex.length;
     pkt.rtsnap = [];
@@ -750,6 +763,8 @@ function shaderSnapshot() {
                                  captureWaits: drawStats.waits,
                                  captureOverwrites: drawStats.overwritten,
                                  queueStats: nvnReplay.queueStats,
+                                 partialBatches: nvnReplay.partialBatches,
+                                 shaderTimeouts: nvnReplay.shaderTimeouts,
                                  cached: nvnReplay.pipeCache.size,
                                  textures: nvnReplay.texUploaded,
                                  textureSkips: nvnReplay.texSkipped,

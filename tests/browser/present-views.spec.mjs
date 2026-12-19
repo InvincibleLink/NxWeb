@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { screenPixels } from './screen-pixels.mjs';
 
 test('explicit window present uploads its image instead of blitting the last 3D target',async({page})=>{
   await page.goto('/health');
@@ -64,4 +65,70 @@ test('fallback present blits the recorded cube attachment face and mip', async (
   });
   expect(r.errors).toEqual([]);expect(r.pixel).toEqual([64,128,255,255]);
   expect(r.blits).toBe(1);expect(r.reasons).toEqual({});expect(r.storage).toBe(1);
+});
+
+test('window crop fills the canvas without sampling padding or affecting the next window', async ({ page }) => {
+  await page.goto('/health');
+  const result = await page.evaluate(async () => {
+    const { NvnReplayer } = await import('/runtime/web/nvn-replay.js');
+    const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+    device.pushErrorScope('validation');
+    const format = 'rgba8unorm';
+    const canvas = device.createTexture({ size: [4, 2], format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    const source = device.createTexture({ size: [4, 3], format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    // Only the inner two texels are visible. Blue around all four edges
+    // catches wrong origins and filtering across the rectangle boundary.
+    const pixels = new Uint8Array(48);
+    for (let i = 0; i < pixels.length; i += 4) pixels.set([0, 0, 255, 255], i);
+    pixels.set([255, 0, 0, 255, 0, 255, 0, 255], 20);
+    device.queue.writeTexture({ texture: source }, pixels, { bytesPerRow: 16 }, [4, 3]);
+    const gpu = { device, format, ctx: { getCurrentTexture: () => canvas } };
+    let crop = 0x0001000200010001n;
+    const mod = { _nx_nvn_present_storage_lo: () => 1, _nx_nvn_present_crop: () => crop };
+    const replay = new NvnReplayer({ getGpu: () => gpu, getModule: () => mod });
+    replay.pipelineFor = () => ({});
+    replay.presentedEntry = () => ({ tex: source, view: source.createView(), width: 4, height: 3 });
+    // Exercise the explicit present path, including the Wasm crop export.
+    // Stub only the unrelated guest depth clear preceding presentation.
+    replay.clearDepth = () => {};
+    const read = async () => {
+      await replay.render([{ depthClear: 1 }], [0, 0, 0, 1]);
+      const buffer = device.createBuffer({ size: 512, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const enc = device.createCommandEncoder();
+      enc.copyTextureToBuffer({ texture: canvas }, { buffer, bytesPerRow: 256 }, [4, 2]);
+      device.queue.submit([enc.finish()]);
+      await buffer.mapAsync(GPUMapMode.READ);
+      const data = new Uint8Array(buffer.getMappedRange());
+      const corners = [0, 12, 256, 268].map(i => [...data.slice(i, i + 4)]);
+      buffer.unmap();
+      buffer.destroy();
+      return corners;
+    };
+    const cropped = await read();
+    // The same pipeline and source must also support an uncropped present.
+    crop = 0n;
+    const full = await read();
+    const error = (await device.popErrorScope())?.message;
+    device.destroy();
+    return { cropped, full, error, reasons: replay.reasons };
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.reasons).toEqual({});
+  const red = [255, 0, 0, 255], green = [0, 255, 0, 255];
+  expect(result.cropped).toEqual([red, green, red, green]);
+  expect(result.full).toEqual(Array(4).fill([0, 0, 255, 255]));
+});
+
+test('a bright earlier frame and the player border cannot certify a black final canvas', async ({ page }) => {
+  // Reproduce the player border without requiring any local game assets.
+  await page.setContent('<canvas width="80" height="48" style="border:1px solid #232a38;border-radius:6px;background:black"></canvas>');
+  const canvas = page.locator('canvas');
+  const sample = async () => screenPixels(page, await canvas.screenshot());
+  await canvas.evaluate(el => { el.style.background = 'blue'; });
+  expect((await sample()).max).toBe(255);
+  // A black interior must fail even though colored pixels remain at the edges.
+  await canvas.evaluate(el => { el.style.background = 'black'; });
+  expect(await sample()).toEqual({ nonBlack: 0, max: 0 });
 });

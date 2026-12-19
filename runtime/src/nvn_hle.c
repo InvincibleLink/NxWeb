@@ -374,7 +374,11 @@ static void inline_release(NvnUbImage *image) {
 #define NVN_UB_EXTRA (NVN_UB_PER_STAGE - NVN_UB_PREFIX)
 #define NVN_ATTRS 16
 #define NVN_STREAMS 16
-#define NVN_TEX_PER_STAGE 16
+/* Combined texture handles occupy c2[0x20..0x120) in eight-byte
+   increments. The separate texture table uses different bindings. */
+#define NVN_TEX_PREFIX 16
+#define NVN_TEX_PER_STAGE 32
+#define NVN_TEX_EXTRA (NVN_TEX_PER_STAGE - NVN_TEX_PREFIX)
 #define NVN_RT_COLOR 8
 typedef struct NvnCbState {
   uint64_t cb;
@@ -523,12 +527,12 @@ typedef struct {
   uint64_t vb_addr[NVN_STREAMS], vb_size[NVN_STREAMS];
   uint64_t ub_addr[NVN_STAGES][NVN_UB_PREFIX];
   uint64_t ub_size[NVN_STAGES][NVN_UB_PREFIX];
-  uint64_t tex[NVN_STAGES][NVN_TEX_PER_STAGE];
+  uint64_t tex[NVN_STAGES][NVN_TEX_PREFIX];
   uint64_t color[NVN_RT_COLOR], depth;
   float vp[4], dr[2];
   int32_t sc[4];
   /* Appended after sc on purpose: existing packet offsets stay valid. */
-  uint32_t texsnap[NVN_STAGES][NVN_TEX_PER_STAGE];
+  uint32_t texsnap[NVN_STAGES][NVN_TEX_PREFIX];
   uint32_t rtsnap[NVN_RT_COLOR], depthsnap;
   uint32_t frame;                                    /* guest presents so far */
   uint32_t color_state;                              /* NVNcolorState word */
@@ -540,12 +544,18 @@ typedef struct {
      zero and fractional clears without a sentinel or a quantization step. */
   uint32_t depth_flags;
   float depth_clear;
+  /* Append slots 16..31 without moving any existing target, depth or
+     uniform fields. Each serial still belongs to its physical binding. */
+  uint64_t extra_tex[NVN_STAGES][NVN_TEX_EXTRA];
+  uint32_t extra_texsnap[NVN_STAGES][NVN_TEX_EXTRA];
 } NvnDrawPacket;
 /* Keep the extension detectable from the existing draw-size export.
    Both ends are checked to prevent a padding change masquerading as v2. */
 _Static_assert(offsetof(NvnDrawPacket, extra_ub) == 2224 &&
                offsetof(NvnDrawPacket, depth_flags) == 3184 &&
-               sizeof(NvnDrawPacket) == 3192, "NVN depth packet extension");
+               offsetof(NvnDrawPacket, extra_tex) == 3192 &&
+               offsetof(NvnDrawPacket, extra_texsnap) == 3960 &&
+               sizeof(NvnDrawPacket) == 4344, "NVN combined texture packet extension");
 static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
 static volatile uint32_t g_draw_seq;
 typedef struct { NvnUbImage *image; uint32_t offset, size; } NvnDrawUniform;
@@ -660,8 +670,14 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   memcpy(d->vs, s->vs, sizeof d->vs);
   memcpy(d->vb_addr, s->vb_addr, sizeof d->vb_addr);
   memcpy(d->vb_size, s->vb_size, sizeof d->vb_size);
-  memcpy(d->tex, s->tex, sizeof d->tex);
-  memcpy(d->texsnap, s->texsnap, sizeof d->texsnap);
+  // The live table is contiguous within each stage. The wire format
+  // stores two stage-major halves, so bulk copying would mix stages.
+  for (unsigned stage = 0; stage < NVN_STAGES; stage++) {
+    memcpy(d->tex[stage], s->tex[stage], sizeof d->tex[stage]);
+    memcpy(d->texsnap[stage], s->texsnap[stage], sizeof d->texsnap[stage]);
+    memcpy(d->extra_tex[stage], s->tex[stage] + NVN_TEX_PREFIX, sizeof d->extra_tex[stage]);
+    memcpy(d->extra_texsnap[stage], s->texsnap[stage] + NVN_TEX_PREFIX, sizeof d->extra_texsnap[stage]);
+  }
   memcpy(d->rtsnap, s->rtsnap, sizeof d->rtsnap);
   d->depthsnap = s->depthsnap;
   d->frame = (uint32_t)g_presents;
@@ -699,6 +715,9 @@ static float g_last_clear[4];
 static uint64_t g_present_storage;
 static uint32_t g_present_snapshot;
 static uint32_t g_present_w, g_present_h;
+/* Publish the entire crop in one atomic read, even if a guest thread
+   switches images during replay. Zero selects the full source view. */
+static uint64_t g_present_crop;
 static uint64_t g_last_clear_mask;
 static int g_have_clear;
 static uint64_t g_sync_value = 1;
@@ -1001,6 +1020,7 @@ typedef struct {
 typedef struct {
   NvnWinBuilderState builder;
   uint32_t snapshot[4], next;
+  uint32_t crop[4]; /* x, y, width, height in window texture pixels */
 } NvnWinState;
 _Static_assert(sizeof(NvnWinBuilderState) <= 64, "NVNwindowBuilder opaque size");
 _Static_assert(sizeof(NvnWinState) <= 384, "NVNwindow opaque size");
@@ -1098,6 +1118,40 @@ static uint64_t proc_addr(const NvnProc *p) {
   return NVN_ENTRY_BASE + (uint64_t)(p - g_proc) * NVN_ENTRY_STRIDE;
 }
 
+/* Keep the source allocation intact. The crop is a presentation property
+   and must not change texture layout, render targets or viewport state. */
+static void window_crop(Ctx *c, NvnWinState *w, int setter) {
+  if (!w) return;
+  uint32_t words[24];
+  if (!tex_snap_read(w->snapshot[0], words)) return;
+  if (!setter) {
+    // NVNrectangle consists of four consecutive 32-bit integers.
+    uint32_t full[] = {0, 0, words[6], words[7]};
+    uint64_t out = c->x[1];
+    if (out) memcpy(nx_mem + nx_g2p(out, sizeof full, c->pc),
+                    w->crop[2] ? w->crop : full, sizeof full);
+    return;
+  }
+  uint32_t x = c->x[1], y = c->x[2], width = c->x[3], height = c->x[4];
+  // Subtract only after checking the origin. Negative guest arguments
+  // arrive as large unsigned values and cannot wrap into the valid range.
+  if (x > words[6] || y > words[7] || !width || !height ||
+      width > words[6] - x || height > words[7] - y ||
+      (x | y | width | height) > UINT16_MAX) {
+    static unsigned invalid;
+    if (__atomic_fetch_add(&invalid, 1, __ATOMIC_RELAXED) < 4)
+      fprintf(stderr, "[window-crop] invalid %u,%u %ux%u on %ux%u\n",
+              x, y, width, height, words[6], words[7]);
+    return;
+  }
+  uint32_t rect[] = {x, y, width, height};
+  memcpy(w->crop, rect, sizeof rect);
+  static unsigned changes;
+  if (__atomic_fetch_add(&changes, 1, __ATOMIC_RELAXED) < 8)
+    fprintf(stderr, "[window-crop] win=%#llx %u,%u %ux%u on %ux%u\n",
+            (unsigned long long)c->x[0], x, y, width, height, words[6], words[7]);
+}
+
 /* Object-visible semantics. Returns 1 when handled. */
 static int nvn_specific(Ctx *c, NvnProc *p) {
   const char *n = p->name;
@@ -1162,6 +1216,10 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       g_present_snapshot = window->snapshot[idx];
       g_present_storage = words[0] | (uint64_t)words[1] << 32;
       g_present_w = words[6]; g_present_h = words[7];
+      // All four validated components fit in one Wasm i64, low lane first.
+      const uint32_t *r = window->crop;
+      uint64_t crop = r[0] | (uint64_t)r[1] << 16 | (uint64_t)r[2] << 32 | (uint64_t)r[3] << 48;
+      __atomic_store_n(&g_present_crop, crop, __ATOMIC_RELEASE);
       static unsigned pn;
       if (pn++ < 8)
         fprintf(stderr, "[pres] win=%#llx idx=%u tex=%#llx snapshot=%u storage=%#llx %ux%u\n",
@@ -1170,6 +1228,7 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     } else {
       g_present_storage = 0; g_present_w = g_present_h = 0;
       g_present_snapshot = 0;
+      __atomic_store_n(&g_present_crop, 0, __ATOMIC_RELEASE);
       static unsigned invalid;
       if (invalid++ < 8)
         fprintf(stderr, "[pres] invalid window_va=%#llx index=%u lr=%#llx\n",
@@ -1989,6 +2048,10 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       name_is(n, "nvnWindowGetPresentInterval") ? (uint32_t)w->builder.interval : w->builder.count;
     return 1;
   }
+  if (name_is(n, "nvnWindowSetCrop") || name_is(n, "nvnWindowGetCrop")) {
+    window_crop(c, win_state(c, a0), name_is(n, "nvnWindowSetCrop"));
+    c->x[0] = 0; return 1;
+  }
   if (name_is(n, "nvnWindowFinalize")) {
     NvnWinState *w = win_state(c, a0); if (w) memset(w, 0, sizeof *w);
     c->x[0] = 0; return 1;
@@ -2404,6 +2467,9 @@ __attribute__((used)) uint32_t nx_nvn_window_h(void) { return 720; }
 __attribute__((used)) uint32_t nx_nvn_present_storage_lo(void) { return (uint32_t)g_present_storage; }
 __attribute__((used)) uint32_t nx_nvn_present_storage_hi(void) { return (uint32_t)(g_present_storage >> 32); }
 __attribute__((used)) uint32_t nx_nvn_present_snapshot(void) { return g_present_snapshot; }
+__attribute__((used)) uint64_t nx_nvn_present_crop(void) {
+  return __atomic_load_n(&g_present_crop, __ATOMIC_ACQUIRE);
+}
 __attribute__((used)) uint32_t nx_nvn_present_w(void) { return g_present_w; }
 __attribute__((used)) uint32_t nx_nvn_present_h(void) { return g_present_h; }
 
