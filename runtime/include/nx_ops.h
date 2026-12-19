@@ -241,6 +241,19 @@ static inline uint32_t nx_excl_store(Ctx *c, uint64_t a, uint64_t v, int size) {
      writes, after completion; failed exclusives must leave no writer record. */
   if (ok && nx_write_trace_enabled && (size == 4 || size == 8) && !(p & (size - 1)))
     nx_write_trace_span(c, a, p, (size_t)size, 1);
+  /* TEMP DEBUG: catch a successful exclusive-store write of the exact bad
+     element pointer anywhere in guest memory; the previous [d8x] watch was
+     limited to the load-task status word and did not cover stack records. */
+  if (ok && ((size == 4 && (uint32_t)v == 0xca674101u) ||
+             (size == 8 && v == 0xca674101ull))) {
+    static unsigned xb;
+    if (xb++ < 40)
+      fprintf(stderr, "[xbad] va=%#llx phys=%#llx sz=%d value=%#llx compare=%#llx ok=%u pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, (unsigned long long)p, size,
+              (unsigned long long)v, (unsigned long long)c->excl_val, (unsigned)ok,
+              (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
   /* TEMP DEBUG (A17): aligned exclusive CAS writes bypass nx_watch_store.
      Watch only the runtime-resolved load-task status field; compare physical
      addresses so a guest alias of d8+0x40 is included. This is observational

@@ -8,7 +8,9 @@ test('BC volume slices preserve raw integer blocks through a render shadow, incl
     const adapter=await navigator.gpu.requestAdapter();
     const features=[...adapter.features];
     if(!features.includes('texture-compression-bc-sliced-3d'))return {supported:false,features};
-    const device=await adapter.requestDevice({requiredFeatures:['texture-compression-bc','texture-compression-bc-sliced-3d']});
+    // Exercise the same feature negotiation as the game worker.
+    const {requestGameDevice}=await import('/runtime/web/gpu-device.js');
+    const device=await requestGameDevice(adapter);
     const errors=[];device.addEventListener('uncapturederror',e=>errors.push(e.error.message));
     const bc=device.createTexture({size:[32,32,32],dimension:'3d',mipLevelCount:6,format:'bc4-r-unorm',
       usage:GPUTextureUsage.COPY_DST|GPUTextureUsage.COPY_SRC|GPUTextureUsage.TEXTURE_BINDING});
@@ -56,4 +58,63 @@ test('BC volume slices preserve raw integer blocks through a render shadow, incl
   console.log('BC volume capability',JSON.stringify(r));
   test.skip(!r.supported,'adapter does not advertise sliced BC volumes');
   expect(r.errors).toEqual([]);expect(r.pixels).toEqual([64,0,0,255,128,0,0,255,0,0,0,255,128,0,0,255]);
+});
+
+test('replay updates BC4 volume blocks through integer views without clearing adjacent slices', async ({page}) => {
+  await page.goto('/health');
+  const result = await page.evaluate(async () => {
+    const {NvnReplayer} = await import('/runtime/web/nvn-replay.js');
+    const {requestGameDevice} = await import('/runtime/web/gpu-device.js');
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter.features.has('texture-compression-bc-sliced-3d')) return null;
+    const device = await requestGameDevice(adapter);
+    const errors = [];
+    device.addEventListener('uncapturederror', e => errors.push(e.error.message));
+    // The fragment result carries four integer words in floating registers.
+    // Include a nonzero pattern in every lane to catch numeric conversion.
+    const vs = `@vertex fn main(@builtin(vertex_index)i:u32)->@builtin(position)vec4<f32>{
+      let p=array<vec2f,3>(vec2f(-1.,-1.),vec2f(3.,-1.),vec2f(-1.,3.));return vec4f(p[i],0.,1.);}`;
+    const ps = `@fragment fn main() -> @location(0) vec4<f32> {
+      let packed = bitcast<vec4<f32>>(vec4<u32>(32896u, 1234u, 65535u, 32767u));
+      return packed;
+    }`;
+    const replay = new NvnReplayer({
+      getGpu: () => ({device,format:'rgba8unorm'}),
+      getModule: () => ({HEAPU8:new Uint8Array(65536),_nx_nvn_present_storage_lo:()=>0}),
+      getManifest: () => ({shaders:{}}),
+      compiled: new Map([['v',{code:vs}],['p',{code:ps}]]),
+      pipelines: new Map([[1,{vs:'v',ps:'p'}]]),
+    });
+    const desc = {guest:4096,host:4096,width:32,height:32,depth:32,levels:6,target:2,
+      samples:0,format:0x49,flags:0,view:{}};
+    // The render view selects one slice and mip. A plain BC4 descriptor
+    // must remain a sampled resource, never a color attachment.
+    replay.textureDesc = (_,serial) => serial === 0 ? desc : {...desc,view:{
+      format:0x2c,levels:1,layers:1,baseLevel:serial===1?0:5,minLayer:serial===1?3:0}};
+    const volume = replay.textureFor(device,0,0,'3d').tex;
+    const data = new Uint8Array(8*256).fill(64);
+    device.queue.writeTexture({texture:volume,origin:[0,0,3]},data,{bytesPerRow:256},[32,32,1]);
+    const packet = {prog:1,prim:4,count:3,va:[],vs:[],vb:[],ub:[],tex:[],vp:[],sc:[1,1,1,1]};
+    await replay.render([{...packet,rtsnap:[1]},{...packet,rtsnap:[2],sc:[0,0,1,1]}],[0,0,0,1]);
+    // Read the compressed allocation itself. Each 4x4 copy returns a single
+    // physical block, including for the last logical 1x1 mip.
+    const buffer = device.createBuffer({size:1024,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+    const enc = device.createCommandEncoder();
+    for (const [i,[mip,x,y,z]] of [[0,0,0,3],[0,4,4,3],[0,4,4,2],[5,0,0,0]].entries())
+      enc.copyTextureToBuffer({texture:volume,mipLevel:mip,origin:[x,y,z]},
+        {buffer,offset:i*256,bytesPerRow:256},[4,4,1]);
+    device.queue.submit([enc.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const bytes = buffer.getMappedRange();
+    const words = [0,1,2,3].map(i => [...new Uint16Array(bytes,i*256,4)]);
+    buffer.unmap(); buffer.destroy(); device.destroy();
+    return {errors,words,draws:replay.draws,reasons:replay.reasons,blocks:replay.bc4Writes};
+  });
+  test.skip(!result,'adapter does not support BC volumes');
+  expect(result.errors).toEqual([]);
+  expect(result.reasons).toEqual({});
+  expect(result.draws).toBe(2);
+  expect(result.blocks).toBe(2);
+  const written = [32896,1234,65535,32767];
+  expect(result.words).toEqual([Array(4).fill(0x4040), written, [0,0,0,0], written]);
 });

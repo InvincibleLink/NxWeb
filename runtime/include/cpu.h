@@ -159,6 +159,20 @@ static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) 
     extern unsigned long nx_gate_n;
     if (c->pc == 0x1df3430ull) { nx_gate_sm = r; nx_gate_scene = c->x[19]; nx_gate_n++; }
     if (c->pc == 0x1df2fd4ull) nx_gate_step = c->x[19];
+    /* TEMP DEBUG: record the descriptor at the exact external-list base load,
+       not at dispatch entry where registers may refer to another descriptor. */
+    if (c->pc == 0x24eeeb4ull) {
+      extern void nx_note_desc(uint64_t, uint32_t);
+      extern void nx_watch_list_add(uint64_t, uint32_t);
+      uint64_t desc = a - 0x88ull;
+      uint32_t count = (desc && desc + 0x84ull <= nx_mem_size) ? nx_ld32(c, desc + 0x80ull) : 0;
+      nx_note_desc(desc, (uint32_t)nx_ld32(c, 0x3c9f420ull));
+      nx_watch_list_add(r, count);
+      { static unsigned arm; if (arm++ < 32)
+          fprintf(stderr, "[dtable] desc=%#llx base=%#llx count=%u st=%u tid=%u\n",
+                  (unsigned long long)desc, (unsigned long long)r, count,
+                  (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid()); }
+    }
     /* TEMP DEBUG: the element publisher loads [node+0x20] at 0x24e8da0.
        Sample the node identity and the published pointer, highlighting the
        bit0-tagged form that crashes the consumer. */
@@ -168,25 +182,37 @@ static inline uint64_t nx_ld64(Ctx *c, uint64_t a) { if (nx_on_null_page(a, 8)) 
       extern void nx_pub_note(uint64_t, uint32_t);
       extern void nx_watch_list_add(uint64_t, uint32_t);
       extern uint64_t nx_w_narr;
-      /* The publisher's current record destination is x9, and x10 retains the
-         pre-increment record index; derive the actual array base directly. */
-      uint64_t record_i = (uint32_t)c->x[10];
-      uint64_t array_base = (c->x[9] >= record_i * 0x18ull)
-        ? c->x[9] - record_i * 0x18ull : 0;
-      if (array_base) { nx_w_narr = array_base; nx_watch_list_add(array_base, record_i + 1); }
-      uint64_t pdesc = (d12 && d12 + 0x90ull <= nx_mem_size)
-        ? nx_g2p(d12 + 0x88ull, 8, c->pc) : 0;
-      uint64_t base = pdesc ? nx_phys64(pdesc) : 0;
-      uint32_t count = (d12 && d12 + 0x84ull <= nx_mem_size) ? nx_ld32(c, d12 + 0x80ull) : 0;
+      /* x9 is the current record destination. The publisher increments
+         [desc+0x80] before calculating it, so derive the list base from that
+         post-increment count rather than the clobbered x10 register. */
+      uint64_t record_dst = c->x[9];
+      uint32_t published = (d12 && d12 + 0x84ull <= nx_mem_size) ? nx_ld32(c, d12 + 0x80ull) : 0;
+      uint64_t array_base = (published && record_dst >= (uint64_t)(published - 1) * 0x18ull)
+        ? record_dst - (uint64_t)(published - 1) * 0x18ull : 0;
+      if (array_base) {
+        nx_w_narr = array_base;
+        nx_watch_list_add(array_base, published);
+        static unsigned armn;
+        if (armn++ < 32)
+          fprintf(stderr, "[par] desc=%#llx record=%#llx base=%#llx pub=%u value=%#llx st=%u tid=%u\n",
+                  (unsigned long long)d12, (unsigned long long)record_dst,
+                  (unsigned long long)array_base, published, (unsigned long long)r,
+                  (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+      }
       if (r & 1ull)
         fprintf(stderr, "[pub*] node=%#llx value=%#llx desc=%#llx base=%#llx count=%u st=%u pc=%#llx lr=%#llx tid=%u\n",
                 (unsigned long long)node, (unsigned long long)r,
-                (unsigned long long)d12, (unsigned long long)base, count,
+                (unsigned long long)d12, (unsigned long long)array_base, published,
                 (unsigned)nx_ld32(c, 0x3c9f420ull),
                 (unsigned long long)c->pc, (unsigned long long)c->x[30], nx_host_tid());
-      nx_pub_note(d12, count);
-      nx_watch_list_add(base, count);
-      if (base) nx_w_narr = base;
+      nx_pub_note(d12, published);
+      if (r & 1ull)
+        fprintf(stderr, "[pub*] node=%#llx value=%#llx desc=%#llx base=%#llx count=%u st=%u pc=%#llx lr=%#llx tid=%u\n",
+                (unsigned long long)node, (unsigned long long)r,
+                (unsigned long long)d12, (unsigned long long)array_base, published,
+                (unsigned)nx_ld32(c, 0x3c9f420ull),
+                (unsigned long long)c->pc, (unsigned long long)c->x[30], nx_host_tid());
+      nx_pub_note(d12, published);
     }
   } return r; }
 static inline V128 nx_ld128(Ctx *c, uint64_t a) {
@@ -249,13 +275,16 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
   /* TEMP DEBUG: within the currently armed external element table, log only
      bit0-tagged pointer candidates. Ordinary valid [node+0x20] publications
      would otherwise exhaust the cap before the suspicious slot is written. */
-  /* TEMP DEBUG: watch any-width writes to record+0 in externally published
-     element arrays. This catches byte/halfword updates and reused stack-slot
-     writes, not only complete 64-bit stores. */
-  if (a >= 0x9000000ull && a < 0xa000000ull) {
+  /* TEMP DEBUG: record addresses are guest heap VAs, not SDK stack VAs.
+     Keep this filter in the observed table pages; the old 0x09... interval
+     excluded every 0x9fae... table, even after the publisher armed it.
+     Only pointer-field writes consume the quota, so flags in the remaining
+     16 bytes of each record cannot exhaust it before a partial update. */
+  if (a >= 0x9fae0000ull && a < 0x9faf0000ull) {
     extern int nx_watch_list_hit(uint64_t, unsigned, uint64_t *, uint32_t *);
     uint64_t wb=0; uint32_t wi=0;
-    if (nx_watch_list_hit(a,sz,&wb,&wi)) {
+    if (nx_watch_list_hit(a,sz,&wb,&wi) &&
+        a - (wb + (uint64_t)wi * 0x18ull) < 8) {
       static unsigned lwr;
       if (lwr++ < 240)
         fprintf(stderr, "[lwrite] base=%#llx idx=%u a=%#llx off=%#llx sz=%u old=%#llx new=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
@@ -266,15 +295,51 @@ static inline void nx_watch_store(Ctx *c, uint64_t a, unsigned sz, uint64_t v) {
                 (unsigned)nx_ld32(c,0x3c9f420ull),nx_host_tid());
     }
   }
-  /* TEMP DEBUG: narrow guest-stack element-table writes; this catches split
-     initialization even when the exact bad pointer is never stored atomically. */
-  if (a >= 0x9fae000ull && a < 0x9faf000ull && (sz == 4 || sz == 8)) {
-    static unsigned stack_slot;
-    if (stack_slot++ < 240)
-      fprintf(stderr, "[stack-slot] a=%#llx sz=%u v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
-              (unsigned long long)a, sz, (unsigned long long)v,
+  /* TEMP DEBUG: exact descriptor-base write point. stp at 0x24e88a4 writes
+     [descriptor+0x88] and the adjacent field before the flag/count settles;
+     do not require flag/count to be initialized yet. */
+  if ((c->pc == 0x24e88a4ull || c->pc == 0x24e88a0ull) && sz == 8 &&
+      (uint32_t)v >= 0x9fae2e00u && (uint32_t)v < 0x9fae3900u) {
+    static unsigned tba;
+    if (tba++ < 240)
+      fprintf(stderr, "[tbraw] a=%#llx v=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, (unsigned long long)v,
               (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+  }
+  /* TEMP DEBUG: descriptor table-base assignments. The corrupt element table
+     lives near 0x9fae0000; watch stores of that guest-VA range into candidate
+     descriptor+0x88 fields, then validate descriptor flags/count. */
+  if (sz == 8 && (uint32_t)v >= 0x9fae2e00u && (uint32_t)v < 0x9fae3000u &&
+      nx_ld32(c, 0x3c9f420ull) >= 11 && a >= 0x88ull && a <= nx_mem_size) {
+    uint64_t d = a - 0x88ull;
+    if (d >= 0x1000 && d + 0x9a <= nx_mem_size &&
+        nx_ld8(c, d + 0x98ull) == 2 && nx_ld32(c, d + 0x80ull) <= 64) {
+      static unsigned tp;
+      if (tp++ < 500)
+        fprintf(stderr, "[tbptr] desc=%#llx base=%#llx count=%u pc=%#llx lr=%#llx st=%u tid=%u\n",
+                (unsigned long long)d, (unsigned long long)(uint32_t)v,
+                (unsigned)nx_ld32(c, d + 0x80ull), (unsigned long long)c->pc,
+                (unsigned long long)c->x[30], (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
+    }
+  }
+  /* TEMP DEBUG: log every-width writes in the guest stack page holding the
+     external element table, but only during the late loader/title stages. */
+  if (a >= 0x9fae2e00ull && a < 0x9fae3800ull && sz >= 1 && sz <= 8 &&
+      nx_ld32(c, 0x3c9f420ull) >= 11) {
+    static unsigned stack_slot;
+    if (stack_slot++ < 1200) {
+      uint64_t old = 0;
+      if (a + sz <= nx_mem_size) {
+        uint64_t p = nx_g2p(a, sz, c->pc);
+        memcpy(&old, nx_mem + p, sz);
+      }
+      fprintf(stderr, "[stack-slot] a=%#llx sz=%u old=%#llx new=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
+              (unsigned long long)a, sz, (unsigned long long)old,
+              (unsigned long long)v, (unsigned long long)c->pc,
+              (unsigned long long)c->x[30],
               (unsigned)nx_ld32(c,0x3c9f420ull),nx_host_tid());
+    }
   }
   /* TEMP DEBUG: exact bad element pointer in any guest region.  The corrupt
      24-byte record is on the guest stack (not the model heap), so heap-only

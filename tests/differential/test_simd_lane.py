@@ -25,16 +25,6 @@ typedef struct { const char *name; void (*f)(Ctx *); } Ent;
 static const Ent ents[] = {
 @ENTS@
 };
-/* Optional diagnostic hooks referenced by runtime headers in local builds. */
-uint64_t nx_w_narr; int nx_w_narrn;
-void nx_note_desc(uint64_t a, uint32_t b) { (void)a; (void)b; }
-void nx_pub_note(uint64_t a, uint32_t b) { (void)a; (void)b; }
-void nx_watch_list_add(uint64_t a, uint32_t b) { (void)a; (void)b; }
-int nx_watch_list_hit(uint64_t a, unsigned sz, uint64_t *b, uint32_t *i) {
-  (void)a; (void)sz; (void)b; (void)i; return 0;
-}
-void nx_dump_descriptor_ring(void) {}
-void nx_dump_entry_ring(void) {}
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
   nx_mem_init(1 << 20);
@@ -78,6 +68,17 @@ def main() -> int:
     # ld4 over the 0x10..0x1f words: v4={10,14}, v5={11,15}, v6={12,16},
     # v7={13,17}; st1 writes {10, 0x15} then {0x12, 0x17}.
     cases = [
+        ("extract_short", "16172021222324250000000000000000"),
+        ("immediate_lanes", "ffff2d00ffff2d000081008100810081"),
+        ("zip_self", "10111213101112131415161714151617"),
+        ("reverse_words", "14151617101112130000000000000000"),
+        ("sum_self", "00000040000000400000000000000000"),
+        ("widen_bounds", "10110000121300001415000016170000"),
+        ("widen_signed", "cecdffffcac9ffffc6c5ffffc2c1ffff"),
+        # Indices 6..0 reverse the low bytes, then 255 misses the table.
+        ("tbl_short", "16151413121110000000000000000000"),
+        ("tbl_pair", "27262524232221201f1e1d1c1b1a1918"),
+        ("shift_lanes", "02030303c0c0c04000000000ffffffff"),
         ("mov_lane", "0000000018191a1b0000000014151617"),
         ("ld1_lane", "101112131011121318191a1b1c1d1e1f"),
         ("ld4_lane", "18191a1b2c2d2e2f18191a1b1c1d1e1f"),

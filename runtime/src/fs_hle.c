@@ -241,9 +241,10 @@ static uint32_t fs_read(Ctx *c, uint64_t h, uint64_t off, uint64_t buf, uint64_t
     /* Record only bytes actually returned, including short host reads. */
     if (nx_write_trace_enabled) nx_write_trace_span(c, buf, dst, (size_t)n, 3);
     /* TEMP DEBUG: direct RomFS/file reads write through host pointers and
-       bypass nx_watch_store. Scan only destinations in guest stack/model-heap
-       ranges for the exact tagged pointer under investigation. */
-    if ((dst < 0xcaa37830ull && dst + n > 0xb5a37830ull) ||
+       bypass nx_watch_store. Scan destinations in application heap, placement
+       heap and guest-stack regions for the exact tagged pointer. */
+    if ((dst < 0xcd500000ull && dst + n > 0x0a000000ull) ||
+        (dst < 0xcaa37830ull && dst + n > 0xb5a37830ull) ||
         (dst < 0x10000000ull && dst + n > 0x06000000ull)) {
       extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
       nx_scan_tagged(c, dst, n, "fsread-dst");

@@ -54,6 +54,9 @@ export function formatBinding(format) {
     case 0x38: return { kind: 'rgba8', wgsl: 'rgba8unorm-srgb' };
     case 0x6d: return { kind: 'rgbx8', wgsl: 'rgba8unorm' };
     case 0x29: return { kind: 'rgba16f', wgsl: 'rgba16float' };
+    // Keep native UNORM bytes for CPU writes and exact attachment blending.
+    // The replay checks device support before allocating this storage.
+    case 0x2a: return { kind: 'copy', wgsl: 'rgba16unorm' };
     case 0x39: return { kind: 'rgba4', wgsl: 'rgba8unorm' };
     case 0x3b: return { kind: 'rgb5a1', wgsl: 'rgba8unorm' };
     case 0x3c: return { kind: 'rgb565', wgsl: 'rgba8unorm' };

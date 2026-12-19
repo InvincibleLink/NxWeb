@@ -9,7 +9,9 @@ const prefix = process.env.NXWEB_EVIDENCE_PREFIX || '/tmp/nxweb-20261128-c3';
 const stopOnError = process.env.NXWEB_SCENE_STOP_ON_ERROR === '1';
 const requireTargetDims = process.env.NXWEB_SCENE_REQUIRE_TARGET_DIMS === '1' ||
   process.env.NXWEB_SCENE_REQUIRE_WINDOW_DIMS === '1'; // legacy diagnostic option
-const requirePresent = process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
+const requireDrawContinuity = process.env.NXWEB_SCENE_REQUIRE_DRAW_CONTINUITY === '1';
+const requireWindowProgress = process.env.NXWEB_SCENE_REQUIRE_WINDOW_PROGRESS === '1';
+const requirePresent = requireWindowProgress || process.env.NXWEB_SCENE_REQUIRE_PRESENT === '1';
 const requireLoadProgress = process.env.NXWEB_SCENE_REQUIRE_LOAD_PROGRESS === '1';
 const replayErrors = ['pipelineError','bindGroup','frameError','textureWriteDescriptor',
   'textureWriteTarget','textureWriteRegion','textureWriteData','textureWriteError','vertexConversion'];
@@ -55,6 +57,9 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         const trace=logs.slice(Math.min(cursor,logs.length)).filter((line)=>
           /\[(?:mu|tg|tx|tx2|bt|thread-snapshot|calc-node|placement-heap|pipeline-state|tex-feedback|tex-write|tex-binding|tex-target|draw-input)\]|\[gt\] thread|\[wd\] steps=/.test(line));
         return {draws:r.draws || 0,gpuErrors:r.gpuErrors?.count || 0,
+          // Distinguish capture-ring loss from decoded queue pressure.
+          waits:r.captureWaits,norm16Copies:r.norm16Copies,
+          frames:r.frames,overwritten:r.captureOverwrites,dropped:r.queueStats?.dropped,
           mixedTargetPipelines:r.mixedTargetPipelines ?? null,
           depthOnlyPasses:r.depthOnlyPasses ?? null,
           mergedVertexStreams:r.mergedVertexStreams ?? null,
@@ -143,7 +148,11 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         fs.appendFileSync(stem+'.progress.jsonl',JSON.stringify(row)+'\n');
         console.log('progress',JSON.stringify(row));
         if (stallMs && r.watchdog) {
-          const key=r.watchdog+':'+r.draws+':'+r.writes;
+          // CPU steps advance even when a guest job spins without presenting.
+          // Keep loading transitions and guest submissions as independent
+          // signs of progress while replay catches up with the guest.
+          const counters=r.watchdog.match(/\b(?:st|d40|draws|presents|clears)=\d+/g);
+          const key=[...(counters || []),r.draws,r.writes].join(':');
           if (key!==activityKey) {activityKey=key;activityAt=Date.now();}
           else if (Date.now()-activityAt>=stallMs) {
             stalled=true;await page.evaluate(()=>{window.__nxSceneStalled=true;});
@@ -174,7 +183,21 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
     const transitions = [...logs.matchAll(/\[wd\].*?steps=(\d+) st=(\d+) d40=(\d+)/g)]
       .map((m) => ({ steps: Number(m[1]), stage: Number(m[2]), task: Number(m[3]) }))
       .filter((x, i, list) => !i || x.stage !== list[i - 1].stage || x.task !== list[i - 1].task);
-    const summary = { experiment, duration, elapsedMs: Date.now() - started, stalled,
+    // Pair a readback only with the actual window writer of that replay
+    // frame. A nonzero offscreen texture or repeated frame is insufficient.
+    const writers = new Map();
+    const windowPixels = [];
+    for (const line of result.logs || []) {
+      const writer = /\[window-pass\] storage_va=(0x[\da-f]+) replay_frame_u32=(\d+) guest_frame_u32=(\d+) serial_u32=\d+ draws_u32=([1-9]\d*)/.exec(line);
+      if (writer && presentRows.some(row => row.storage === Number(writer[1])))
+        writers.set(Number(writer[2]), Number(writer[3]));
+      const read = /nvn-replay: target \d+x\d+ non-black ([\d.]+)% max (\d+) @frame (\d+)/.exec(line);
+      if (read && writers.has(Number(read[3]))) {
+        windowPixels.push({frame:Number(read[3]),guestFrame:writers.get(Number(read[3])),
+          percent:Number(read[1]),max:Number(read[2])});
+      }
+    }
+    const summary = { experiment, duration, windowPixels, elapsedMs: Date.now() - started, stalled,
       error: result.error, errors, replay, transitions, presentRows, progress, nvnFirstFrame: result.nvnFirstFrame,
       exclusiveWrites: logs.split('\n').filter((l) => l.includes('[d8x]')),
       heapEvidence,
@@ -217,6 +240,20 @@ for (const [name, duration, experiment] of [['default', 150000, 0], ['exp23', 30
         if (identities.has(key)) expect(row).toEqual(identities.get(key));
         else identities.set(key,row);
       }
+    }
+    if (requireDrawContinuity) {
+      // A missing producer export must not make a lossless run look verified.
+      expect(replay.captureWaits, 'draw credit feedback enabled').toBeGreaterThanOrEqual(0);
+      expect(replay.captureOverwrites, 'capture ring overwrites').toBe(0);
+      expect(replay.queueStats?.dropped, 'decoded packet evictions').toBe(0);
+      expect(logs).not.toContain('[draw-ring] replay timeout');
+    }
+    if (requireWindowProgress) {
+      // This gate tests activity and pixels, not recognition of a scene.
+      const visible = windowPixels.filter(row => row.max > 0 && row.percent > 0);
+      expect(visible.length, 'non-black window samples').toBeGreaterThan(1);
+      expect(visible.at(-1).guestFrame).toBeGreaterThan(visible[0].guestFrame);
+      expect(windowPixels.at(-1).max, 'last sampled window must remain non-black').toBeGreaterThan(0);
     }
     expect(replay.inlineFailures || 0).toBe(0);
     expect(replay.gpuErrors?.count, JSON.stringify(replay.gpuErrors?.messages)).toBe(0);

@@ -14,7 +14,7 @@ from capstone.arm64 import (
     ARM64_OP_REG, ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_FP, ARM64_OP_CIMM,
     ARM64_EXT_UXTB, ARM64_EXT_UXTH, ARM64_EXT_UXTW, ARM64_EXT_UXTX,
     ARM64_EXT_SXTB, ARM64_EXT_SXTH, ARM64_EXT_SXTW, ARM64_EXT_SXTX,
-    ARM64_SFT_LSL, ARM64_SFT_LSR, ARM64_SFT_ASR, ARM64_SFT_ROR,
+    ARM64_SFT_LSL, ARM64_SFT_LSR, ARM64_SFT_ASR, ARM64_SFT_ROR, ARM64_SFT_MSL,
 )
 
 # Capstone condition enum: INVALID=0, EQ=1 ... NV=16.
@@ -619,13 +619,24 @@ class Emitter:
                 return
             if mn in ("ushl", "sshl"):
                 a = vec_info(segs[1]); b = vec_info(segs[2])
-                sh = f"(c->v[{b['n']}].{imem}[c->nx_i] & {bits - 1})"
+                # Only the signed low byte selects direction and distance.
+                # Clamp arithmetic shifts to the sign bit and avoid C shifts
+                # by the operand width, including the -128 count case.
+                src = f"c->v[{a['n']}].{imem}[i]"
+                count = f"c->v[{b['n']}].{imem}[i]"
+                self.w("{ V128 result = {0};")
+                self.w(f"  for (int i = 0; i < {n}; ++i) {{")
+                self.w(f"    int shift = (int8_t){count};")
+                self.w(f"    if (shift >= 0 && shift < {bits})")
+                self.w(f"      result.{imem}[i] = ({ctype})((uint64_t){src} << shift);")
                 if mn == "ushl":
-                    val = f"((uint64_t)c->v[{a['n']}].{imem}[c->nx_i] << {sh})"
+                    self.w(f"    else if (shift < 0 && shift > -{bits})")
+                    self.w(f"      result.{imem}[i] = {src} >> -shift;")
                 else:
-                    stype = {"b": "int8_t", "h": "int16_t", "s": "int32_t", "d": "int64_t"}[el]
-                    val = f"(uint64_t)((int64_t)({stype})c->v[{a['n']}].{imem}[c->nx_i] >> {sh})"
-                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = ({ctype}){val};")
+                    self.w("    else if (shift < 0)")
+                    self.w(f"      result.{imem}[i] = (int{bits}_t){src} >> (-shift >= {bits} ? {bits - 1} : -shift);")
+                self.w("  }")
+                self.w(f"  c->v[{di['n']}] = result; }}")
                 return
             if mn in ("shl", "ushr", "sshr", "usra", "ssra") and ops[2].type == ARM64_OP_IMM:
                 a = vec_info(segs[1])
@@ -664,16 +675,20 @@ class Emitter:
                 return
             if mn in ("fmaxp", "fminp", "faddp") and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
-                half = n // 2
-                for i in range(half):
-                    op = {"fmaxp": "fmaxf" if el == "s" else "fmax",
-                          "fminp": "fminf" if el == "s" else "fmin"}[mn] if mn != "faddp" else None
-                    if mn == "faddp":
-                        self.w(f"c->v[{di['n']}].{fmem}[{i}] = c->v[{a['n']}].{fmem}[{2*i}] + c->v[{a['n']}].{fmem}[{2*i+1}];")
-                        self.w(f"c->v[{di['n']}].{fmem}[{half+i}] = c->v[{b['n']}].{fmem}[{2*i}] + c->v[{b['n']}].{fmem}[{2*i+1}];")
-                    else:
-                        self.w(f"c->v[{di['n']}].{fmem}[{i}] = {op}(c->v[{a['n']}].{fmem}[{2*i}], c->v[{a['n']}].{fmem}[{2*i+1}]);")
-                        self.w(f"c->v[{di['n']}].{fmem}[{half+i}] = {op}(c->v[{b['n']}].{fmem}[{2*i}], c->v[{b['n']}].{fmem}[{2*i+1}]);")
+                # Each half reduces adjacent pairs from one complete input.
+                # The destination can alias both sources, e.g. a dot product.
+                self.w("{ V128 result = {0};")
+                for i in range(n):
+                    src = a if i < n // 2 else b
+                    j = (2 * i) % n
+                    lanes = f"c->v[{src['n']}].{fmem}"
+                    left, right = f"{lanes}[{j}]", f"{lanes}[{j + 1}]"
+                    expr = f"{left} + {right}"
+                    if mn != "faddp":
+                        fn = mn[:-1] + ("f" if el == "s" else "")
+                        expr = f"{fn}({left}, {right})"
+                    self.w(f"  result.{fmem}[{i}] = {expr};")
+                self.w(f"  c->v[{di['n']}] = result; }}")
                 return
             if mn in ("umaxp", "smaxp", "uminp", "sminp", "umax", "smax", "umin", "smin"):
                 a = vec_info(segs[1]); b = vec_info(segs[2])
@@ -741,45 +756,37 @@ class Emitter:
                 return
             if mn == "ext":
                 a = vec_info(segs[1]); b = vec_info(segs[2]); imm = ops[3].imm
-                self.w(f"{{ /*c->nx_t*/ for (c->nx_i = 0; c->nx_i < 16; c->nx_i++) {{ c->nx_k = c->nx_i + {imm}; c->nx_t.b[c->nx_i] = (c->nx_k < 16) ? c->v[{a['n']}].b[c->nx_k] : c->v[{b['n']}].b[c->nx_k - 16]; }} c->v[{di['n']}] = c->nx_t; }}")
+                # EXT concatenates two vectors of the declared width. An 8B
+                # extraction crosses into the second register at byte eight.
+                self.w("{ V128 result = {0};")
+                self.w(f"  for (int i = 0; i < {n}; ++i) {{")
+                self.w(f"    int k = i + {imm};")
+                self.w(f"    result.b[i] = k < {n} ? c->v[{a['n']}].b[k] : c->v[{b['n']}].b[k - {n}];")
+                self.w(f"  }} c->v[{di['n']}] = result; }}")
                 return
-            if mn in ("zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2"):
-                a = vec_info(segs[1]); b = vec_info(segs[2])
+            if mn in ("zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "rev64"):
+                # Delay writeback until every source lane has been read.
+                # A short permutation also clears the upper 64 bits.
+                a = vec_info(segs[1])
+                b = vec_info(segs[2]) if mn != "rev64" else None
                 half = n // 2
-                self.w("{")
-                self.indent += 1
+                part = int(mn.endswith("2"))
+                self.w("{ V128 result = {0};")
                 for i in range(n):
-                    if mn.startswith("zip"):
-                        src = a if (i % 2 == (0 if mn == "zip1" else 1)) else b
-                        j = (i // 2) + (half if mn == "zip2" else 0)
-                        self.w(f"c->v[{di['n']}].{imem}[{i}] = c->v[{src['n']}].{imem}[{j}];")
+                    if mn == "rev64":
+                        # Reverse elements within each 64-bit group, preserving
+                        # the byte order inside each halfword or word.
+                        src, j = a, i ^ (64 // bits - 1)
                     elif mn.startswith("uzp"):
                         src = a if i < half else b
-                        j = (i % half) * 2 + (0 if mn == "uzp1" else 1)
-                        self.w(f"c->v[{di['n']}].{imem}[{i}] = c->v[{src['n']}].{imem}[{j}];")
-                    else:  # trn
+                        j = (i % half) * 2 + part
+                    else:
+                        # ZIP interleaves one half of each register. TRN
+                        # alternates the even or odd lanes of both registers.
                         src = a if i % 2 == 0 else b
-                        j = (i // 2) * 2 + (0 if mn == "trn1" else 1)
-                        self.w(f"c->v[{di['n']}].{imem}[{i}] = c->v[{src['n']}].{imem}[{j}];")
-                self.indent -= 1
-                self.w("}")
-                return
-            if mn == "rev64":
-                a = vec_info(segs[1])
-                self.w("{")
-                self.indent += 1
-                for g in range(16 // 8):
-                    for j in range(8):
-                        self.w(f"c->v[{di['n']}].b[{g*8+j}] = c->v[{a['n']}].b[{g*8+7-j}];")
-                self.indent -= 1
-                self.w("}")
-                return
-            if mn == "faddp" and fmem:
-                a = vec_info(segs[1]); b = vec_info(segs[2])
-                if el == "s":
-                    self.w(f"{{ /*c->nx_t*/ for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fs[c->nx_i] = c->v[{a['n']}].fs[2*c->nx_i] + c->v[{a['n']}].fs[2*c->nx_i+1]; for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fs[{n//2}+c->nx_i] = c->v[{b['n']}].fs[2*c->nx_i] + c->v[{b['n']}].fs[2*c->nx_i+1]; c->v[{di['n']}] = c->nx_t; }}")
-                else:
-                    self.w(f"{{ /*c->nx_t*/ for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fd[c->nx_i] = c->v[{a['n']}].fd[2*c->nx_i] + c->v[{a['n']}].fd[2*c->nx_i+1]; for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->nx_t.fd[{n//2}+c->nx_i] = c->v[{b['n']}].fd[2*c->nx_i] + c->v[{b['n']}].fd[2*c->nx_i+1]; c->v[{di['n']}] = c->nx_t; }}")
+                        j = i // 2 + half * part if mn.startswith("zip") else (i // 2) * 2 + part
+                    self.w(f"  result.{imem}[{i}] = c->v[{src['n']}].{imem}[{j}];")
+                self.w(f"  c->v[{di['n']}] = result; }}")
                 return
             if mn in ("bsl", "bit", "bif"):
                 a = vec_info(segs[1]); b = vec_info(segs[2])
@@ -809,8 +816,19 @@ class Emitter:
                 self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = (c->v[{a['n']}].{fmem}[c->nx_i] {cmp} {rhs}) ? ~0ull : 0;")
                 return
             if mn == "tbl":
-                a = vec_info(segs[1].replace("{", "").replace("}", "")); b = vec_info(segs[2])
-                self.w(f"for (c->nx_i = 0; c->nx_i < {n}; c->nx_i++) {{ c->nx_k = c->v[{b['n']}].b[c->nx_i]; c->v[{di['n']}].b[c->nx_i] = (c->nx_k < 16) ? c->v[{a['n']}].b[c->nx_k] : 0; }}")
+                # Capstone exposes each table register separately. The last
+                # operand holds indices, even when the table wraps past v31.
+                # Delay writeback for in-place permutations. Zero initialization
+                # covers invalid indices and the upper half of an 8B result.
+                first = int(ins.reg_name(ops[1].reg)[1:])
+                index = int(ins.reg_name(ops[-1].reg)[1:])
+                size = 16 * (len(ops) - 2)
+                self.w("{ V128 result = {0};")
+                self.w(f"  for (int i = 0; i < {n}; ++i) {{")
+                self.w(f"    unsigned k = c->v[{index}].b[i];")
+                self.w(f"    if (k < {size}) result.b[i] = c->v[({first} + (k >> 4)) & 31].b[k & 15];")
+                self.w("  }")
+                self.w(f"  c->v[{di['n']}] = result; }}")
                 return
             if mn in ("frecps", "frsqrts") and fmem:
                 a = vec_info(segs[1]); b = vec_info(segs[2])
@@ -851,7 +869,8 @@ class Emitter:
                     self.indent -= 1
                     self.w("}")
                     return
-            if mn in ("xtn", "xtn2", "sxtl", "uxtl", "sshll", "ushll"):
+            if mn in ("xtn", "xtn2", "sxtl", "uxtl", "sshll", "ushll",
+                      "sxtl2", "uxtl2", "sshll2", "ushll2"):
                 a = vec_info(segs[1])
                 if a is None:
                     raise NotImplementedError(mn)
@@ -865,11 +884,16 @@ class Emitter:
                     mask = (1 << (srcbits // 2)) - 1
                     self.w(f"for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->v[{di['n']}].{imem}[{off}+c->nx_i] = (uint{srcbits//2}_t)(c->v[{a['n']}].{aim}[c->nx_i] & {mask:#x}ull);")
                     return
-                # widening: dst lanes are half the source lanes, source element is half dst width
-                shift = ins.operands[2].imm if len(ins.operands) > 2 and ins.operands[2].type == ARM64_OP_IMM else 0
-                dstbits = srcbits * 2
-                signed = mn.startswith(("sxtl", "sshll"))
-                self.w(f"for (c->nx_i = 0; c->nx_i < {n//2}; c->nx_i++) c->v[{di['n']}].{imem}[c->nx_i] = ({'int%d_t' % dstbits if signed else 'uint%d_t' % dstbits})(c->v[{a['n']}].{aim}[c->nx_i] << {shift});")
+                # n already counts destination lanes. Snapshot the source so
+                # widening an overlapping register cannot overwrite unread lanes.
+                # Extend signed inputs first, then shift as unsigned to avoid
+                # undefined behavior for negative values and shifts beyond 31.
+                shift = ops[2].imm if len(ops) > 2 and ops[2].type == ARM64_OP_IMM else 0
+                offset = n if mn.endswith("2") else 0
+                cast = f"int{srcbits}_t" if mn.startswith("s") else f"uint{srcbits}_t"
+                self.w(f"{{ V128 source = c->v[{a['n']}];")
+                self.w(f"  for (int i = 0; i < {n}; ++i)")
+                self.w(f"    c->v[{di['n']}].{imem}[i] = ({ctype})((uint64_t)({cast})source.{aim}[i + {offset}] << {shift}); }}")
                 return
             if mn in ("sqadd", "sqsub"):
                 a = vec_info(segs[1]); b = vec_info(segs[2])
@@ -2128,10 +2152,18 @@ class Emitter:
             dst = ops[0]
             n = int(ins.reg_name(dst.reg)[1:])
             imm = ops[1].imm
-            # Common: all zero (2d/16b). Otherwise broadcast the low byte.
+            # Capstone expands the D mask, but H/S immediates still carry
+            # their shift. MSL fills the vacated low bits with ones.
+            info = vec_info(ins.op_str.split(",")[0])
+            elem, lanes = (info["elem"], info["lanes"]) if info else ("d", 1)
+            shift = ops[1].shift
+            imm <<= shift.value
+            if shift.type == ARM64_SFT_MSL:
+                imm |= (1 << shift.value) - 1
+            imm &= (1 << {"b": 8, "h": 16, "s": 32, "d": 64}[elem]) - 1
             self.w(f"c->v[{n}] = (V128){{0}};")
             if imm:
-                self.w(f"for (c->nx_i = 0; c->nx_i < 16; c->nx_i++) c->v[{n}].b[c->nx_i] = {imm & 0xFF:#x};")
+                self.w(f"for (int i = 0; i < {lanes}; ++i) c->v[{n}].{elem}[i] = {imm:#x}ull;")
             return
         if mn == "dup":
             self.emit_dup(ins)

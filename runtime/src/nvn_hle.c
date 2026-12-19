@@ -399,6 +399,8 @@ typedef struct NvnCbState {
   uint32_t color_state;
   /* A bound but disabled test differs from a legacy packet with no state. */
   uint32_t depth_state;
+  /* TEMP DEBUG: commands recorded right after binding the composite target. */
+  uint32_t watch44;
   uint64_t blend_state;
   NvnUbBinding *inline_uniforms;
   struct NvnCbState *next;
@@ -552,11 +554,48 @@ static uint8_t g_uniform_scratch[NVN_INLINE_BYTES];
 static uint32_t g_uniform_scratch_version;
 static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence);
 
+#ifdef __wasm__
+/* Only an active replay consumer publishes a limit. Zero leaves native
+   diagnostics and replay-disabled workers free to run without a reader. */
+static uint32_t g_draw_limit, g_draw_waits;
+
+__attribute__((used)) uint32_t nx_nvn_draw_limit(uint32_t limit) {
+  uint32_t old = __atomic_exchange_n(&g_draw_limit, limit, __ATOMIC_RELEASE);
+  if (old != limit) __builtin_wasm_memory_atomic_notify((int *)&g_draw_limit, 0x7fffffff);
+  return __atomic_load_n(&g_draw_waits, __ATOMIC_RELAXED);
+}
+#endif
+
+/* Both depth clears and ordinary packets reserve space under the same lock.
+   Waiting with the lock held would block uniform snapshot reads in the
+   consumer. Recheck after waking, as multiple producers can race for a slot. */
+static void lock_draw_slot(void) {
+  obj_lock();
+#ifdef __wasm__
+  uint32_t limit = __atomic_load_n(&g_draw_limit, __ATOMIC_ACQUIRE);
+  while (limit && __atomic_load_n(&g_draw_seq, __ATOMIC_RELAXED) >= limit) {
+    obj_unlock();
+    __atomic_fetch_add(&g_draw_waits, 1, __ATOMIC_RELAXED);
+    int status = __builtin_wasm_memory_atomic_wait32((int *)&g_draw_limit, (int)limit, 1000000000LL);
+    /* If the worker disappears, resume the bounded ring until a consumer
+       publishes fresh space. Never cancel a newer limit on a timeout. */
+    if (status == 2 && __atomic_compare_exchange_n(&g_draw_limit, &limit, 0, 0,
+                                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      static unsigned timeouts;
+      if (__atomic_fetch_add(&timeouts, 1, __ATOMIC_RELAXED) < 4)
+        fprintf(stderr, "[draw-ring] replay timeout limit_u32=%u\n", limit);
+    }
+    obj_lock();
+    limit = __atomic_load_n(&g_draw_limit, __ATOMIC_ACQUIRE);
+  }
+#endif
+}
+
 /* A clear occupies a ring slot, but carries no shader or resource bindings.
    Invalidate the prior sequence before recycling any referenced images.
    Leave the slot unpublished until every field, including frame, is set. */
 static void nvn_capture_depth_clear(const NvnCbState *s, float value) {
-  obj_lock();
+  lock_draw_slot();
   unsigned sequence = __atomic_fetch_add(&g_draw_seq, 1, __ATOMIC_RELAXED) + 1;
   unsigned slot = (sequence - 1) % NVN_DRAW_SLOTS;
   NvnDrawPacket *d = &g_draws[slot];
@@ -584,7 +623,7 @@ static void nvn_capture_depth_clear(const NvnCbState *s, float value) {
 static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
                              uint32_t itype, uint32_t count, uint32_t instances,
                              uint32_t first, uint64_t index_addr) {
-  obj_lock();
+  lock_draw_slot();
   unsigned slot = __atomic_fetch_add(&g_draw_seq, 1, __ATOMIC_RELAXED);
   NvnDrawPacket *d = &g_draws[slot % NVN_DRAW_SLOTS];
   __atomic_store_n(&d->seq, 0, __ATOMIC_RELEASE);
@@ -636,11 +675,19 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   /* Overwrite both extension fields on ring wrap, including unbound draws. */
   d->depth_flags = s->depth_state;
   d->depth_clear = 0;
+  /* TEMP DEBUG: commands after binding the composite. Logging waits for
+     obj_unlock; pthread stdio may proxy to JS, which also reads snapshots. */
+  int w44 = (int)s->watch44;
+  if (w44) s->watch44--;
   NvnDrawPacket diagnostic = *d;
   __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
   obj_unlock();
   // pthread stdio may proxy to the JS worker, which also reads snapshots.
   // Never hold obj_lock while logging or waiting for that proxy.
+  if (w44)
+    fprintf(stderr, "[w44] draw prog=%#llx count=%u rt0=%u cb=%#llx left=%d\n",
+            (unsigned long long)diagnostic.prog, diagnostic.count,
+            diagnostic.rtsnap[0], (unsigned long long)diagnostic.cb, w44 - 1);
   nvn_log_draw_inputs(&diagnostic, slot + 1);
 }
 /* The guest's latest clear colour and the swapchain cursor. The queue executes
@@ -659,7 +706,7 @@ static uint64_t g_sync_value = 1;
 /* Shader keys of the programs the guest sets. The host reads this ring and
    resolves each key against the prebuilt WGSL cache (Phase C2). 64 bytes per
    entry, read by the worker as a typed array over the wasm heap. */
-#define NVN_SHADER_KEYS 8192   /* 64 B each: 512 KiB; bursts of new keys must not overwrite unread slots */
+#define NVN_SHADER_KEYS 65536  /* 64 B each: 4 MiB; bursts of new keys must not overwrite unread slots */
 typedef struct {
   uint64_t prog;      /* NVNprogram handle */
   uint32_t stage;     /* the control section's +0x714 word */
@@ -699,74 +746,114 @@ static void nvn_log_draw_inputs(const NvnDrawPacket *d, uint32_t sequence) {
           keys[0], keys[1], nx_host_tid());
 }
 
+/* The SBF tag can be unaligned. Only inspect direct, backed guest memory
+   here, including when testing a speculative pool-relative address. */
+static int nvn_sbf_at(uint64_t addr, uint32_t len) {
+  uint32_t magic;
+  if (addr < NX_NULL_PAGE || addr >= NX_ALIAS_BASE || len < sizeof magic ||
+      addr + len > nx_mem_size) return 0;
+  memcpy(&magic, nx_mem + addr, sizeof magic);
+  return magic == 0x12345678u;
+}
+
 /* sha256(control[:key_len] || code[:code_len]) — the name the translator's
    prebuilt output carries (games/totk/.../nvn_mtl.m shader_key_of). */
 static void nvn_record_shader_key(Ctx *c, uint64_t prog, int idx, uint64_t control, uint64_t data) {
-  if (!control || !data || control >= NX_ALIAS_BASE || data >= NX_ALIAS_BASE) return;
-  if (control + 0x720 > nx_mem_size) return;
+  /* TEMP DEBUG: why a window-chain program has no shader keys. */
+  if (prog == 0xa538a278ull) {
+    static unsigned pss;
+    if (pss++ < 8)
+      fprintf(stderr, "[pss0] idx=%d control=%#llx data=%#llx\n", idx,
+              (unsigned long long)control, (unsigned long long)data);
+  }
+  if (!control || !data || control >= NX_ALIAS_BASE || data >= NX_ALIAS_BASE) {
+    { static unsigned gd0; if (gd0++ < 20)
+        fprintf(stderr, "[skdrop] prog=%#llx idx=%d reason=ptr control=%#llx data=%#llx\n",
+                (unsigned long long)prog, idx, (unsigned long long)control, (unsigned long long)data); }
+    if (prog == 0xa538a278ull) {
+      static unsigned d0;
+      if (d0++ < 4) fprintf(stderr, "[pss-drop] bad control/data\n");
+    }
+    return;
+  }
+  if (control + 0x720 > nx_mem_size) {
+    if (prog == 0xa538a278ull) {
+      static unsigned d1;
+      if (d1++ < 4) fprintf(stderr, "[pss-drop] control range\n");
+    }
+    return;
+  }
   uint64_t ch = nx_g2p(control, 0x720, c->pc);
   uint32_t size, len, stage;
   memcpy(&size, nx_mem + ch + 0x20, 4);
   memcpy(&len, nx_mem + ch + 0x704, 4);
   memcpy(&stage, nx_mem + ch + 0x714, 4);
   uint32_t key_len = (size >= 0x7cc && size < 0x880) ? size : 0x880;
-  if (!len || len > (16u << 20) || stage > 5) return;
-  if (control + key_len > nx_mem_size || data + len > nx_mem_size) return;
+  if (!len || len > (16u << 20) || stage > 5) {
+    { static unsigned gd2; if (gd2++ < 20)
+        fprintf(stderr, "[skdrop] prog=%#llx idx=%d reason=len len=%u stage=%u\n",
+                (unsigned long long)prog, idx, len, stage); }
+    if (prog == 0xa538a278ull) {
+      static unsigned d2;
+      if (d2++ < 4) fprintf(stderr, "[pss-drop] len=%u stage=%u\n", len, stage);
+    }
+    return;
+  }
+  if (control + key_len > nx_mem_size || data + len > nx_mem_size) {
+    if (prog == 0xa538a278ull) {
+      static unsigned d3;
+      if (d3++ < 4) fprintf(stderr, "[pss-drop] hash range control=%#llx data=%#llx len=%u\n",
+                            (unsigned long long)control, (unsigned long long)data, len);
+    }
+    return;
+  }
   uint64_t kh = nx_g2p(control, key_len, c->pc);
-  /* The guest caches a shader's data address before the pool it lives in is
-     registered, so a small value is a pool-relative offset rather than a
-     pointer. Resolve it against the pool whose storage carries the SBF header
-     (0x12345678) at that offset. Values above 0x10000 are real addresses. */
+  /* A pool-relative offset is local to its allocation. Multiple programs
+     can use the same offset and distinct SBF payloads. Resolve each binding
+     against live pools, preferring the closest matching one to the program. */
   uint64_t code = data;
-  if (data < 0x10000000ull) {
-    static struct { uint64_t data, code; } ocache[64];
-    static unsigned ocache_n;
-    for (unsigned i = 0; i < ocache_n && i < 64; i++)
-      if (ocache[i].data == data) { code = ocache[i].code; break; }
-    if (code == data) {
-      /* Several pools start with an SBF archive at the same offset; the one
-         holding this program's shader is the allocation nearest the program. */
-      uint64_t best = 0, bestd = ~0ull;
-      for (unsigned k = 0; k < g_obj_count; k++) {
-        NvnObj *p = &g_obj[k];
-        if (p->kind != O_MEMPOOL || !p->a || p->a >= NX_ALIAS_BASE) continue;
-        uint64_t cand = p->a + data;
-        if (cand + len > nx_mem_size) continue;
-        uint32_t magic;
-        memcpy(&magic, nx_mem + cand, 4);
-        if (magic != 0x12345678u) continue;
-        uint64_t d = cand > prog ? cand - prog : prog - cand;
-        if (d < bestd) { bestd = d; best = cand; }
-      }
-      if (best) code = best;
-      if (!best) {
-        /* Bounded diagnosis: a pool-relative data pointer that matched no
-           mempool (compute shaders currently end up here and hash zeros).
-           Print the pointer and candidate object bases once per slot. */
-        static unsigned unmatch;
-        if (unmatch++ < 8) {
-          fprintf(stderr, "[sk] unresolved data=%#llx prog=%#llx len=%u stage=%u\n",
-                  (unsigned long long)data, (unsigned long long)prog, len, stage);
-          unsigned shown = 0;
-          for (unsigned k = 0; k < g_obj_count && shown < 8; k++) {
-            NvnObj *p = &g_obj[k];
-            if (!p->a || p->a >= NX_ALIAS_BASE) continue;
-            if (p->kind != O_MEMPOOL && p->kind != O_BUFFER) continue;
-            fprintf(stderr, "[sk]  kind=%u a=%#llx b=%#llx c=%#llx\n",
-                    (unsigned)p->kind, (unsigned long long)p->a,
-                    (unsigned long long)p->b, (unsigned long long)p->c);
-            shown++;
-          }
+  if (data < 0x10000000ull && !nvn_sbf_at(data, len)) {
+    uint64_t best = 0, bestd = ~0ull;
+    for (unsigned k = 0; k < g_obj_count; k++) {
+      NvnObj *p = &g_obj[k];
+      /* Ignore lookalike headers in the next allocation. An unknown
+         pool size still needs to pass the guest memory bounds check. */
+      if (p->kind != O_MEMPOOL || !p->a || p->a >= NX_ALIAS_BASE ||
+          (p->b && data + len > p->b)) continue;
+      uint64_t cand = p->a + data;
+      uint64_t d = cand > prog ? cand - prog : prog - cand;
+      if (d < bestd && nvn_sbf_at(cand, len)) { bestd = d; best = cand; }
+    }
+    if (best) code = best;
+    if (!best) {
+      /* Bounded diagnosis: a pool-relative data pointer that matched no
+         mempool (compute shaders currently end up here and hash zeros).
+         Print the pointer and candidate object bases once per slot. */
+      static unsigned unmatch;
+      if (unmatch++ < 8) {
+        fprintf(stderr, "[sk] unresolved data=%#llx prog=%#llx len=%u stage=%u\n",
+                (unsigned long long)data, (unsigned long long)prog, len, stage);
+        unsigned shown = 0;
+        for (unsigned k = 0; k < g_obj_count && shown < 8; k++) {
+          NvnObj *p = &g_obj[k];
+          if (!p->a || p->a >= NX_ALIAS_BASE) continue;
+          if (p->kind != O_MEMPOOL && p->kind != O_BUFFER) continue;
+          fprintf(stderr, "[sk]  kind=%u a=%#llx b=%#llx c=%#llx\n",
+                  (unsigned)p->kind, (unsigned long long)p->a,
+                  (unsigned long long)p->b, (unsigned long long)p->c);
+          shown++;
         }
-      }
-      if (code != data && ocache_n < 64) {
-        ocache[ocache_n].data = data;
-        ocache[ocache_n].code = code;
-        ocache_n++;
       }
     }
   }
-  if (code + len > nx_mem_size) return;
+  if (code + len > nx_mem_size) {
+    if (prog == 0xa538a278ull) {
+      static unsigned d4;
+      if (d4++ < 4) fprintf(stderr, "[pss-drop] resolved code range code=%#llx len=%u\n",
+                            (unsigned long long)code, len);
+    }
+    return;
+  }
   uint64_t dh = nx_g2p(code, len, c->pc);
   nx_sha256_ctx sc;
   uint8_t md[32];
@@ -781,6 +868,15 @@ static void nvn_record_shader_key(Ctx *c, uint64_t prog, int idx, uint64_t contr
   memcpy(e->key, md, 32);
   e->control = control;
   e->code = code;
+  if (prog == 0xa538a278ull) { /* TEMP DEBUG */
+    static unsigned pss1;
+    if (pss1++ < 4) {
+      char hex[17];
+      for (int j = 0; j < 8; j++) snprintf(hex + j * 2, 3, "%02x", md[j]);
+      fprintf(stderr, "[pss1] stage=%u key=%s control=%#llx code=%#llx\n",
+              stage, hex, (unsigned long long)control, (unsigned long long)code);
+    }
+  }
   /* Publish last with a release store: the host scans the ring and treats a
      seq above its high-water mark as a complete record. */
   uint32_t seq = __atomic_add_fetch(&g_shader_key_seq, 1, __ATOMIC_RELAXED);
@@ -1206,8 +1302,19 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     if (o && b) { o->a = b->a; o->b = b->b; o->c = b->c; }
     c->x[0] = 1; return 1;
   }
-  if (name_is(n, "nvnMemoryPoolGetCpuAddress") || name_is(n, "nvnMemoryPoolGetGpuAddress")) {
-    NvnObj *o = nvn_obj(a0, O_MEMPOOL, 0); c->x[0] = o ? o->a : 0; return 1;
+  if (name_is(n, "nvnMemoryPoolGetCpuAddress") || name_is(n, "nvnMemoryPoolGetGpuAddress") ||
+      name_is(n, "nvnMemoryPoolGetBufferAddress")) {
+    /* Shader tables add byte offsets to this base, including offset zero.
+       Keep it in the same guest address space as nvnBufferGetAddress. */
+    NvnObj *o = nvn_obj(a0, O_MEMPOOL, 0);
+    c->x[0] = o ? o->a : 0;
+    if (name_is(n, "nvnMemoryPoolGetBufferAddress")) {
+      static unsigned reported;
+      if (reported++ < 4)
+        fprintf(stderr, "[nvn-pool] pool=%#llx base=%#llx\n",
+                (unsigned long long)a0, (unsigned long long)c->x[0]);
+    }
+    return 1;
   }
   if (name_is(n, "nvnMemoryPoolGetSize")) {
     NvnObj *o = nvn_obj(a0, O_MEMPOOL, 0); c->x[0] = o ? o->b : 0; return 1;
@@ -1291,10 +1398,12 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
         tex_guest_addr(a1 + a3, (size_t)a4, &d) && tex_guest_addr(a5, (size_t)a4, &source);
       if (valid) {
         { extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
-          nx_scan_tagged(c, source, a4, "nvn-ub"); }
+          nx_scan_tagged(c, source, a4, "nvn-ub-src"); }
         memmove(nx_mem + d, nx_mem + source, (size_t)a4);
         /* NVN update destinations may alias the watched workspace. */
         if (nx_write_trace_enabled) nx_write_trace_span(c, a1 + a3, d, (size_t)a4, 4);
+        { extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
+          nx_scan_tagged(c, d, a4, "nvn-ub-dst"); }
         inline_update(cb_state(a0), a1, a2, a3, a4, nx_mem + d);
       }
       else {
@@ -1949,9 +2058,23 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
        reserved word, making the stride 0x18. */
     int cnt = (int)a1;
     unsigned stride = name_is(n, "nvnProgramSetShadersExt") ? 24u : 16u;
+    { /* TEMP DEBUG: program ids registered through SetShaders. */
+      static unsigned ssAll;
+      if (ssAll++ < 20000)
+        fprintf(stderr, "[ss] p=%#llx cnt=%d stride=%u a2=%#llx\n",
+                (unsigned long long)a0, cnt, stride, (unsigned long long)a2);
+    }
     if (cnt >= 0 && cnt <= 6 && a2 + (uint64_t)cnt * stride <= nx_mem_size) {
       for (int i = 0; i < cnt; i++) {
         uint64_t p = nx_g2p(a2 + (uint64_t)i * stride, stride, c->pc);
+        { /* TEMP DEBUG: stage pointers passed to SetShaders. */
+          static unsigned ssi;
+          if (ssi++ < 20000)
+            fprintf(stderr, "[ssi] p=%#llx i=%d data=%#llx ctrl=%#llx\n",
+                    (unsigned long long)a0, i,
+                    (unsigned long long)*(uint64_t *)(nx_mem + p),
+                    (unsigned long long)*(uint64_t *)(nx_mem + p + 8));
+        }
         nvn_record_shader_key(c, a0, i,
                               *(uint64_t *)(nx_mem + p + 8),   /* control */
                               *(uint64_t *)(nx_mem + p));      /* data */
@@ -2101,10 +2224,40 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     }
     s->depth = a4;
     s->depthsnap = a4 ? tex_snap_intern_view(c, a4, a5) : 0;
+    { /* TEMP DEBUG: is the window's 1280x720 composite bound as a target? */
+      static unsigned rtl;
+      if (rtl < 200 && nx_ld32(c, 0x3c9f420ull) >= 10) {
+        for (uint64_t i = 0; i < s->ncolor; i++) {
+          uint32_t w2[24];
+          if (s->rtsnap[i] && tex_snap_read(s->rtsnap[i], w2) &&
+              (w2[0] | (uint64_t)w2[1] << 32) == 0x9d36ae00ull) s->watch44 = 6;
+        }
+        for (uint64_t i = 0; i < s->ncolor && rtl < 24; i++) {
+          uint32_t w[24];
+          if (!s->rtsnap[i] || !tex_snap_read(s->rtsnap[i], w)) continue;
+          uint64_t g = w[0] | (uint64_t)w[1] << 32;
+          if (g != 0x9d36ae00ull) continue;
+          rtl++;
+          fprintf(stderr, "[rtb] slot=%llu serial=%u guest=%#llx %ux%u fmt=%#x st=%u cb=%#llx\n",
+                  (unsigned long long)i, s->rtsnap[i], (unsigned long long)g,
+                  w[6], w[7], w[4], (unsigned)nx_ld32(c, 0x3c9f420ull),
+                  (unsigned long long)a0);
+        }
+      }
+    }
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnCommandBufferClearColor") || name_is(n, "nvnCommandBufferClearColori") ||
       name_is(n, "nvnCommandBufferClearColorui")) {
+    { /* TEMP DEBUG: clear right after binding the composite */
+      NvnCbState *cs = cb_state(a0);
+      if (cs->watch44) {
+        cs->watch44--;
+        fprintf(stderr, "[w44] clear mask=%#llx rt0=%u cb=%#llx left=%u\n",
+                (unsigned long long)a1, cs->rtsnap[0],
+                (unsigned long long)a0, cs->watch44);
+      }
+    }
     if (a2 > 0x1000 && a2 + 16 <= nx_mem_size) {
       uint64_t p = nx_g2p(a2, 16, c->pc);
       if (name_has(n, "Colori")) {

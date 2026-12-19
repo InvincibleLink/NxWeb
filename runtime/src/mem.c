@@ -31,6 +31,7 @@ struct NxWriteCell {
   struct NxWriteEvent events[NX_WRITE_TRACE_HISTORY];
 };
 static struct NxWriteCell nx_write_cells[NX_WRITE_TRACE_BYTES / 8];
+static unsigned nx_hkpool_log; /* TEMP DEBUG */
 /* Gaps in one cell's sequence are normal: numbering is shared by all cells. */
 static uint64_t nx_write_base, nx_write_end, nx_write_seq;
 volatile unsigned nx_write_trace_enabled;
@@ -96,6 +97,14 @@ static void nx_write_trace_append(Ctx *c, uint64_t va, uint64_t cell,
     .size = size, .tid = nx_host_tid(), .kind = kind, .sp = sp, .stack_word = stack_word,
   };
   __atomic_clear(&slot->lock, __ATOMIC_RELEASE);
+  if ((cell == 0xed1f058ull || cell == 0xed1f010ull) &&
+      __atomic_fetch_add(&nx_hkpool_log, 1, __ATOMIC_RELAXED) < 40)
+    fprintf(stderr, "[hkw] cell=%#llx pc=%#llx lr=%#llx size=%u value=%#llx tid=%u sp=%#llx x0=%#llx x1=%#llx x2=%#llx\n",
+            (unsigned long long)cell, (unsigned long long)c->pc,
+            (unsigned long long)c->x[30], size,
+            (unsigned long long)snapshot, nx_host_tid(),
+            (unsigned long long)c->sp, (unsigned long long)c->x[0],
+            (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
 }
 
 /* Lifted SIMD stores arrive as two eight-byte halves via nx_st128.
@@ -227,6 +236,46 @@ __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, con
     fprintf(stderr, "[nx] tail x25=%#llx x26=%#llx x27=%#llx x28=%#llx\n",
             (unsigned long long)c->x[25], (unsigned long long)c->x[26],
             (unsigned long long)c->x[27], (unsigned long long)c->x[28]);
+    if (pc == 0x3041c08ull) { /* TEMP DEBUG: Havok string-map pool lookup. */
+      uint64_t thisp = 0;
+      memcpy(&thisp, nx_mem + c->sp + 0x10, 8);
+      uint64_t pool = 0;
+      if (thisp && thisp + 0x100 <= nx_mem_size) memcpy(&pool, nx_mem + thisp + 0xf8, 8);
+      fprintf(stderr, "[nx] havok this=%#llx pool=%#llx sp=%#llx x19=%#llx\n",
+              (unsigned long long)thisp, (unsigned long long)pool,
+              (unsigned long long)c->sp, (unsigned long long)c->x[19]);
+      if (thisp && thisp + 0x100 <= nx_mem_size) {
+        nx_write_trace_dump(thisp + 0xf8, 0x20);
+        for (int i = -2; i < 8; i++) {
+          uint64_t w; memcpy(&w, nx_mem + thisp + 0xf8 + (int64_t)i * 8, 8);
+          fprintf(stderr, "[nx]   this+%#x=%#llx\n", 0xf8 + i * 8, (unsigned long long)w);
+        }
+      }
+    }
+    if (pc == 0x2ed479cull) { /* TEMP DEBUG: TLS value's +0x58 object. */
+      uint64_t p = c->x[0];
+      fprintf(stderr, "[nx] tls-obj p=%#llx\n", (unsigned long long)p);
+      if (p && p + 0x80 <= nx_mem_size) {
+        for (int i = -4; i < 16; i++) {
+          uint64_t w; memcpy(&w, nx_mem + p + (int64_t)i * 8, 8);
+          fprintf(stderr, "[nx]   tls-obj[%+#x]=%#llx\n", i * 8, (unsigned long long)w);
+        }
+      }
+    }
+    if (pc == 0x3040f34ull) { /* TEMP DEBUG: wild call through [[x27]+0x70]. */
+      uint64_t p27 = c->x[27];
+      if (p27 && p27 + 8 <= nx_mem_size) {
+        uint64_t vt = 0; memcpy(&vt, nx_mem + p27, 8);
+        fprintf(stderr, "[nx] x27 obj=%#llx vt=%#llx\n",
+                (unsigned long long)p27, (unsigned long long)vt);
+        if (vt >= 0x1000000ull && vt + 0x90 <= nx_mem_size) {
+          for (int i = 0; i < 18; i++) {
+            uint64_t w; memcpy(&w, nx_mem + vt + (uint64_t)i * 8, 8);
+            fprintf(stderr, "[nx]   x27vt[%#x]=%#llx\n", i * 8, (unsigned long long)w);
+          }
+        }
+      }
+    }
     /* Preserve the faulting record's last writers independently of log quotas.
        x23 points sixteen bytes past the record in the diagnosed consumer. */
     if (c->x[23] >= 0x10)
@@ -249,6 +298,21 @@ __attribute__((weak)) void nx_fault(uint64_t addr, size_t size, uint64_t pc, con
         for (int i = 0; i < 6 && x25 + (uint64_t)i * 8 + 8 <= nx_mem_size; i++) {
           uint64_t w; memcpy(&w, nx_mem + x25 + (uint64_t)i * 8, 8);
           fprintf(stderr, "[nx]   x25[%d]=%#llx\n", i, (unsigned long long)w);
+        }
+        /* TEMP DEBUG: x25 is bit0-tagged; the aligned allocation at x25&~7
+           contains a second vtable-shaped word at +8. Dump that live table to
+           distinguish a deliberate interior/tagged pointer from stale data. */
+        if (x25 & 1ull) {
+          uint64_t obj = x25 & ~7ull, base_vt = 0;
+          if (obj && obj + 0x20 <= nx_mem_size) memcpy(&base_vt, nx_mem + obj + 8, 8);
+          fprintf(stderr, "[nx] tagged-aligned obj=%#llx vtable_va=%#llx\n",
+                  (unsigned long long)obj, (unsigned long long)base_vt);
+          if (base_vt >= 0x1000000ull && base_vt + 0x60 <= nx_mem_size) {
+            for (int i = 0; i < 12; i++) {
+              uint64_t w; memcpy(&w, nx_mem + base_vt + (uint64_t)i * 8, 8);
+              fprintf(stderr, "[nx]   vtable[%#x]=%#llx\n", i * 8, (unsigned long long)w);
+            }
+          }
         }
       } else {
         fprintf(stderr, "[nx] x25 obj=%#llx (out of range)\n", (unsigned long long)x25);

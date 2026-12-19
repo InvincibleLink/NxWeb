@@ -107,6 +107,7 @@ async function setupGpu() {
     const replayOff = new URLSearchParams(location.search).get('replay') === 'off';
     if (replayOff) { push('replay: disabled for diagnostics'); return; }
     nvnReplay = new NvnReplayer({
+      traceWindow: TRACE_LATE_STACKS,
       getModule: () => nxModule,
       getGpu: () => gpu,
       getManifest: () => shaderManifest,
@@ -441,7 +442,7 @@ const NVN_DRAW_SAMPLE_MAX = 32;
 let drawSeen = 0;
 let drawLayout = null;
 let nvnColorOff = 0, nvnBlendOff = 0;   /* packet offsets of the blend state */
-const drawStats = { total: 0, depthClears: 0, depthBindings: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
+const drawStats = { total: 0, overwritten: 0, depthClears: 0, depthBindings: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
                     withUb: 0, extendedUb: 0, withTex: 0, wideTextures: 0, withColor: 0, withDepth: 0, inlineUniforms: 0, inlineBytes: 0 };
 let drawSamples = [];
 const drawSampleRoom = { all: 8, prog: 8, vb: 8, va: 8 };
@@ -465,7 +466,14 @@ function scanDraws() {
     nvnColorOff = Number(nxModule._nx_nvn_draw_color_state_off()) >>> 0;
     nvnBlendOff = Number(nxModule._nx_nvn_draw_blend_state_off()) >>> 0;
   }
-  if (total - drawSeen > slots) drawSeen = total - slots;      /* host fell behind */
+  // These packets were overwritten before decoding. Count them separately
+  // from evictions of decoded packets while the GPU is compiling pipelines.
+  if (total - drawSeen > slots) {
+    const lost = total - drawSeen - slots;
+    if (!drawStats.overwritten) push('[draw-ring] overwritten_u32=' + lost + ' slots_u32=' + slots);
+    drawStats.overwritten += lost;
+    drawSeen = total - slots;
+  }
   const dv = new DataView(heap.buffer);
   const inlineCopies = new Map();
   const at = addr;                                            /* heap address of slot 0 */
@@ -597,6 +605,11 @@ function scanDraws() {
              ' tex=' + ntex + ' indexed=' + indexed + ' count=' + count);
     }
   }
+  // Publish credit even when no new draws arrived. A completed asynchronous
+  // render may have freed the space that a producer is waiting for.
+  // Diagnostic pacing deliberately pauses the consumer during loading.
+  if (nvnReplay && !PACE && nxModule._nx_nvn_draw_limit)
+    drawStats.waits = nxModule._nx_nvn_draw_limit(drawSeen + nvnReplay.captureRoom(slots)) >>> 0;
 }
 
 function texStat(name) {
@@ -718,6 +731,8 @@ function shaderSnapshot() {
                                  // from color conversions and unbound defaults.
                                  depthColorCopies: nvnReplay.depthCopies.copies,
                                  depthAttachmentReads: nvnReplay.depthReads || 0,
+                                 bc4Writes: nvnReplay.bc4Writes,
+                                 norm16Copies: nvnReplay.norm16CopyCount,
                                  depthFloatCopies: nvnReplay.depthFloatCopyCount || 0,
                                  extendedUniformPackets: drawStats.extendedUb,
                                  wideTexturePackets: drawStats.wideTextures,
@@ -730,7 +745,10 @@ function shaderSnapshot() {
                                  writeHistory: nvnReplay.writeHistory || [],
                                  textureViewFits: nvnReplay.textureViewFits,
                                  skipped: nvnReplay.skipped, reasons: nvnReplay.reasons,
+                                 programMisses: nvnReplay.programMisses,
                                  pending: nvnReplay.pending.length,
+                                 captureWaits: drawStats.waits,
+                                 captureOverwrites: drawStats.overwritten,
                                  queueStats: nvnReplay.queueStats,
                                  cached: nvnReplay.pipeCache.size,
                                  textures: nvnReplay.texUploaded,
@@ -901,7 +919,7 @@ try {
   // The bounded physical range covers the late graphics workspace in this build.
   // Guest state and experimental progression switches are independent of tracing.
   if (new URLSearchParams(location.search).get('traceWrites') === '1') {
-    const rc = m._nx_write_trace_config(0x9fae0000, 0x10000);
+    const rc = m._nx_write_trace_config(0xed10000, 0x10000); /* TEMP DEBUG: Havok builder pool */
     if (rc !== 0) push('write provenance: configuration failed ' + rc);
     // In this producer frame +0x3c is the saved workspace index (w4).
     // Other PCs retain a raw stack observation, without assigning it meaning.

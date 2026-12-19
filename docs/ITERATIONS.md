@@ -7,6 +7,36 @@ test output, screenshots (gitignored if game-derived) and the commit/tag.
 
 ---
 
+## C3 — Window progress, draw capture and normalized color targets
+
+**Date** 2026-12-18
+
+**Completed** Pipeline compilation overlaps within the eight-layout budget. Packets sharing a pending layout reuse its request. Capture accounts for possible retries and releases the NVN lock before waiting. RGBA16_UNORM attachments keep native writes and use an RGBA32F copy for filtered reads. Native test stubs yield to production diagnostic symbols.
+
+**Evidence** Reused 136 O1 objects from b01614accdb211f1 and relinked. All 63 browser gates, 13 runtime tests and 3,685 differential cases passed. A synthetic burst submitted 106,060 packets in order across 200 retries. A two-thread Wasm probe verified lock release, wakeup and recovery after a one-second timeout. See /tmp/nxweb-flow-{build,gates,runtime2,burst,atomics}.log and /tmp/nxweb-flow-test_*.log.
+
+**Live check** The default 300 s window and continuity checks passed with 548,044 draws, 112/112 tracked compositor draws, 206 normalized copies and no GPU errors, ring overwrites or queue evictions. This run recorded no producer waits. The previous concurrent-only run evicted 18,256 packets. The difference alone does not establish the effect of throttling.
+
+**Not completed** The last window sample had 6.2% nonzero pixels and a maximum RGB sum of 24/765. The screenshot remains very dark. R6/G3 is open. Next trace the HDR inputs to the compositor, resolve missing shader variants and handle the 63 BC4 volume target failures. See /tmp/nxweb-flow-scene-default.{log,json,png}.
+
+## Lifter - NEON table lookups and variable shifts in Havok bounds
+
+**Date** 2026-12-18
+
+**Observed** Both local fault captures (Dec 17 havok and Dec 18 hkw) show w22=0x1feb9 at 0x3041c08. The loop at 0x3041d10 loads a halfword and continues while it is below w22. No halfword can terminate that scan. The tagged pointer was read after the scan ran past its bounds. The pool field alone cannot establish an initialization fault.
+
+**Completed** The coordinate producer at 0x30a17cc uses two-register TBL with an overlapping destination, followed by USHL. Use the final operand for indices, retain the whole table until writeback and interpret shift counts as signed low bytes. Shared host probe stubs let all five native test runners link. The two new failing cases now pass, with an additional 8B alias and invalid-index case.
+
+**Evidence** All 3,678 native cases passed. A local comparison of the six instructions through 0x30a17e0 matched Unicorn for 1,024 synthetic inputs using the actual index vectors. Another 5,632 comparisons covered 22 instruction forms with all 256 counts or indices. See /tmp/nxweb-shift-{oracle,wide}.py and /tmp/nxweb-shift-test_*.log.
+
+## C3 - Collision bounds, byte vertex inputs and BC volumes
+
+**Date** 2026-12-18
+
+**Completed** The first two scene runs still failed in collision processing at 167 s and 181 s. Fixed overlapping USHLL at 0x3041c3c and 0x3041c44, including signed and high-half variants. Revision cbdc3115b01cc79f built 136/136 parts at O1. All 3,680 native cases passed. WebGPU then rejected packed byte indices at location 6. Linking the integer inputs with bit-preserving casts eliminated the nine pipeline failures. The following run exposed a missing BC sliced 3D feature request. All 58 browser gates passed using the game device for BC volume readback.
+
+**Live check** The 300 s default run passed its configured checks with 321,448 draws, 4,060 replay frames and zero GPU or pipeline errors. The window remained black. Guest presents stopped at 14,565 by 195 s, while CPU steps kept increasing. The optional stall key now excludes CPU steps. Offline replay of the recorded progress with a 60 s limit detected the stall at 270.059 s. Next, measure collision job progress on tid 30 and sample window inputs through the stage 12 to 0 transition. See /tmp/nxweb-bc3d-scene-default.{log,json,png,progress.jsonl}.
+
 ## C3 — Copy rendered depth attachments for float texture reads
 
 **Date** 2026-12-17

@@ -48,3 +48,66 @@ test('normalized-16 capability supports exact attachment pixels but requires unf
   expect(r.filteringError).toContain('UnfilterableFloat');
   expect(r.pixels).toEqual([255,128,64,255,64,128,255,255]);
 });
+
+test('RGBA16_UNORM writes retain 16-bit values and support filtered reads in the same submission', async ({page}) => {
+  await page.goto('/health');
+  const result = await page.evaluate(async () => {
+    const { requestGameDevice } = await import('/runtime/web/gpu-device.js');
+    const { NvnReplayer } = await import('/runtime/web/nvn-replay.js');
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter.features.has('texture-formats-tier1') || !adapter.features.has('float32-filterable'))
+      return { supported: false };
+    const device = await requestGameDevice(adapter);
+    const errors = [];
+    device.addEventListener('uncapturederror', e => errors.push(e.error.message));
+    // Adjacent red codes would collapse to one value in a half-float
+    // intermediate. Green varies across the texel boundary to test filtering.
+    const vs = `@vertex fn main(@builtin(vertex_index) i:u32) -> @builtin(position) vec4<f32> {
+      let p = array<vec2<f32>,3>(vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.));
+      return vec4(p[i],0.,1.); }`;
+    const write = `@fragment fn main(@builtin(position) p:vec4<f32>) -> @location(0) vec4<f32> {
+      return vec4((32768. + floor(p.x))/65535., floor(p.x), 1.2, -0.1); }`;
+    const read = `@group(0) @binding(0) var image: texture_2d<f32>;
+      @group(0) @binding(1) var linearSampler: sampler;
+      @fragment fn main() -> @location(0) vec4<f32> {
+        let a = textureLoad(image, vec2<i32>(0,0), 0);
+        let b = textureLoad(image, vec2<i32>(1,0), 0);
+        let mid = textureSampleLevel(image,linearSampler,vec2<f32>(0.5),0.);
+        return vec4((b.r-a.r)*65535.,mid.g,mid.b,mid.a); }`;
+    const replay = new NvnReplayer({
+      getGpu: () => ({device,format:'rgba8unorm'}),
+      getModule: () => ({HEAPU8:new Uint8Array(1024),_nx_nvn_present_storage_lo:()=>0}),
+      getManifest: () => ({shaders:{}}),
+      compiled: new Map([['v',{code:vs}],['w',{code:write}],['r',{code:read}]]),
+      pipelines: new Map([[1,{vs:'v',ps:'w'}],[2,{vs:'v',ps:'r'}]]),
+    });
+    replay.textureDesc = (_, serial) => ({guest:serial*4096, width:2, height:1, levels:1,
+      format:serial === 1 ? 0x2a : 0x25, target:1, depth:1, view:{}});
+    const packet = {prim:4,count:3,va:[],vs:[],vb:[],ub:[],vp:[],sc:[],tex:[]};
+    // Two consumers share one copy in a pass. No CPU bytes contain the
+    // producer's output, so an upload from guest memory cannot pass.
+    const consumer = {...packet,prog:2,rtsnap:[2],tex:[{stage:1,idx:0,handle:1,serial:1}]};
+    await replay.render([{...packet,prog:1,rtsnap:[1]},consumer,consumer], [0,0,0,1]);
+    const src = replay.targetTexture(device,1);
+    const dst = replay.targetTexture(device,2);
+    const buf = device.createBuffer({size:512,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+    const encoder = device.createCommandEncoder();
+    if (src) encoder.copyTextureToBuffer({texture:src.tex},{buffer:buf,bytesPerRow:256},[2,1]);
+    if (dst) encoder.copyTextureToBuffer({texture:dst.tex},{buffer:buf,offset:256,bytesPerRow:256},[1,1]);
+    device.queue.submit([encoder.finish()]);
+    await buf.mapAsync(GPUMapMode.READ);
+    const bytes = buf.getMappedRange();
+    const data = {supported:true,errors,reasons:replay.reasons,copies:replay.norm16CopyCount,
+      raw:[...new Uint16Array(bytes,0,8)], pixel:[...new Uint8Array(bytes,256,4)]};
+    buf.unmap();
+    buf.destroy();
+    device.destroy();
+    return data;
+  });
+  test.skip(!result.supported,'requires normalized attachments and filterable float32');
+  expect(result.errors).toEqual([]);
+  expect(result.reasons).toEqual({});
+  expect(result.raw).toEqual([32768,0,65535,0,32769,65535,65535,0]);
+  expect(result.pixel).toEqual([255,128,255,0]);
+  expect(result.copies).toBe(1);
+});

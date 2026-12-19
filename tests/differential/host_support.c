@@ -13,3 +13,25 @@ uint64_t nx_w_node, nx_w_node2, nx_w_req, nx_w_smobj, nx_w_stl[8];
 int nx_w_dynn, nx_w_scenen, nx_w_wrapn, nx_w_qn, nx_w_lpn, nx_w_d8n, nx_w_g12n;
 int nx_w_evn, nx_w_itmn, nx_w_gaten, nx_w_tgpn, nx_w_tgsn, nx_w_fsn;
 int nx_w_noden, nx_w_node2n, nx_w_rqn, nx_w_tgn, nx_w_stn;
+
+/* Optional diagnostic hooks referenced by runtime headers in local builds. */
+/* Differential binaries omit the runtime probes. NVN and memory fixtures
+   link overrides.c and must exercise its strong definitions instead. */
+#define OPTIONAL_PROBE __attribute__((weak))
+OPTIONAL_PROBE uint64_t nx_w_narr;
+OPTIONAL_PROBE int nx_w_narrn;
+OPTIONAL_PROBE void nx_note_desc(uint64_t a, uint32_t b) { (void)a; (void)b; }
+OPTIONAL_PROBE void nx_pub_note(uint64_t a, uint32_t b) { (void)a; (void)b; }
+OPTIONAL_PROBE void nx_watch_list_add(uint64_t a, uint32_t b) { (void)a; (void)b; }
+OPTIONAL_PROBE int nx_watch_list_hit(uint64_t a, unsigned sz, uint64_t *b, uint32_t *i) {
+  (void)a; (void)sz; (void)b; (void)i; return 0;
+}
+OPTIONAL_PROBE void nx_dump_descriptor_ring(void) {}
+OPTIONAL_PROBE void nx_dump_entry_ring(void) {}
+
+/* File reads can request a heap scan even when the fixture has no guest
+   heap. The standalone RomFS runner needs no probe history. */
+struct Ctx;
+OPTIONAL_PROBE void nx_scan_tagged(struct Ctx *ctx, uint64_t address, uint64_t size, const char *tag) {
+  (void)ctx; (void)address; (void)size; (void)tag;
+}

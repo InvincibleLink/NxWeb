@@ -64,6 +64,46 @@ static void test_depth_packets(void) {
   call("nvnCommandBufferFinalize",cb,0,0,0,0);
   call("nvnCommandBufferFinalize",other,0,0,0,0);
 }
+// A numeric offset can name unrelated shaders in separate memory pools.
+// Register both before recording so resolution cannot rely on insertion order.
+static void test_shader_pool_offsets(void) {
+  const uint64_t tables=0x170000, control=0x180000, offset=0x100;
+  const uint64_t pools[]={0x210000,0x310000};
+  const uint32_t magic=0x12345678, size=0x80;
+  memcpy(nx_mem+control+0x704,&size,sizeof size);
+  memcpy(nx_mem+tables,&offset,sizeof offset);
+  memcpy(nx_mem+tables+8,&control,sizeof control);
+  for(unsigned i=0;i<2;i++) {
+    call("nvnMemoryPoolBuilderSetStorage",0x190000,pools[i],0x800,0,0);
+    call("nvnMemoryPoolInitialize",0x1a0000+i*0x100,0x190000,0,0,0);
+    memcpy(nx_mem+pools[i]+offset,&magic,sizeof magic);
+    nx_mem[pools[i]+offset+4]=(uint8_t)i;
+  }
+  // Distinct programs must select their own nearest matching allocation,
+  // even when the control header and the relative offset are identical.
+  const unsigned start=g_shader_key_count;
+  for(unsigned i=0;i<2;i++) {
+    call("nvnProgramSetShaders",pools[i]+0x800,1,tables,0,0);
+    assert(g_shader_keys[start+i].code==pools[i]+offset);
+  }
+  assert(memcmp(g_shader_keys[start].key,g_shader_keys[start+1].key,32)!=0);
+
+  // Offset zero is a valid first shader. Its address must survive even
+  // when the program is allocated next to a different shader pool.
+  const uint64_t base=call("nvnMemoryPoolGetBufferAddress",0x1a0000,0,0,0,0);
+  assert(base==pools[0]);
+  memcpy(nx_mem+base,&magic,sizeof magic);
+  memcpy(nx_mem+tables,&base,sizeof base);
+  // A large pool has an SBF header at the same numeric offset. A valid
+  // absolute address must take priority over that coincidental match.
+  call("nvnMemoryPoolBuilderSetStorage",0x190000,pools[1],base+size,0,0);
+  call("nvnMemoryPoolInitialize",0x1a0100,0x190000,0,0,0);
+  memcpy(nx_mem+pools[1]+base,&magic,sizeof magic);
+  call("nvnProgramSetShaders",pools[1]+base+0x800,1,tables,0,0);
+  assert(g_shader_keys[start+2].code==base);
+  assert(!call("nvnMemoryPoolGetBufferAddress",0x1a0300,0,0,0,0));
+}
+
 int main(void) {
   assert(nx_mem_init(1u<<26)==0);
   for(unsigned i=0;i<1024;i++) {
@@ -84,6 +124,7 @@ int main(void) {
   assert(cb_state(0x100000)->prog==0 && cb_state(0x100000)->ub_addr[1][0]==0);
   call("nvnCommandBufferFinalize",0x100000,0,0,0,0);
   test_depth_packets();
+  test_shader_pool_offsets();
   pthread_t threads[4];
   for(unsigned t=0;t<4;t++)assert(pthread_create(&threads[t],NULL,worker,(void *)(uintptr_t)t)==0);
   for(unsigned t=0;t<4;t++)assert(pthread_join(threads[t],NULL)==0);

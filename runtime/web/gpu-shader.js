@@ -6,6 +6,7 @@
 // binding numbers must not collide. The vertex module keeps its numbering; the
 // fragment module is shifted past the vertex module's last binding.
 
+import {BC4_BLOCK_FORMAT} from './gpu-bc4.js';
 import {linkVertexInterpolation} from './gpu-stage-io.js';
 import {vertexFormatBytes} from './gpu-vertex.js';
 
@@ -173,6 +174,64 @@ export function parseFragmentOutputs(code) {
   return outputs;
 }
 
+// Translated Maxwell shaders carry integer indices in float registers and
+// recover them with bitcast<i32>. Fetch packed bytes as unsigned integers,
+// preserving the register bits without normalizing or rounding the indices.
+function linkByteInputs(code, buffers) {
+  const locations = new Set();
+  for (const buffer of buffers || []) {
+    for (const attr of buffer?.attributes || []) {
+      if (attr.format === 'uint8x2' || attr.format === 'uint8x4')
+        locations.add(attr.shaderLocation);
+    }
+  }
+  if (!locations.size) return code;
+
+  // Limit changes to direct entry parameters. Output locations have a
+  // separate namespace and may share the same numbers as the inputs.
+  const entry = /@vertex\s+fn\s+main\s*\(/.exec(code);
+  if (!entry) return code;
+  const start = entry.index + entry[0].length;
+  const end = parameterEnd(code, start - 1) - 1;
+  const body = code.indexOf('{', end);
+  if (body < 0) return code;
+
+  const locals = [];
+  const input = /@location\((\d+)\)\s*(\w+)\s*:\s*(vec[234]<f32>|f32\b)/g;
+  const params = code.slice(start, end).replace(input, (original, loc, name, type) => {
+    if (!locations.has(Number(loc))) return original;
+    // Keep the original local name so the translated body stays intact.
+    let raw = 'nxByteInput' + loc;
+    while (code.includes(raw)) raw += 'X';
+    locals.push('let ' + name + ' = bitcast<' + type + '>(' + raw + ');');
+    return '@location(' + loc + ') ' + raw + ': ' + type.replace('f32', 'u32');
+  });
+  if (!locals.length) return code;
+  return code.slice(0, start) + params + code.slice(end, body + 1) +
+    '\n' + locals.join('\n') + '\n' + code.slice(body + 1);
+}
+
+// The translated BC4 encoder returns packed integer words in float
+// registers. Only reinterpret the direct color result of the entry point.
+// Other signatures remain subject to normal pipeline type validation.
+function linkBlockOutput(code, formats) {
+  if (formats?.length !== 1 || formats[0] !== BC4_BLOCK_FORMAT) return code;
+  const entry = /@fragment\s+fn\s+main\s*\(/.exec(code);
+  if (!entry) return code;
+  const end = parameterEnd(code, entry.index + entry[0].length - 1);
+  const result = /^\s*->\s*@location\(0\)\s*vec4<f32>\s*\{/.exec(code.slice(end));
+  if (!result) return code;
+  // Naga emits a wrapper around the translated shader. Keep the helper
+  // functions and any subsequent entry points outside the replacement.
+  const start = end + result[0].length;
+  const close = code.indexOf('}', start);
+  const body = code.slice(start, close);
+  if (close < 0 || body.includes('{')) return code;
+  const packed = body.replace(/\breturn\s+(\w+)\s*;/g, 'return bitcast<vec4<u32>>($1);');
+  if (packed === body) return code;
+  return code.slice(0, end) + result[0].replace('vec4<f32>', 'vec4<u32>') + packed + code.slice(close);
+}
+
 /**
  * Create one render pipeline from a translated VS/PS pair.
  * `state` carries the NVN draw state captured later; defaults are the common
@@ -184,9 +243,10 @@ export async function createPipeline(device, vs, ps, state = {}) {
   const psBindings = parseBindings(ps.code);
   const shift = state.psBindingOffset !== undefined
     ? state.psBindingOffset : maxBinding(vsBindings) + 1;
-  const psCode = shiftBindings(ps.code, shift);
+  const psCode = linkBlockOutput(shiftBindings(ps.code, shift), state.colorFormats);
 
-  const vsCode=linkVertexInterpolation(vs.code,psCode);
+  const linked = linkVertexInterpolation(vs.code, psCode);
+  const vsCode = linkByteInputs(linked, state.vertexBuffers);
   const vsModule = device.createShaderModule({ code: vsCode, label: vs.label });
   const psModule = device.createShaderModule({ code: psCode, label: ps.label });
   for (const [mod, label] of [[vsModule, vs.label], [psModule, ps.label]]) {
@@ -220,9 +280,14 @@ export async function createPipeline(device, vs, ps, state = {}) {
     // unwritten. WebGPU requires its write mask to be zero in that case.
     const t = { format:targetFormat, writeMask: colorOutputs.has(i) ? GPUColorWrite.ALL : 0 };
     if (colorOutputs.has(i) && bl && (bl.en & (1 << i))) {
+      // WebGPU only permits One factors for min/max equations; NVN ignores
+      // blend factors for those equations, so any bound factor is equivalent.
+      const minmax = op => op === 'min' || op === 'max';
       t.blend = {
-        color: { srcFactor: bl.src, dstFactor: bl.dst, operation: bl.op },
-        alpha: { srcFactor: bl.srcA, dstFactor: bl.dstA, operation: bl.opA },
+        color: { srcFactor: minmax(bl.op) ? 'one' : bl.src,
+                 dstFactor: minmax(bl.op) ? 'one' : bl.dst, operation: bl.op },
+        alpha: { srcFactor: minmax(bl.opA) ? 'one' : bl.srcA,
+                 dstFactor: minmax(bl.opA) ? 'one' : bl.dstA, operation: bl.opA },
       };
     }
     targets.push(t);
@@ -247,5 +312,5 @@ export async function createPipeline(device, vs, ps, state = {}) {
   // later, after it has entered the cache. Reject before caching/submission.
   const pipeline = await device.createRenderPipelineAsync(descriptor);
   return { pipeline, bgl, vsBindings, psBindings, shift, psCode, vertexBuffers,
-           interpolationAdjusted:vsCode!==vs.code };
+           interpolationAdjusted:linked!==vs.code };
 }

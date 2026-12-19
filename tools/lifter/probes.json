@@ -229,18 +229,19 @@
     },
     {
       "va": "0x024eeeb4",
-      "fmt": "[dlist] desc_va=%#llx flags_u8=%#x count_i32=%d base_va=%#llx st_u32=%u lr_va=%#llx tid_u32=%u\\n",
+      "fmt": "[dlist-bad] desc_va=%#llx count_i32=%d base_va=%#llx bad_index=%u bad_record_va=%#llx st_u32=%u lr_va=%#llx tid_u32=%u\\n",
       "args": [
         "(unsigned long long)c->x[9]",
-        "(unsigned)nx_ld8(c, c->x[9] + 0x98ull)",
         "(int32_t)nx_ld32(c, c->x[9] + 0x80ull)",
         "(unsigned long long)nx_ld64(c, c->x[9] + 0x88ull)",
+        "(unsigned)nx_probe_bad_external_list(c, c->x[9])",
+        "(unsigned long long)(nx_ld64(c, c->x[9] + 0x88ull) + (uint64_t)nx_probe_bad_external_list(c, c->x[9]) * 0x18ull)",
         "(unsigned)nx_ld32(c, 0x3c9f420ull)",
         "(unsigned long long)c->x[30]",
         "(unsigned)nx_host_tid()"
       ],
-      "limit": 1000,
-      "if": "nx_ld32(c, 0x3c9f420ull) >= 12"
+      "limit": 40,
+      "if": "nx_ld32(c, 0x3c9f420ull) >= 12 && c->x[9] && nx_probe_bad_external_list(c, c->x[9]) != UINT32_MAX"
     },
     {
       "va": "0x024eeea8",
@@ -276,6 +277,111 @@
       ],
       "limit": 40,
       "if": "nx_ld32(c, 0x3c9f420ull) >= 11 && nx_ld64(c, c->x[23] - 0x10ull) == 0xca674101ull"
+    },
+    {
+      "va": "0x02ed5aa4",
+      "fmt": "[pool] x24=%#llx x27=%u x8=%#llx x26=%#llx x21=%#llx x22=%#llx tid=%u lr=%#llx\n",
+      "args": [
+        "(unsigned long long)c->x[24]",
+        "(unsigned)c->x[27]",
+        "(unsigned long long)(c->x[24] + c->x[27] * 0x18ull)",
+        "(unsigned long long)c->x[26]",
+        "(unsigned long long)c->x[21]",
+        "(unsigned long long)c->x[22]",
+        "(unsigned)nx_host_tid()",
+        "(unsigned long long)c->x[30]"
+      ],
+      "limit": 40
+    },
+    {
+      "va": "0x02ed5aac",
+      "fmt": "[pool-fb] x22v=%#x m=%#llx x26=%#llx tid=%u lr=%#llx\n",
+      "args": [
+        "(unsigned)nx_ld32(c, c->x[22])",
+        "(unsigned long long)nx_ld64(c, c->x[26])",
+        "(unsigned long long)c->x[26]",
+        "(unsigned)nx_host_tid()",
+        "(unsigned long long)c->x[30]"
+      ],
+      "limit": 40
+    },
+    {
+      "va": "0x03049e04",
+      "fmt": "[hkctor0] x0=%#llx x1=%#llx x2=%#llx lr=%#llx st=%u tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[0]",
+        "(unsigned long long)c->x[1]",
+        "(unsigned long long)c->x[2]",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 30
+    },
+    {
+      "va": "0x03043170",
+      "fmt": "[hkctor1] x0=%#llx x1=%#llx x2=%#llx x3=%#llx lr=%#llx st=%u tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[0]",
+        "(unsigned long long)c->x[1]",
+        "(unsigned long long)c->x[2]",
+        "(unsigned long long)c->x[3]",
+        "(unsigned long long)c->x[30]",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 30
+    },
+    {
+      "va": "0x03041c08",
+      "fmt": "[hkbad] x0=%#llx x19=%#llx x9=%#llx x8=%#llx sp=%#llx st=%u tid=%u\n",
+      "args": [
+        "(unsigned long long)c->x[0]",
+        "(unsigned long long)c->x[19]",
+        "(unsigned long long)c->x[9]",
+        "(unsigned long long)c->x[8]",
+        "(unsigned long long)c->sp",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 12
+    },
+    {
+      "va": "0x02c9ef04",
+      "fmt": "[hkarg-pre] sp=%#llx s7c=%#x s80=%#x s84=%#x tid=%u\n",
+      "args": [
+        "(unsigned long long)c->sp",
+        "(unsigned)nx_ld32(c, c->sp + 0xbc)",
+        "(unsigned)nx_ld32(c, c->sp + 0xc0)",
+        "(unsigned)nx_ld32(c, c->sp + 0xc4)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 10
+    },
+    {
+      "va": "0x02c9ef08",
+      "fmt": "[hkarg-post] sp=%#llx s7c=%#x s80=%#x s84=%#x tid=%u\n",
+      "args": [
+        "(unsigned long long)c->sp",
+        "(unsigned)nx_ld32(c, c->sp + 0xbc)",
+        "(unsigned)nx_ld32(c, c->sp + 0xc0)",
+        "(unsigned)nx_ld32(c, c->sp + 0xc4)",
+        "(unsigned)nx_host_tid()"
+      ],
+      "limit": 10
+    },
+    {
+      "va": "0x02c9ef44",
+      "fmt": "[hkarg-call] x0=%#llx x1=%#llx x2=%#llx s80=%#x tid=%u st=%u\n",
+      "args": [
+        "(unsigned long long)c->x[0]",
+        "(unsigned long long)c->x[1]",
+        "(unsigned long long)c->x[2]",
+        "(unsigned)nx_ld32(c, c->x[1] + 0x80)",
+        "(unsigned)nx_host_tid()",
+        "(unsigned)nx_ld32(c, 0x3c9f420ull)"
+      ],
+      "limit": 10
     }
   ]
 }

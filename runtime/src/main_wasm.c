@@ -1093,8 +1093,10 @@ void nx_svc(Ctx *c, uint32_t imm) {
         else {
           uint64_t s = nx_g2p(src, (size_t)msize, c->pc);
           { extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
-            nx_scan_tagged(c, src, size, "mapmem"); }
+            nx_scan_tagged(c, src, size, "mapmem-src"); }
           memcpy(nx_mem + d, nx_mem + s, (size_t)size);
+          { extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
+            nx_scan_tagged(c, dst, size, "mapmem-dst"); }
         }
         /* MapMemory uses host copies/fills rather than lifted stores. */
         if (nx_write_trace_enabled) nx_write_trace_span(c, dst, d, (size_t)(src_zero ? msize : size), 5);

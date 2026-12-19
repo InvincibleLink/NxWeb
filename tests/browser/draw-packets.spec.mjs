@@ -2,6 +2,31 @@ import { test, expect } from '@playwright/test';
 import { readDrawTextures } from '../../runtime/web/nvn-draw.js';
 import { NvnReplayer } from '../../runtime/web/nvn-replay.js';
 
+test('each skipped program counts once at its current shader readiness', () => {
+  // The shader ring can arrive after the first draw. Later registration
+  // must not retroactively attribute the first miss to a missing file.
+  const stages = {}, programs = new Map(), compiled = new Map(), shaders = {};
+  const replay = new NvnReplayer({ programs, compiled, pipelines: new Map(),
+    getManifest: () => ({ shaders }) });
+  const draw = () => replay.pipelineFor({ prog: 7 }, {});
+  draw();
+  programs.set(7, { stages });
+  stages.ps = 'fragment';
+  draw();
+  stages.vs = 'vertex';
+  draw();
+  // A present manifest entry does not guarantee successful compilation.
+  // Distinguish that case from both keys ready but no linked pair.
+  shaders.fragment = shaders.vertex = {};
+  draw();
+  compiled.set('vertex', {});
+  compiled.set('fragment', {});
+  draw();
+  expect(replay.reasons.noProgram).toBe(5);
+  expect(replay.programMisses).toEqual({ unregistered: 1, incomplete: 1,
+    uncached: 1, uncompiled: 1, unpaired: 1 });
+});
+
 // These tests exercise the worker's actual packet decoder and queue with no
 // live guest. Keep offsets independent of the decoder to detect ABI drift.
 function texturePacket(size, slots) {
@@ -80,6 +105,21 @@ test('closed frames at and above the tick budget drain once without consuming th
   expect(replay.queueStats).toEqual({ oversized: 1, maxBatch: 700, dropped: 0 });
 });
 
+test('a large scene frame retains its first pass through the next capture burst', async () => {
+  const { replay, add, tick, drawn } = replayQueue();
+  // The producer can publish another complete ring between worker ticks.
+  // The first packet of that burst closes the preceding multi-pass frame.
+  add(7, 5300);
+  await tick();
+  expect(drawn).toHaveLength(0);
+  add(8, 2048);
+  await tick();
+  expect(replay.queueStats.dropped).toBe(0);
+  expect(drawn).toEqual(Array.from({length: 5300}, (_, i) => i + 1));
+  expect(replay.pending).toHaveLength(2048);
+  expect(replay.pending[0].seq).toBe(5301);
+});
+
 test('batch ends at a complete frame and bounded queue losses remain visible', async () => {
   const { replay, add, tick, drawn, logs } = replayQueue();
   // The budget falls partway through frame 3. Keep that whole frame pending.
@@ -99,6 +139,81 @@ test('batch ends at a complete frame and bounded queue losses remain visible', a
   expect(logs.filter(s => s.includes('overflow'))).toHaveLength(1);
 });
 
+test('independent layouts compile together and submit in packet order', async () => {
+  const { replay, add, drawn, tick } = replayQueue();
+  const starts = [], finish = [];
+  // Hold every compiler completion until the whole batch has been offered.
+  // A serial await would let only the first layout reach the compiler.
+  replay.pipelineFor = p => new Promise(resolve => {
+    starts.push(p.seq);
+    finish.push(() => resolve({}));
+  });
+  add(1, 3);
+  add(2, 1);
+  const batch = tick();
+  expect(starts).toEqual([1, 2, 3]);
+  expect(drawn).toEqual([]);
+  // The last layout can be ready first. Only guest order is observable.
+  for (const resolve of finish.reverse()) resolve();
+  await batch;
+  expect(drawn).toEqual([1, 2, 3]);
+  expect(replay.pending.map(p => p.seq)).toEqual([4]);
+});
+
+test('duplicate layouts share an in-flight compilation and one budget slot', async ({ page }) => {
+  await page.goto('/health');
+  const result = await page.evaluate(async () => {
+    const { NvnReplayer } = await import('/runtime/web/nvn-replay.js');
+    const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+    // Keep both packet requests in the same JS turn, before WebGPU can
+    // resolve the first request. A second budget charge would split the pass.
+    const replay = new NvnReplayer({ getGpu: () => ({device, format: 'rgba8unorm'}),
+      pipelines: new Map([[1, {vs: 'v', ps: 'p'}]]),
+      compiled: new Map([
+        ['v', {code: '@vertex fn main() -> @builtin(position) vec4f {return vec4f(0.,0.,0.,1.);}'}],
+        ['p', {code: '@fragment fn main() -> @location(0) vec4f {return vec4f(1.);}'}],
+      ]) });
+    const packet = {prog: 1, prim: 4, va: [], vs: []};
+    const budget = {left: 1};
+    const pair = await Promise.all([replay.pipelineFor(packet, budget), replay.pipelineFor(packet, budget)]);
+    device.destroy();
+    return {shared: !!pair[0] && pair[0] === pair[1], left: budget.left, skipped: replay.skipped};
+  });
+  expect(result).toEqual({shared: true, left: 0, skipped: 0});
+});
+
+test('capture credit protects deferred packets without blocking the frame boundary', async () => {
+  const { replay, add, tick, drawn } = replayQueue();
+  replay.pendingMax = 6;
+  // A ring can be smaller than the remaining replay space.
+  expect(replay.captureRoom(2)).toBe(2);
+  add(1, 4);
+  add(2, 2);
+  expect(replay.captureRoom(8)).toBe(0);
+  let resolveFirst;
+  replay.pipelineFor = (p, budget) => {
+    if (p.seq === 1) return new Promise(resolve => { resolveFirst = resolve; });
+    budget.blocked = true;
+    return null;
+  };
+  const batch = tick();
+  // Moving the batch out of pending does not grant the producer space
+  // until the retry tail is known and the first packet has been submitted.
+  expect(replay.captureRoom(8)).toBe(0);
+  resolveFirst({});
+  await batch;
+  expect(drawn).toEqual([1]);
+  expect(replay.captureRoom(8)).toBe(1);
+  add(2, 1);
+  expect(replay.pending.map(p => p.seq)).toEqual([2,3,4,5,6,7]);
+  expect(replay.queueStats.dropped).toBe(0);
+  // A single recording frame must be allowed to publish its boundary.
+  const full = replayQueue();
+  full.replay.pendingMax = 3;
+  full.add(7, 3);
+  expect(full.replay.captureRoom(8)).toBe(1);
+});
+
 test('budget deferral keeps draw order and attachment loads inside one frame', async () => {
   const drawn = [], loads = [];
   const view = {};
@@ -114,7 +229,7 @@ test('budget deferral keeps draw order and attachment loads inside one frame', a
   const replay = new NvnReplayer({ getGpu: () => ({ device }), getModule: () => ({}), push() {} });
   // Deny the ninth new layout, matching the per-tick budget boundary.
   replay.pipelineFor = async (_, budget) => {
-    if (budget.left <= 0) { replay._lastReason = 'pipelineBudget'; return null; }
+    if (budget.left <= 0) { budget.blocked = true; return null; }
     budget.left--;
     return {};
   };

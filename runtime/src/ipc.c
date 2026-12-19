@@ -410,6 +410,11 @@ static void fsrom_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *rs) 
     if (b.addr && size <= b.size && size <= nx_mem_size) {
       int got = nx_romfs_read(off, nx_mem + b.addr, (size_t)size);
       if (got > 0) {
+        { /* TEMP DEBUG: this IPC RomFS path writes directly to nx_mem and
+             bypasses nx_watch_store. Scan the guest output buffer afterward. */
+          extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
+          nx_scan_tagged(NULL, b.addr, (uint64_t)got, "ipc-fsrom-dst");
+        }
         rs->xout[rs->nxout++] = (IpcBuffer){b.addr, (uint64_t)got, b.index};
         rs->result = 0;
         return;
@@ -564,6 +569,14 @@ static void audren_renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResp
               pool_in += 0x20;
               out_off += 0x10;
             }
+          }
+          /* TEMP DEBUG: RequestUpdate writes an output buffer through raw
+             host pointers; scan the guest destination after all fields land. */
+          if ((rq->b[0].addr < 0xcd500000ull && rq->b[0].addr + osz > 0x0a000000ull) ||
+              (rq->b[0].addr < 0xcaa37830ull && rq->b[0].addr + osz > 0xb5a37830ull) ||
+              (rq->b[0].addr < 0x10000000ull && rq->b[0].addr + osz > 0x06000000ull)) {
+            extern void nx_scan_tagged(Ctx *, uint64_t, uint64_t, const char *);
+            nx_scan_tagged(NULL, rq->b[0].addr, osz, "ipc-audren-dst");
           }
         }
       }

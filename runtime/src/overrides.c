@@ -26,7 +26,8 @@ void nx_scan_tagged(Ctx *c, uint64_t va, uint64_t n, const char *tag) {
       hits++;
       fprintf(stderr, "[bscan] tag=%s va=%#llx off=%#llx value=%#llx pc=%#llx lr=%#llx st=%u tid=%u\n",
               tag ? tag : "?", (unsigned long long)va, (unsigned long long)o,
-              (unsigned long long)value, (unsigned long long)c->pc, (unsigned long long)c->x[30],
+              (unsigned long long)value, (unsigned long long)(c ? c->pc : 0),
+              (unsigned long long)(c ? c->x[30] : 0),
               (unsigned)nx_ld32(c, 0x3c9f420ull), nx_host_tid());
     }
   }
@@ -68,7 +69,7 @@ int nx_watch_list_hit(uint64_t a,unsigned sz,uint64_t *base_out,uint32_t *idx_ou
     uint32_t n=__atomic_load_n(&nx_lw[k].count,__ATOMIC_ACQUIRE);
     if(!b||!n||a<b||a+sz<b||a+sz>b+(uint64_t)n*0x18ull)continue;
     uint64_t off=a-b,record=off/0x18ull,within=off%0x18ull;
-    if(record<n&&within<8&&within+sz>0) {
+    if(record<n&&within<0x18ull&&within+sz>0) {
       if(base_out)*base_out=b;if(idx_out)*idx_out=(uint32_t)record;return 1;
     }
   }
@@ -106,16 +107,44 @@ __attribute__((used)) void nx_dump_entry_ring(void) {
   }
 }
 
-/* TEMP DEBUG: descriptor/base/count history for the exact external-list path. */
-static __thread struct { uint64_t desc, base; int32_t count; uint32_t st; } nx_dring[32];
-static __thread unsigned nx_dring_n;
+/* TEMP DEBUG: last descriptors observed at the actual external-list block,
+   recorded per host thread so nx_fault can inspect the crashing thread's list. */
+struct NxDescRing { uint64_t desc, base; uint32_t count, st; };
+static __thread struct NxDescRing nx_desc_ring[32];
+static __thread unsigned nx_desc_ring_n;
+__attribute__((used)) void nx_note_desc(uint64_t desc, uint32_t st) {
+  if (!desc || desc + 0x90ull > nx_mem_size) return;
+  uint64_t pb = nx_g2p(desc + 0x88ull, 8, 0);
+  uint64_t pc = nx_g2p(desc + 0x80ull, 4, 0);
+  unsigned k = nx_desc_ring_n++ & 31u;
+  nx_desc_ring[k].desc = desc;
+  nx_desc_ring[k].base = nx_phys64(pb);
+  nx_desc_ring[k].count = nx_phys32(pc);
+  nx_desc_ring[k].st = st;
+}
 __attribute__((used)) void nx_dump_descriptor_ring(void) {
-  unsigned n = nx_dring_n < 32 ? nx_dring_n : 32;
+  unsigned n = nx_desc_ring_n < 32 ? nx_desc_ring_n : 32;
   for (unsigned i = 0; i < n; i++) {
-    unsigned k = (nx_dring_n - n + i) & 31u;
-    fprintf(stderr, "[dring] desc=%#llx base=%#llx count=%d st=%u\n",
-            (unsigned long long)nx_dring[k].desc, (unsigned long long)nx_dring[k].base,
-            nx_dring[k].count, (unsigned)nx_dring[k].st);
+    unsigned k = (nx_desc_ring_n - n + i) & 31u;
+    uint64_t b = nx_desc_ring[k].base; uint32_t c = nx_desc_ring[k].count;
+    fprintf(stderr, "[dring] desc=%#llx base=%#llx count=%u st=%u\n",
+            (unsigned long long)nx_desc_ring[k].desc, (unsigned long long)b,
+            c, nx_desc_ring[k].st);
+    if (!b || c > 64 || b + (uint64_t)c * 0x18ull > nx_mem_size) continue;
+    for (uint32_t j = 0; j < c; j++) {
+      uint64_t rec = b + (uint64_t)j * 0x18ull, val = 0;
+      memcpy(&val, nx_mem + rec, 8);
+      if (val == 0xca674101ull) {
+        uint32_t f8; uint16_t fc, fe;
+        memcpy(&f8, nx_mem + rec + 8, 4);
+        memcpy(&fc, nx_mem + rec + 12, 2);
+        memcpy(&fe, nx_mem + rec + 14, 2);
+        fprintf(stderr, "[dring-bad] desc=%#llx base=%#llx count=%u idx=%u rec=%#llx val=%#llx fields=%#x/%#x/%#x\n",
+                (unsigned long long)nx_desc_ring[k].desc, (unsigned long long)b,
+                c, j, (unsigned long long)rec, (unsigned long long)val,
+                f8, fc, fe);
+      }
+    }
   }
 }
 
@@ -799,17 +828,6 @@ int nx_override(Ctx *c, uint64_t a) {
     nx_ering[nx_ering_n & 15u].st = (uint32_t)nx_ld32(c, 0x3c9f420ull);
     nx_ering_n++;
   }
-  if (a == 0x24eeeb4ull) { /* TEMP DEBUG: ring the descriptor immediately
-       before the consumer loads count/base at +0x80/+0x88. */
-    uint64_t d = c->x[9];
-    if (d && d + 0x90ull <= nx_mem_size) {
-      unsigned k = nx_dring_n++ & 31u;
-      nx_dring[k].desc = d;
-      nx_dring[k].count = (int32_t)nx_ld32(c, d + 0x80ull);
-      nx_dring[k].base = nx_ld64(c, d + 0x88ull);
-      nx_dring[k].st = (uint32_t)nx_ld32(c, 0x3c9f420ull);
-    }
-  }
   if (a == 0x24eec60ull) { /* TEMP DEBUG: replicate the descriptor selection at
        0x24eec80..0x24eecbc exactly:
          x8 = [x1+0x18] (index), x10 = [x0+0x30] (array base),
@@ -853,6 +871,21 @@ int nx_override(Ctx *c, uint64_t a) {
                     (unsigned long long)elbase, elcnt, (unsigned)st_r, nx_host_tid());
           } }
       }
+    }
+  }
+  if (a == 0x24eeeb4ull) { /* TEMP DEBUG: exact badslot check at the external
+       list's count/base load, before the consumer starts iterating it. */
+    uint64_t d = c->x[9];
+    uint32_t bad = nx_probe_bad_external_list(c, d);
+    if (bad != UINT32_MAX) {
+      int32_t count = (int32_t)nx_ld32(c, d + 0x80ull);
+      uint64_t base = nx_ld64(c, d + 0x88ull);
+      nx_watch_list_add(base, (uint32_t)count);
+      fprintf(stderr, "[dactual] desc=%#llx count=%d base=%#llx bad_idx=%u bad_record=%#llx st=%u lr=%#llx tid=%u\n",
+              (unsigned long long)d, count, (unsigned long long)base, bad,
+              (unsigned long long)(base + (uint64_t)bad * 0x18ull),
+              (unsigned)nx_ld32(c, 0x3c9f420ull),
+              (unsigned long long)c->x[30], nx_host_tid());
     }
   }
   if (a >= 0x24eec00ull && a < 0x24ef0a0ull) { /* TEMP DEBUG: which entry into
@@ -947,11 +980,13 @@ int nx_override(Ctx *c, uint64_t a) {
           uint64_t dhi = dst + n;
           int dheap = dhi > 0xb5a37830ull && dst < 0xcaa37830ull;
           int sheap = a != 0x44f7a70ull && src + n > 0xb5a37830ull && src < 0xcaa37830ull;
+          int dapp = dhi > 0x0a000000ull && dst < 0xcd500000ull;
+          int sapp = a != 0x44f7a70ull && src + n > 0x0a000000ull && src < 0xcd500000ull;
           int dstack = dhi > 0x06000000ull && dst < 0x10000000ull;
           int sstack = a != 0x44f7a70ull && src + n > 0x06000000ull && src < 0x10000000ull;
-          if (bc < 80 && a != 0x44f7a70ull && (dheap || sheap || dstack || sstack)) {
+          if (bc < 80 && a != 0x44f7a70ull && (dheap || sheap || dapp || sapp || dstack || sstack)) {
             bc++;
-            nx_scan_tagged(c, src, n, "ovl");
+            if (sheap || sapp || sstack) nx_scan_tagged(c, src, n, "ovl-src");
           }
         }
         if (n <= 4096) {
@@ -991,6 +1026,13 @@ int nx_override(Ctx *c, uint64_t a) {
         } else {
           uint8_t *s = nx_mem + nx_g2p(src, (size_t)n, c->pc);
           memmove(d, s, (size_t)n);
+        }
+        { uint64_t dhi = dst + n;
+          int dmodel = dhi > 0xb5a37830ull && dst < 0xcaa37830ull;
+          int dapp2 = dhi > 0x0a000000ull && dst < 0xcd500000ull;
+          int dstack2 = dhi > 0x06000000ull && dst < 0x10000000ull;
+          if (a != 0x44f7a70ull && (dmodel || dapp2 || dstack2))
+            nx_scan_tagged(c, dst, n, "ovl-dst-after");
         }
         /* Completed bulk writes bypass the lifted store helpers. */
         if (nx_write_trace_enabled)
