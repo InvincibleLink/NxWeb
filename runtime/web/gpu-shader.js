@@ -279,15 +279,16 @@ export async function createPipeline(device, vs, ps, state = {}) {
     // A depth-only or sparse-MRT fragment shader may leave an attachment
     // unwritten. WebGPU requires its write mask to be zero in that case.
     const t = { format:targetFormat, writeMask: colorOutputs.has(i) ? GPUColorWrite.ALL : 0 };
-    if (colorOutputs.has(i) && bl && (bl.en & (1 << i))) {
+    const bs = bl && bl.states ? bl.states[i] : bl;
+    if (colorOutputs.has(i) && bl && (bl.en & (1 << i)) && bs) {
       // WebGPU only permits One factors for min/max equations; NVN ignores
       // blend factors for those equations, so any bound factor is equivalent.
       const minmax = op => op === 'min' || op === 'max';
       t.blend = {
-        color: { srcFactor: minmax(bl.op) ? 'one' : bl.src,
-                 dstFactor: minmax(bl.op) ? 'one' : bl.dst, operation: bl.op },
-        alpha: { srcFactor: minmax(bl.opA) ? 'one' : bl.srcA,
-                 dstFactor: minmax(bl.opA) ? 'one' : bl.dstA, operation: bl.opA },
+        color: { srcFactor: minmax(bs.op) ? 'one' : bs.src,
+                 dstFactor: minmax(bs.op) ? 'one' : bs.dst, operation: bs.op },
+        alpha: { srcFactor: minmax(bs.opA) ? 'one' : bs.srcA,
+                 dstFactor: minmax(bs.opA) ? 'one' : bs.dstA, operation: bs.opA },
       };
     }
     targets.push(t);
@@ -313,4 +314,21 @@ export async function createPipeline(device, vs, ps, state = {}) {
   const pipeline = await device.createRenderPipelineAsync(descriptor);
   return { pipeline, bgl, vsBindings, psBindings, shift, psCode, vertexBuffers,
            interpolationAdjusted:linked!==vs.code };
+}
+
+
+/** Create one compute pipeline from a translated compute module. */
+export async function createComputePipeline(device, cs) {
+  const bindings = parseBindings(cs.code);
+  const entries = layoutEntries(bindings, GPUShaderStage.COMPUTE);
+  const bgl = device.createBindGroupLayout({ entries });
+  const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+  const module = device.createShaderModule({ code: cs.code, label: cs.label });
+  const info = await module.getCompilationInfo();
+  const errs = info.messages.filter((m) => m.type === 'error');
+  if (errs.length) throw new Error(cs.label + ': ' + errs[0].message);
+  const pipeline = await device.createComputePipelineAsync({
+    layout, compute: { module, entryPoint: 'main' },
+  });
+  return { pipeline, bgl, computeBindings: bindings, shift: 0 };
 }

@@ -1,7 +1,7 @@
 // Runs the wasm game in a Web Worker so synchronous Range reads (XHR) and
 // Atomics.wait are legal, and the page stays responsive. The guest boots on its
 // own thread so this worker can report progress while it runs.
-import { NVN_DRAW_SIZE, NVN_SNAPSHOT_END, readDrawDepth, readDrawTextures, readDrawUniforms } from './nvn-draw.js';
+import { NVN_DRAW_SIZE, NVN_SNAPSHOT_END, readDrawCompute, readDrawDepth, readDrawTextures, readDrawUniforms } from './nvn-draw.js';
 import { NvnReplayer } from './nvn-replay.js';
 import { requestGameDevice } from './gpu-device.js';
 import { threadSnapshots, guestMemorySnapshot } from './guest-diagnostics.js';
@@ -454,7 +454,8 @@ function pumpShaderQueue() {
 const NVN_DRAW_SAMPLE_MAX = 32;
 let drawSeen = 0;
 let drawLayout = null;
-let nvnColorOff = 0, nvnBlendOff = 0;   /* packet offsets of the blend state */
+let nvnColorOff = 0, nvnBlendOff = 0;
+let nvnBlendStatesOff = 0;   /* packet offsets of the blend state */
 const drawStats = { total: 0, overwritten: 0, depthClears: 0, depthBindings: 0, indexed: 0, arrays: 0, withProg: 0, withVb: 0,
                     withUb: 0, extendedUb: 0, withTex: 0, wideTextures: 0, withColor: 0, withDepth: 0, inlineUniforms: 0, inlineBytes: 0 };
 let drawSamples = [];
@@ -478,6 +479,8 @@ function scanDraws() {
   if (!nvnColorOff && typeof nxModule._nx_nvn_draw_color_state_off === 'function') {
     nvnColorOff = Number(nxModule._nx_nvn_draw_color_state_off()) >>> 0;
     nvnBlendOff = Number(nxModule._nx_nvn_draw_blend_state_off()) >>> 0;
+    if (typeof nxModule._nx_nvn_draw_blend_states_off === 'function')
+      nvnBlendStatesOff = Number(nxModule._nx_nvn_draw_blend_states_off()) >>> 0;
   }
   // These packets were overwritten before decoding. Count them separately
   // from evictions of decoded packets while the GPU is compiling pipelines.
@@ -570,9 +573,30 @@ function scanDraws() {
       ? dv.getUint32(p + nvnColorOff, true) : 0;
     pkt.blendState = (nvnBlendOff && size >= nvnBlendOff + 8)
       ? u64(p + nvnBlendOff) : 0;
+    if (nvnBlendStatesOff && size >= nvnBlendStatesOff + 64) {
+      pkt.blendStates = [];
+      for (let k = 0; k < 8; k++) pkt.blendStates.push(u64(p + nvnBlendStatesOff + k * 8));
+    }
     readDrawDepth(dv, p, size, pkt);
     if (dv.getUint32(p, true) !== seq) continue;              /* overwritten mid-read */
     drawSeen = i + 1;
+    if (pkt.indexed === 2) {
+      const c = readDrawCompute(dv, p, size, u64);
+      pkt.dispatch = true;
+      pkt.groups = [pkt.count, pkt.instances, pkt.first];
+      pkt.sbuf = c.buffers;
+      pkt.images = c.images;
+      drawStats.dispatches = (drawStats.dispatches || 0) + 1;
+      if (nvnReplay) nvnReplay.enqueue(pkt);
+      continue;
+    }
+    if (pkt.indexed === 3) {
+      pkt.colorClear = { index: pkt.count, mask: pkt.instances,
+                         color: pkt.vp.length === 4 ? pkt.vp.slice() : [0, 0, 0, 1] };
+      drawStats.colorClears = (drawStats.colorClears || 0) + 1;
+      if (nvnReplay) nvnReplay.enqueue(pkt);
+      continue;
+    }
     // Consume clear records in sequence even without geometry. Keep them
     // out of all draw counters and out of program/vertex sample quotas.
     if (pkt.depthClear !== undefined) {
@@ -736,6 +760,8 @@ function shaderSnapshot() {
                                  depthOnlyPasses: nvnReplay.depthOnlyPasses,
                                  depthClears: nvnReplay.depthClears,
                                  compositor: nvnReplay.compositor,
+                                 computes: nvnReplay.computes,
+                                 computeReadbackErrors: nvnReplay.computeReadbackError || 0,
                                  depthModes: { ...nvnReplay.depthModes },
                                  mergedVertexStreams: nvnReplay.mergedVertexStreams || 0,
                                  aliasedColorSlots: nvnReplay.aliasedColorSlots || 0,

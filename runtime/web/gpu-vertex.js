@@ -14,9 +14,10 @@ export function vertexRequiredBytes(packet,plan,indices) {
       const bytes=[1,2,4][packet.itype];
       if(!bytes||!indices||indices.byteLength<count*bytes)throw new Error('invalid packed vertex index range');
       const view=new DataView(indices.buffer,indices.byteOffset,count*bytes);vertices=1;
+      const base=packet.first>>>0;
       for(let i=0;i<count;i++) {
         const index=bytes===1?view.getUint8(i):bytes===2?view.getUint16(i*2,true):view.getUint32(i*4,true);
-        vertices=Math.max(vertices,index+1);
+        vertices=Math.max(vertices,base+index+1);
       }
     }
   }

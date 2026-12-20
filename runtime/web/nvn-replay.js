@@ -12,7 +12,7 @@
 
 import { BC4_BLOCK_FORMAT, bc4BlockTarget, isBc4BlockTarget } from './gpu-bc4.js';
 import { DepthCopies } from './gpu-depth.js';
-import { createPipeline, parseBindings, parseVertexLayout, viewDimension as bindingViewDimension,
+import { createComputePipeline, createPipeline, parseBindings, parseVertexLayout, viewDimension as bindingViewDimension,
          sampleType as bindingSampleType } from './gpu-shader.js';
 import { supportBufferLayout, fillSupportBuffer } from './gpu-support.js';
 import { explicitTextureLods, sampledTextureSamplers, sampledMipLimit } from './gpu-texture-lod.js';
@@ -72,6 +72,26 @@ const INDEX_BYTES = [1, 2, 4];
 
 function align4(n) { return (n + 3) & ~3; }
 
+// WebGPU allows at most 10 storage buffers per shader stage on this adapter,
+// while the guest compute shaders bind 12. Merge two lightly used buffers
+// (cp_s3_ and cp_s11_) into cp_s0_ with constant element offsets baked into
+// the translated WGSL and scatter/gather them on the host side.
+function mergeComputeCode(code, base3, base11, base12) {
+  const strip = (name, binding) => new RegExp(
+    '@group\\(0\\)\\s*@binding\\(' + binding + '\\)\\s*\\n\\s*var<storage, read_write> ' +
+    name + ': type_13;\\s*\\n');
+  code = code.replace(strip('cp_s3_', 8), '');
+  code = code.replace(strip('cp_s11_', 16), '');
+  if (base12 !== undefined) code = code.replace(strip('cp_s12_', 17), '');
+  code = code.replace(/cp_s3_\.member\[([^\]]+)\]/g,
+    (_, e) => 'cp_s0_.member[u32(' + e + ') + ' + base3 + 'u]');
+  code = code.replace(/cp_s11_\.member\[([^\]]+)\]/g,
+    (_, e) => 'cp_s0_.member[u32(' + e + ') + ' + base11 + 'u]');
+  if (base12 !== undefined) code = code.replace(/cp_s12_\.member\[([^\]]+)\]/g,
+    (_, e) => 'cp_s0_.member[u32(' + e + ') + ' + base12 + 'u]');
+  return code;
+}
+
 export class NvnReplayer {
   constructor(opts) {
     this.getModule = opts.getModule;
@@ -125,6 +145,7 @@ export class NvnReplayer {
        it is recorded rarely, so distinguishing "never enqueued" from
        "enqueued but skipped/dropped" needs its own counters. */
     this.compositor = { enqueued: 0, drawn: 0 };
+    this.computes = { enqueued: 0, drawn: 0 };
     this.mergedVertexStreams = 0;
     this.aliasedColorSlots = 0;
     this.bindingDiagnostics = [];
@@ -164,8 +185,10 @@ export class NvnReplayer {
 
   enqueue(pkt) {
     // Clears participate in frame ordering without contributing geometry.
-    if (pkt.depthClear === undefined && (!pkt.count || !pkt.prog)) return;
+    if (pkt.depthClear === undefined && pkt.colorClear === undefined &&
+        (!pkt.count || !pkt.prog)) return;
     if ((pkt.prog >>> 0) === 0xa538cc08) this.compositor.enqueued++;
+    if (pkt.dispatch) this.computes.enqueued++;
     this.pending.push(pkt);
     if (this.pending.length > this.pendingMax) {
       this.pending.shift();
@@ -1063,7 +1086,14 @@ export class NvnReplayer {
       if (!serial) { out.push(null); continue; }
       const desc = this.textureDesc(0, serial);
       const fb = desc && formatBinding(desc.format);
-      const key = desc && fb ? this.storageKey(desc, fb.wgsl) : null;
+      let key = desc && fb ? this.storageKey(desc, fb.wgsl) : null;
+      if (key) {
+        // Views of different mip/layer subresources of one allocation are
+        // distinct attachments (e.g. six array layers for a cube face pass).
+        const v = desc.view || {};
+        key += ':' + (v.baseLevel || 0) + ':' + (v.minLayer || 0) + ':' +
+               Math.max(1, v.levels || 1) + ':' + (v.layers || 1);
+      }
       if (key && seen.has(key)) { out.push(null); continue; }
       if (key) seen.add(key);
       out.push(serial);
@@ -1196,15 +1226,22 @@ export class NvnReplayer {
      `en` is a per-target enable mask; the factors/equations are shared. */
   blendFor(pkt) {
     const en = (pkt.colorState >>> 0) & 0xff;
-    if (!en || !pkt.blendState) return null;
-    const b = Number(pkt.blendState);
-    const bit = (off, mask) => Math.floor(b / Math.pow(2, off)) & mask;
-    const src = NVN_BLEND[bit(3, 0x7f)], dst = NVN_BLEND[bit(10, 0x7f)];
-    const srcA = NVN_BLEND[bit(17, 0x7f)], dstA = NVN_BLEND[bit(24, 0x7f)];
-    const op = NVN_BLEND_OP[bit(31, 7)] || 'add';
-    const opA = NVN_BLEND_OP[bit(34, 7)] || 'add';
-    if (!src || !dst || !srcA || !dstA) return null;
-    return { en, src, dst, srcA, dstA, op, opA };
+    if (!en) return null;
+    const has = Array.isArray(pkt.blendStates) && pkt.blendStates.some((w) => w);
+    if (!has && !pkt.blendState) return null;
+    const states = [];
+    for (let i = 0; i < 8; i++) {
+      const b = Number((pkt.blendStates && pkt.blendStates[i]) || pkt.blendState || 0);
+      if (!(en & (1 << i))) { states.push(null); continue; }
+      const bit = (off, mask) => Math.floor(b / Math.pow(2, off)) & mask;
+      const src = NVN_BLEND[bit(3, 0x7f)], dst = NVN_BLEND[bit(10, 0x7f)];
+      const srcA = NVN_BLEND[bit(17, 0x7f)], dstA = NVN_BLEND[bit(24, 0x7f)];
+      const op = NVN_BLEND_OP[bit(31, 7)] || 'add';
+      const opA = NVN_BLEND_OP[bit(34, 7)] || 'add';
+      if (!src || !dst || !srcA || !dstA) return null;
+      states.push({ src, dst, srcA, dstA, op, opA });
+    }
+    return { en, states };
   }
 
   depthFor(pkt) {
@@ -1225,6 +1262,25 @@ export class NvnReplayer {
 
   // Depth clears are independent commands. Execute them even if a draw
   // before or after the clear lacks a shader. Do not touch color or stencil.
+  clearColorAttachment(device, enc, packet, touched) {
+    const cc = packet.colorClear;
+    const serial = (packet.rtsnap || [])[cc.index | 0];
+    if (!serial || !this.targetTexture(device, serial)) { this.skip('colorClearTarget'); return; }
+    const t = this.targetTexture(device, serial);
+    const view = t.loadBlocks ? t.view : this.attachmentView(t, serial);
+    const c = cc.color || [0, 0, 0, 1];
+    const mask = cc.mask >>> 0;
+    if (!(mask & 0xf)) return;
+    enc.beginRenderPass({ colorAttachments: [{
+      view, clearValue: { r: c[0], g: c[1], b: c[2], a: c[3] },
+      loadOp: 'clear', storeOp: 'store' }] }).end();
+    touched.set(view, serial);
+    this.colorClears = (this.colorClears || 0) + 1;
+    if (this.colorClears <= 8)
+      this.push('[color-clear] serial_u32=' + serial + ' index_u32=' + (cc.index | 0) +
+                ' mask_u32=' + mask + ' rgba=' + c.join(','));
+  }
+
   clearDepth(device, enc, packet, touched) {
     const target = this.depthTexture(device, packet.depthsnap, this.sampleCountFor(packet));
     if (!target) { this.skip('depthClearTarget'); return; }
@@ -1266,8 +1322,8 @@ export class NvnReplayer {
     const sc = this.sampleCountFor(pkt);
     const blend = this.blendFor(pkt);
     const bkey = blend
-      ? (blend.en + ':' + blend.src + ':' + blend.dst + ':' + blend.srcA + ':' +
-         blend.dstA + ':' + blend.op + ':' + blend.opA)
+      ? (blend.en + ':' + blend.states.map((s) => s ? (s.src + ',' + s.dst + ',' +
+          s.srcA + ',' + s.dstA + ',' + s.op + ',' + s.opA) : '-').join(';'))
       : '-';
     const colorCount = colorFormats.length;
     /* Indexed strip draws require the pipeline's strip index format to match
@@ -1332,6 +1388,125 @@ export class NvnReplayer {
     const request = compile();
     if (budget) budget.pending.set(sig, request);
     return request;
+  }
+
+  computePipelineFor(pkt, budget) {
+    const p = this.programs.get(pkt.prog);
+    const key = p && p.stages && p.stages.cs;
+    if (!key) { this.skip('noComputeProgram'); return null; }
+    const code = this.compiled.get(key);
+    if (!code) { this.skip('noComputeCode'); return null; }
+    let codeText = code.code;
+    let merged = null;
+    if (/cp_s3_/.test(codeText) && /cp_s11_/.test(codeText) && /cp_s0_/.test(codeText)) {
+      const sbuf = new Map((pkt.sbuf || []).map((x) => [x.idx, x]));
+      const seg = (idx, fallback) => {
+        const s = sbuf.get(idx);
+        const bytes = s && s.size ? s.size : fallback;
+        return { idx, addr: s ? s.addr : 0, size: bytes,
+                 elems: Math.max(1, Math.ceil(bytes / 4)) };
+      };
+      const p0 = seg(0, 48), p3 = seg(3, 16384), p11 = seg(11, 16384);
+      const has12 = /cp_s12_/.test(codeText);
+      const p12 = has12 ? seg(12, 16384) : null;
+      const b3 = p0.elems, b11 = b3 + p3.elems;
+      const b12 = has12 ? b11 + p11.elems : undefined;
+      merged = { parts: [
+        { idx: 0, addr: p0.addr, off: 0, size: p0.size },
+        { idx: 3, addr: p3.addr, off: b3 * 4, size: p3.size },
+        { idx: 11, addr: p11.addr, off: b11 * 4, size: p11.size },
+      ] };
+      if (has12) merged.parts.push({ idx: 12, addr: p12.addr, off: b12 * 4, size: p12.size });
+      codeText = mergeComputeCode(codeText, b3, b11, b12);
+    }
+    const sig = 'compute:' + key + ':' + (merged ? merged.parts.map((p) => p.off).join(',') : 'raw');
+    const cached = this.pipeCache.get(sig);
+    if (cached) {
+      if (cached.error) { this.skip('pipelineError'); return null; }
+      if (cached instanceof Promise) return cached;
+      return cached;
+    }
+    if (budget) {
+      budget.pending ??= new Map();
+      if (budget.pending.has(sig)) return budget.pending.get(sig);
+      if (budget.left <= 0) { budget.blocked = true; this.skip('pipelineBudget'); return null; }
+      budget.left--;
+    }
+    const compile = async () => {
+      let entry;
+      try {
+        const r = await createComputePipeline(this.getGpu().device,
+          { code: codeText, label: 'cs:' + key.slice(0, 8) });
+        let sbufSlots = null;
+        try {
+          const m = this.getManifest();
+          const e = m && m.shaders && m.shaders[key];
+          if (e && e.res) {
+            const res = await (await fetch('/build/shader-cache/' + e.res)).json();
+            sbufSlots = new Map((res.sbufs || []).map((x) => [x.binding, x.slot]));
+          }
+        } catch (e) { /* fall through with no storage slot map */ }
+        entry = { pipeline: r.pipeline, bgl: r.bgl, computeBindings: r.computeBindings,
+                  shift: 0, cs: key, sbufSlots, merged };
+      } catch (e) {
+        entry = { error: String((e && e.message) || e) };
+        this.pipelineErrors ??= [];
+        if (this.pipelineErrors.length < 8) {
+          this.pipelineErrors.push(entry.error);
+          this.push('nvn-replay: compute pipeline error: ' + entry.error.slice(0, 800));
+        }
+        this.skip('pipelineError');
+      }
+      this.pipeCache.set(sig, entry);
+      return entry;
+    };
+    const request = compile();
+    if (budget) budget.pending.set(sig, request);
+    return request;
+  }
+
+  async dispatchCompute(device, pipe, pkt, cache) {
+    const storage = [];
+    const bg = this.bindGroup(device, pipe, pkt, cache, new Map(), storage);
+    if (!bg) return;
+    const g = pkt.groups || [1, 1, 1];
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipe.pipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(Math.max(0, g[0] | 0), Math.max(0, g[1] | 0), Math.max(0, g[2] | 0));
+    pass.end();
+    device.queue.submit([enc.finish()]);
+    if (storage.length) {
+      const heap = this.getModule().HEAPU8;
+      let total = 0;
+      for (const s of storage) { s.len = Math.max(4, Math.ceil(s.size / 4) * 4); s.off = total; total += s.len; }
+      const rb = device.createBuffer({ size: total,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      const e2 = device.createCommandEncoder();
+      for (const s of storage) e2.copyBufferToBuffer(s.buf, 0, rb, s.off, s.len);
+      device.queue.submit([e2.finish()]);
+      try {
+        await rb.mapAsync(GPUMapMode.READ);
+        const src = new Uint8Array(rb.getMappedRange());
+        for (const s of storage) {
+          if (heap) for (const p of (s.parts || [])) {
+            if (!p.addr) continue;
+            const host = this.hostOffset(p.addr);
+            if (host >= 0) {
+              const n = Math.min(p.size, heap.length - host, s.len - p.off);
+              if (n > 0) heap.set(src.subarray(s.off + p.off, s.off + p.off + n), host);
+            }
+          }
+          try { s.buf.destroy(); } catch (e) {}
+        }
+        rb.unmap();
+      } catch (e) {
+        this.computeReadbackError = (this.computeReadbackError || 0) + 1;
+      }
+      rb.destroy();
+    }
+    this.computes.drawn++;
   }
 
   /* ---------- samplers ---------- */
@@ -1432,11 +1607,13 @@ export class NvnReplayer {
                    textureSlot: resource && resource.texture_slot,
                    textureHandle: resource && resource.texture_handle,
                    textureCbufSlot: resource && resource.texture_cbuf_slot,
+                   sbufSlot: info.space === 'storage' && pipe.sbufSlots ? pipe.sbufSlots.get(b) : undefined,
                    old: old === undefined ? -1 : (old >>> 0) });
       }
     };
-    add(pipe.vsBindings, pipe.vs, 0, 0);
-    add(pipe.psBindings, pipe.ps, 1, pipe.shift);
+    add(pipe.vsBindings || new Map(), pipe.vs, 0, 0);
+    add(pipe.psBindings || new Map(), pipe.ps, 1, pipe.shift);
+    if (pipe.computeBindings) add(pipe.computeBindings, pipe.cs, 5, 0);
     pipe.plan = out;
     return out;
   }
@@ -1581,7 +1758,7 @@ export class NvnReplayer {
     return buf;
   }
 
-  bindGroup(device, pipe, pkt, cache, snaps) {
+  bindGroup(device, pipe, pkt, cache, snaps, storageOut) {
     const gpu = this.getGpu();
     const entries = [];
     const attachments = [...(pkt.rtsnap || []), pkt.depthsnap].filter(Boolean)
@@ -1605,7 +1782,8 @@ export class NvnReplayer {
         // Maxwell c3..c16 are NVN user uniforms 0..13. The original SPIR-V
         // binding is allocated by the translator and is not an NVN index.
         const slot = b.cbufSlot;
-        const idx = Number.isInteger(slot) && slot >= 3 && slot <= 16 ? slot - 3 : -1;
+        const idx = b.stage === 5 ? (Number.isInteger(slot) ? slot : -1)
+          : (Number.isInteger(slot) && slot >= 3 && slot <= 16 ? slot - 3 : -1);
         const ub = idx >= 0 ? pkt.ub.find((u) => u.stage === b.stage && u.idx === idx) : null;
         const guest = ub ? ub.addr : 0;
         const useC1 = slot === 1 && b.c1;
@@ -1667,6 +1845,57 @@ export class NvnReplayer {
       } else if (b.space === 'sampler') {
         entries.push({ binding: b.binding,
                        resource: this.samplerFor(device, pipe, pkt, b) });
+      } else if (b.space === 'storage') {
+        const idx = b.sbufSlot;
+        if (idx === undefined) { this.skip('bindGroup'); return null; }
+        const sb = (pkt.sbuf || []).find((x) => x.idx === idx);
+        if (!sb || !sb.addr || !sb.size) {
+          // The guest leaves some declared compute storage slots unbound.
+          // WebGPU still requires a buffer for every statically used binding;
+          // bind a shared zeroed scratch buffer so the rest of the dispatch runs.
+          const key = 'sbzero:' + idx;
+          let zbuf = cache && cache.get(key);
+          if (!zbuf) {
+            zbuf = device.createBuffer({ size: (1 << 20), usage: GPUBufferUsage.STORAGE });
+            if (cache) cache.set(key, zbuf);
+          }
+          entries.push({ binding: b.binding, resource: { buffer: zbuf } });
+          continue;
+        }
+        const useMerged = idx === 0 && pipe.merged;
+        const key = 'sb:' + pkt.seq + ':' + idx + (useMerged ? 'm' : '');
+        let e = cache && cache.get(key);
+        if (!e) {
+          const heap = this.getModule().HEAPU8;
+          let size, parts;
+          if (useMerged) {
+            parts = pipe.merged.parts.map((p) => {
+              const cur = (pkt.sbuf || []).find((x) => x.idx === p.idx);
+              return { addr: cur && cur.addr ? cur.addr : (p.addr || 0), size: p.size, off: p.off };
+            });
+            const end = Math.max(...parts.map((p) => p.off + Math.ceil(p.size / 4) * 4));
+            size = Math.max(4, end);
+          } else {
+            size = Math.max(4, Math.ceil(sb.size / 4) * 4);
+            parts = [{ addr: sb.addr, size: sb.size, off: 0 }];
+          }
+          const buf = device.createBuffer({ size,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+            mappedAtCreation: true });
+          const mapped = new Uint8Array(buf.getMappedRange());
+          if (heap) for (const p of parts) {
+            const host = p.addr ? this.hostOffset(p.addr) : -1;
+            if (host >= 0) {
+              const n = Math.min(p.size, heap.length - host, size - p.off);
+              if (n > 0) mapped.set(heap.subarray(host, host + n), p.off);
+            }
+          }
+          buf.unmap();
+          e = { buf, parts, size };
+          if (cache) cache.set(key, e);
+        }
+        if (storageOut && !storageOut.includes(e)) storageOut.push(e);
+        entries.push({ binding: b.binding, resource: { buffer: e.buf } });
       } else if (b.space === 'storageTexture') {
         this.skip('storageTexture');
         return null;
@@ -1742,6 +1971,13 @@ export class NvnReplayer {
             }
           }
           if (t) view = t.view;
+          if (bindingSampleType(b.wgslType) === 'depth' && !depth && !sampledCopy &&
+              !(desc && (depthFormat(desc.format) || desc.format === R16_UNORM))) {
+            // A compute-only binding may request a depth array while the
+            // bound descriptor is a non-depth placeholder; keep validation
+            // valid with a zeroed depth dummy rather than a color view.
+            view = this.dummyTexture(device, b.wgslType).view;
+          }
           }
         } else {
           this.texUnbound = (this.texUnbound || 0) + 1;
@@ -1799,7 +2035,13 @@ export class NvnReplayer {
         const p = ready[i];
         // Clear commands never consume compilation budget or require a
         // dummy shader. Preserve their order alongside successful draws.
-        if (p.depthClear !== undefined) { requests.push({ p }); continue; }
+        if (p.depthClear !== undefined || p.colorClear !== undefined) { requests.push({ p }); continue; }
+        if (p.dispatch) {
+          const cp = this.computePipelineFor(p, budget);
+          if (budget.blocked) { deferred.push(...ready.slice(i)); break; }
+          if (cp) requests.push({ p, pipe: cp, dispatch: true });
+          continue;
+        }
         const pipe = this.pipelineFor(p, budget);
         if (budget.blocked) {
           // Stop at the first deferred packet and retry the whole tail in
@@ -1815,7 +2057,8 @@ export class NvnReplayer {
       const todo = [];
       for (const item of requests) {
         if (item.pipe instanceof Promise) item.pipe = await item.pipe;
-        if (item.pipe || item.p.depthClear !== undefined) todo.push(item);
+        if (item.p.dispatch) { if (item.pipe && !item.pipe.error) todo.push(item); continue; }
+        if (item.pipe || item.p.depthClear !== undefined || item.p.colorClear !== undefined) todo.push(item);
       }
       if (!todo.length) {
         this.prependPending(newest);
@@ -1823,7 +2066,7 @@ export class NvnReplayer {
       }
 
       const cache = new Map();
-      const enc = device.createCommandEncoder();
+      let enc = device.createCommandEncoder();
       const snapTextures = [];   /* feedback-copy textures, freed after submit */
       let lastTarget = null;
       let windowStorage = 0;
@@ -1859,6 +2102,14 @@ export class NvnReplayer {
             groups.push({ clear: item.p });
             continue;
           }
+          if (item.p.colorClear !== undefined) {
+            groups.push({ colorClear: item.p });
+            continue;
+          }
+          if (item.p.dispatch) {
+            groups.push({ dispatch: item.p, pipe: item.pipe });
+            continue;
+          }
           const key = keyOf(item.p);
           const last = groups[groups.length - 1];
           if (last && last.key === key) last.items.push(item);
@@ -1866,10 +2117,20 @@ export class NvnReplayer {
         }
         let frameTarget = null;
         for (const g of groups) {
+          if (g.dispatch) {
+            device.queue.submit([enc.finish()]);
+            await this.dispatchCompute(device, g.pipe, g.dispatch, cache);
+            enc = device.createCommandEncoder();
+            continue;
+          }
           // Encode after prior groups finish writing, before either a
           // canvas pass or an offscreen pass starts reading the same data.
           if (g.clear) {
             this.clearDepth(device, enc, g.clear, touched);
+            continue;
+          }
+          if (g.colorClear) {
+            this.clearColorAttachment(device, enc, g.colorClear, touched);
             continue;
           }
           this.prepareFloatReads(device, enc, g.items);
@@ -1887,6 +2148,7 @@ export class NvnReplayer {
           const colors = [];
           let ok = true;
           const seenTex = new Map();
+          const seenViews = new Map();
           const ds=g.items[0].p.depthsnap;
           const serials=g.items[0].p.rtsnap||[];
           const slots=this.targetSlots(serials);
@@ -1906,17 +2168,17 @@ export class NvnReplayer {
             }
             const t = this.targetTexture(device, serial);
             if (!t) { ok = false; break; }
-            if (seenTex.has(t)) {
-              /* targetSlots already nulls aliases; keep the guard explicit. */
-              this.aliasedColorSlots = (this.aliasedColorSlots || 0) + 1;
-              colors.push(null);
-              continue;
-            }
-            seenTex.set(t, serial);
             // Block targets already select their physical mip and slice.
             // Their renderable view is always mip zero of a 2D allocation.
             let view = t.msaaView;
             if (!t.msaa) view = t.loadBlocks ? t.view : this.attachmentView(t, serial);
+            if (seenViews.has(view)) {
+              this.aliasedColorSlots = (this.aliasedColorSlots || 0) + 1;
+              colors.push(null);
+              continue;
+            }
+            seenViews.set(view, serial);
+            seenTex.set(t, serial);
             const previous = touched.get(view);
             if (previous && previous !== serial) {
               // Keep an observable count of descriptor changes that used to
@@ -2293,7 +2555,7 @@ export class NvnReplayer {
       if (w && h) pass.setScissorRect(x, y, w, h);
     }
     const instances = Math.max(1, p.instances >>> 0);
-    if (p.indexed) pass.drawIndexed(p.count, instances);
+    if (p.indexed) pass.drawIndexed(p.count, instances, 0, p.first >>> 0, 0);
     else pass.draw(p.count, instances, p.first >>> 0, 0);
     // Count only draws that reached the GPU with a real depth attachment.
     // Log once per descriptor, bounded by the six-bit state space.

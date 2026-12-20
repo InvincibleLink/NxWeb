@@ -17,5 +17,6 @@ export function requestGameDevice(adapter) {
     maxSampledTexturesPerShaderStage: adapter.limits.maxSampledTexturesPerShaderStage,
     maxSamplersPerShaderStage: adapter.limits.maxSamplersPerShaderStage,
     maxColorAttachmentBytesPerSample: adapter.limits.maxColorAttachmentBytesPerSample,
+    maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage,
   } });
 }

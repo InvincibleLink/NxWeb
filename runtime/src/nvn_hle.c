@@ -379,6 +379,8 @@ static void inline_release(NvnUbImage *image) {
 #define NVN_TEX_PREFIX 16
 #define NVN_TEX_PER_STAGE 32
 #define NVN_TEX_EXTRA (NVN_TEX_PER_STAGE - NVN_TEX_PREFIX)
+#define NVN_SBUF_PER_STAGE 16
+#define NVN_IMG_PER_STAGE 16
 #define NVN_RT_COLOR 8
 typedef struct NvnCbState {
   uint64_t cb;
@@ -401,12 +403,17 @@ typedef struct NvnCbState {
      enables standard SRC_ALPHA/ONE_MINUS_SRC_ALPHA blending for the UI/title
      passes, which the replay must reproduce per target. */
   uint32_t color_state;
+  uint64_t blend_states[8];   /* NVNblendState per MRT target (word & 7) */
   /* A bound but disabled test differs from a legacy packet with no state. */
   uint32_t depth_state;
   /* TEMP DEBUG: commands recorded right after binding the composite target. */
   uint32_t watch44;
   uint64_t blend_state;
   NvnUbBinding *inline_uniforms;
+  /* Compute stage bindings captured for dispatch packets. */
+  uint64_t sbuf_addr[NVN_SBUF_PER_STAGE], sbuf_size[NVN_SBUF_PER_STAGE];
+  uint64_t img[NVN_IMG_PER_STAGE];
+  uint32_t imgsnap[NVN_IMG_PER_STAGE];
   struct NvnCbState *next;
 } NvnCbState;
 static NvnCbState *g_cbs[NVN_CB_BUCKETS];
@@ -548,6 +555,13 @@ typedef struct {
      uniform fields. Each serial still belongs to its physical binding. */
   uint64_t extra_tex[NVN_STAGES][NVN_TEX_EXTRA];
   uint32_t extra_texsnap[NVN_STAGES][NVN_TEX_EXTRA];
+  /* Compute dispatch payload (stage 5 only). */
+  uint64_t sbuf_addr[NVN_SBUF_PER_STAGE];
+  uint64_t sbuf_size[NVN_SBUF_PER_STAGE];
+  uint64_t img[NVN_IMG_PER_STAGE];
+  uint32_t imgsnap[NVN_IMG_PER_STAGE];
+  /* Per-target blend states (NVNblendState.target selects the MRT slot). */
+  uint64_t blend_states[8];
 } NvnDrawPacket;
 /* Keep the extension detectable from the existing draw-size export.
    Both ends are checked to prevent a padding change masquerading as v2. */
@@ -555,7 +569,12 @@ _Static_assert(offsetof(NvnDrawPacket, extra_ub) == 2224 &&
                offsetof(NvnDrawPacket, depth_flags) == 3184 &&
                offsetof(NvnDrawPacket, extra_tex) == 3192 &&
                offsetof(NvnDrawPacket, extra_texsnap) == 3960 &&
-               sizeof(NvnDrawPacket) == 4344, "NVN combined texture packet extension");
+               offsetof(NvnDrawPacket, sbuf_addr) == 4344 &&
+               offsetof(NvnDrawPacket, sbuf_size) == 4472 &&
+               offsetof(NvnDrawPacket, img) == 4600 &&
+               offsetof(NvnDrawPacket, imgsnap) == 4728 &&
+               offsetof(NvnDrawPacket, blend_states) == 4792 &&
+               sizeof(NvnDrawPacket) == 4856, "NVN combined texture packet extension");
 static NvnDrawPacket g_draws[NVN_DRAW_SLOTS];
 static volatile uint32_t g_draw_seq;
 typedef struct { NvnUbImage *image; uint32_t offset, size; } NvnDrawUniform;
@@ -688,9 +707,14 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
   memcpy(d->sc, s->sc, sizeof d->sc);
   d->color_state = s->color_state;
   d->blend_state = s->blend_state;
+  memcpy(d->blend_states, s->blend_states, sizeof d->blend_states);
   /* Overwrite both extension fields on ring wrap, including unbound draws. */
   d->depth_flags = s->depth_state;
   d->depth_clear = 0;
+  memset(d->sbuf_addr, 0, sizeof d->sbuf_addr);
+  memset(d->sbuf_size, 0, sizeof d->sbuf_size);
+  memset(d->img, 0, sizeof d->img);
+  memset(d->imgsnap, 0, sizeof d->imgsnap);
   /* TEMP DEBUG: commands after binding the composite. Logging waits for
      obj_unlock; pthread stdio may proxy to JS, which also reads snapshots. */
   int w44 = (int)s->watch44;
@@ -706,6 +730,86 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
             diagnostic.rtsnap[0], (unsigned long long)diagnostic.cb, w44 - 1);
   nvn_log_draw_inputs(&diagnostic, slot + 1);
 }
+/* Explicit color clears share the ordered ring (indexed == 3), preserving
+   attachment index, channel mask and RGBA value at their command position. */
+static void nvn_capture_color_clear(NvnCbState *s, uint32_t index, const float rgba[4], uint32_t mask) {
+  lock_draw_slot();
+  unsigned slot = __atomic_fetch_add(&g_draw_seq, 1, __ATOMIC_RELAXED);
+  NvnDrawPacket *d = &g_draws[slot % NVN_DRAW_SLOTS];
+  __atomic_store_n(&d->seq, 0, __ATOMIC_RELEASE);
+  for (unsigned i = 0; i < NVN_STAGES; i++)
+    for (unsigned k = 0; k < NVN_UB_PER_STAGE; k++)
+      inline_release(g_draw_uniforms[slot % NVN_DRAW_SLOTS][i][k].image);
+  memset(g_draw_uniforms[slot % NVN_DRAW_SLOTS], 0, sizeof g_draw_uniforms[slot % NVN_DRAW_SLOTS]);
+  const size_t payload = offsetof(NvnDrawPacket, indexed);
+  memset((uint8_t *)d + payload, 0, sizeof *d - payload);
+  d->indexed = 3;
+  d->prim = 0xFFFFFFFFu;
+  d->count = index;
+  d->instances = mask;
+  d->cb = s->cb;
+  d->ncolor = s->ncolor;
+  memcpy(d->rtsnap, s->rtsnap, sizeof d->rtsnap);
+  for (int i = 0; i < 4; i++) d->vp[i] = rgba[i];
+  d->frame = (uint32_t)g_presents;
+  __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
+  obj_unlock();
+}
+
+/* Compute dispatch shares the ordered draw ring so the replay preserves
+   dispatch/render interleaving. indexed == 2 marks a dispatch packet. */
+static void nvn_capture_dispatch(NvnCbState *s, uint32_t gx, uint32_t gy, uint32_t gz) {
+  lock_draw_slot();
+  unsigned slot = __atomic_fetch_add(&g_draw_seq, 1, __ATOMIC_RELAXED);
+  NvnDrawPacket *d = &g_draws[slot % NVN_DRAW_SLOTS];
+  __atomic_store_n(&d->seq, 0, __ATOMIC_RELEASE);
+  for (NvnUbBinding *b = s->inline_uniforms; b; b = b->next) inline_refresh_locked(b);
+  for (unsigned stage = 0; stage < NVN_STAGES; stage++) for (unsigned idx = 0; idx < NVN_UB_PER_STAGE; idx++) {
+    NvnDrawUniform *u = &g_draw_uniforms[slot % NVN_DRAW_SLOTS][stage][idx];
+    inline_release(u->image); memset(u, 0, sizeof *u);
+    uint64_t address = s->ub_addr[stage][idx];
+    if (idx < NVN_UB_PREFIX) {
+      d->ub_addr[stage][idx] = address;
+      d->ub_size[stage][idx] = s->ub_size[stage][idx];
+    } else {
+      unsigned extra = idx - NVN_UB_PREFIX;
+      d->extra_ub[stage][extra].address = address;
+      d->extra_ub[stage][extra].size = s->ub_size[stage][idx];
+    }
+    uint64_t size = s->ub_size[stage][idx] < NVN_INLINE_BYTES ? s->ub_size[stage][idx] : NVN_INLINE_BYTES;
+    for (NvnUbBinding *b = s->inline_uniforms; size && b; b = b->next) {
+      NvnUbImage *image = b->image;
+      if (address < b->address || address - b->address > image->size || size > image->size - (address - b->address)) continue;
+      if (u->image && u->image->serial > image->serial) continue;
+      inline_release(u->image); u->image = image; image->refs++;
+      u->offset = (uint32_t)(address - b->address); u->size = (uint32_t)size;
+    }
+  }
+  d->indexed = 2;
+  d->prim = 0xFFFFFFFFu;
+  d->itype = 0;
+  d->count = gx; d->instances = gy; d->first = gz;
+  d->index_addr = 0;
+  d->cb = s->cb; d->prog = s->prog;
+  d->nva = d->nvs = d->nvb = d->ncolor = 0;
+  for (unsigned stage = 0; stage < NVN_STAGES; stage++) {
+    memcpy(d->tex[stage], s->tex[stage], sizeof d->tex[stage]);
+    memcpy(d->texsnap[stage], s->texsnap[stage], sizeof d->texsnap[stage]);
+    memcpy(d->extra_tex[stage], s->tex[stage] + NVN_TEX_PREFIX, sizeof d->extra_tex[stage]);
+    memcpy(d->extra_texsnap[stage], s->texsnap[stage] + NVN_TEX_PREFIX, sizeof d->extra_texsnap[stage]);
+  }
+  d->frame = (uint32_t)g_presents;
+  d->color_state = 0; d->blend_state = 0;
+  d->depth = 0; d->depthsnap = 0; d->depth_flags = 0; d->depth_clear = 0;
+  memset(d->rtsnap, 0, sizeof d->rtsnap);
+  memcpy(d->sbuf_addr, s->sbuf_addr, sizeof d->sbuf_addr);
+  memcpy(d->sbuf_size, s->sbuf_size, sizeof d->sbuf_size);
+  memcpy(d->img, s->img, sizeof d->img);
+  memcpy(d->imgsnap, s->imgsnap, sizeof d->imgsnap);
+  __atomic_store_n(&d->seq, slot + 1, __ATOMIC_RELEASE);
+  obj_unlock();
+}
+
 /* The guest's latest clear colour and the swapchain cursor. The queue executes
    synchronously on this host, so fences are complete as soon as the guest can
    wait on them, and every acquire hands back the next swapchain slot. */
@@ -786,9 +890,6 @@ static void nvn_record_shader_key(Ctx *c, uint64_t prog, int idx, uint64_t contr
               (unsigned long long)control, (unsigned long long)data);
   }
   if (!control || !data || control >= NX_ALIAS_BASE || data >= NX_ALIAS_BASE) {
-    { static unsigned gd0; if (gd0++ < 20)
-        fprintf(stderr, "[skdrop] prog=%#llx idx=%d reason=ptr control=%#llx data=%#llx\n",
-                (unsigned long long)prog, idx, (unsigned long long)control, (unsigned long long)data); }
     if (prog == 0xa538a278ull) {
       static unsigned d0;
       if (d0++ < 4) fprintf(stderr, "[pss-drop] bad control/data\n");
@@ -809,9 +910,6 @@ static void nvn_record_shader_key(Ctx *c, uint64_t prog, int idx, uint64_t contr
   memcpy(&stage, nx_mem + ch + 0x714, 4);
   uint32_t key_len = (size >= 0x7cc && size < 0x880) ? size : 0x880;
   if (!len || len > (16u << 20) || stage > 5) {
-    { static unsigned gd2; if (gd2++ < 20)
-        fprintf(stderr, "[skdrop] prog=%#llx idx=%d reason=len len=%u stage=%u\n",
-                (unsigned long long)prog, idx, len, stage); }
     if (prog == 0xa538a278ull) {
       static unsigned d2;
       if (d2++ < 4) fprintf(stderr, "[pss-drop] len=%u stage=%u\n", len, stage);
@@ -1199,8 +1297,10 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
     uint64_t bw = (st && st + 8 <= nx_mem_size) ? nx_ld64(c, st) : 0;
     NvnCbState *cs = cb_state(a0);
     if (name_is(n, "nvnCommandBufferBindBlendState") ||
-        name_is(n, "nvnCommandBufferSetBlendState")) cs->blend_state = bw;
-    else cs->color_state = cw;
+        name_is(n, "nvnCommandBufferSetBlendState")) {
+      cs->blend_states[bw & 7] = bw;
+      cs->blend_state = cs->blend_states[0];
+    } else cs->color_state = cw;
     if (bln++ < 8)
       fprintf(stderr, "[bl] %s state=%#llx color=%#x blend=%#llx st=%u\n", n,
               (unsigned long long)st, cw, (unsigned long long)bw,
@@ -2121,23 +2221,9 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
        reserved word, making the stride 0x18. */
     int cnt = (int)a1;
     unsigned stride = name_is(n, "nvnProgramSetShadersExt") ? 24u : 16u;
-    { /* TEMP DEBUG: program ids registered through SetShaders. */
-      static unsigned ssAll;
-      if (ssAll++ < 20000)
-        fprintf(stderr, "[ss] p=%#llx cnt=%d stride=%u a2=%#llx\n",
-                (unsigned long long)a0, cnt, stride, (unsigned long long)a2);
-    }
     if (cnt >= 0 && cnt <= 6 && a2 + (uint64_t)cnt * stride <= nx_mem_size) {
       for (int i = 0; i < cnt; i++) {
         uint64_t p = nx_g2p(a2 + (uint64_t)i * stride, stride, c->pc);
-        { /* TEMP DEBUG: stage pointers passed to SetShaders. */
-          static unsigned ssi;
-          if (ssi++ < 20000)
-            fprintf(stderr, "[ssi] p=%#llx i=%d data=%#llx ctrl=%#llx\n",
-                    (unsigned long long)a0, i,
-                    (unsigned long long)*(uint64_t *)(nx_mem + p),
-                    (unsigned long long)*(uint64_t *)(nx_mem + p + 8));
-        }
         nvn_record_shader_key(c, a0, i,
                               *(uint64_t *)(nx_mem + p + 8),   /* control */
                               *(uint64_t *)(nx_mem + p));      /* data */
@@ -2209,6 +2295,65 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
         }
       }
     }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindStorageBuffer")) {
+    /* (cb, stage, index, address, size) */
+    if (a1 == 5 && a2 < NVN_SBUF_PER_STAGE) {
+      NvnCbState *s = cb_state(a0);
+      s->sbuf_addr[a2] = a3; s->sbuf_size[a2] = a4;
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindStorageBuffers")) {
+    /* (cb, stage, first, count, const NVNbufferRange *ranges) */
+    NvnCbState *s = cb_state(a0);
+    for (uint64_t i = 0; i < a3; i++) {
+      uint64_t idx = a2 + i;
+      if (idx >= NVN_SBUF_PER_STAGE) break;
+      uint64_t r = a4 + i * 16;
+      if (r + 16 > nx_mem_size) break;
+      uint64_t p = nx_g2p(r, 16, c->pc);
+      uint64_t addr = 0, sz = 0;
+      memcpy(&addr, nx_mem + p, 8); memcpy(&sz, nx_mem + p + 8, 8);
+      if (a1 == 5) { s->sbuf_addr[idx] = addr; s->sbuf_size[idx] = sz; }
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindImage")) {
+    /* (cb, stage, index, imageHandle) */
+    if (a1 == 5 && a2 < NVN_IMG_PER_STAGE) {
+      NvnCbState *s = cb_state(a0);
+      s->img[a2] = a3;
+      s->imgsnap[a2] = a3 ? tex_snap_intern((uint32_t)(a3 & 0xFFFFFu)) : 0;
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferBindImages")) {
+    /* (cb, stage, first, count, const NVNimageHandle *handles) */
+    NvnCbState *s = cb_state(a0);
+    for (uint64_t i = 0; i < a3; i++) {
+      uint64_t idx = a2 + i;
+      if (idx >= NVN_IMG_PER_STAGE) break;
+      uint64_t h = 0;
+      if (a4 + i * 8 + 8 > nx_mem_size) break;
+      memcpy(&h, nx_mem + nx_g2p(a4 + i * 8, 8, c->pc), 8);
+      if (a1 == 5) {
+        s->img[idx] = h;
+        s->imgsnap[idx] = h ? tex_snap_intern((uint32_t)(h & 0xFFFFFu)) : 0;
+      }
+    }
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferDispatchCompute")) {
+    /* (cb, groupCountX, groupCountY, groupCountZ) */
+    nvn_capture_dispatch(cb_state(a0), (uint32_t)a1, (uint32_t)a2, (uint32_t)a3);
+    c->x[0] = 0; return 1;
+  }
+  if (name_is(n, "nvnCommandBufferDispatchComputeIndirect")) {
+    uint64_t host = 0, groups[3] = {0, 0, 0};
+    if (a1 && tex_guest_addr(a1, 12, &host)) memcpy(groups, nx_mem + host, 12);
+    nvn_capture_dispatch(cb_state(a0), (uint32_t)groups[0], (uint32_t)groups[1], (uint32_t)groups[2]);
     c->x[0] = 0; return 1;
   }
   if (name_is(n, "nvnCommandBufferBindTexture")) {
@@ -2334,6 +2479,7 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
       }
       g_last_clear_mask = a3;
       g_have_clear = 1;
+      nvn_capture_color_clear(cb_state(a0), (uint32_t)a1, g_last_clear, (uint32_t)a3);
     }
     c->x[0] = 0; return 1;
   }
@@ -2347,13 +2493,21 @@ static int nvn_specific(Ctx *c, NvnProc *p) {
                      (uint32_t)a2, 0);
     c->x[0] = 0; return 1;
   }
+  if (name_is(n, "nvnCommandBufferDrawElementsBaseVertex")) {
+    /* (cb, primitive, indexType, count, indexBuffer, baseVertex) */
+    nvn_capture_draw(cb_state(a0), 1, (uint32_t)a1, (uint32_t)a2,
+                     (uint32_t)a3, 1, (uint32_t)a5, a4);
+    c->x[0] = 0; return 1;
+  }
   if (name_is(n, "nvnCommandBufferDrawElements") ||
       name_is(n, "nvnCommandBufferDrawElementsInstanced")) {
-    /* (cb, primitive, indexType, count, indexBuffer[, instances]) */
-    uint32_t inst = name_is(n, "nvnCommandBufferDrawElementsInstanced")
-                  ? (uint32_t)a5 : 1u;
+    /* (cb, primitive, indexType, count, indexBuffer, baseVertex,
+       baseInstance, instances) for the Instanced form. */
+    int instanced = name_is(n, "nvnCommandBufferDrawElementsInstanced");
+    uint32_t inst = instanced ? (uint32_t)a7 : 1u;
+    uint32_t base_vertex = instanced ? (uint32_t)a5 : 0u;
     nvn_capture_draw(cb_state(a0), 1, (uint32_t)a1, (uint32_t)a2,
-                     (uint32_t)a3, inst, 0, a4);
+                     (uint32_t)a3, inst, base_vertex, a4);
     c->x[0] = 0; return 1;
   }
   return 0;
@@ -2537,6 +2691,7 @@ __attribute__((used)) uint32_t nx_nvn_draw_size(void) { return (uint32_t)sizeof(
 __attribute__((used)) uint32_t nx_nvn_draw_slots(void) { return NVN_DRAW_SLOTS; }
 __attribute__((used)) uint32_t nx_nvn_draw_color_state_off(void) { return (uint32_t)offsetof(NvnDrawPacket, color_state); }
 __attribute__((used)) uint32_t nx_nvn_draw_blend_state_off(void) { return (uint32_t)offsetof(NvnDrawPacket, blend_state); }
+__attribute__((used)) uint32_t nx_nvn_draw_blend_states_off(void) { return (uint32_t)offsetof(NvnDrawPacket, blend_states); }
 
 /* Stage-loader state the host uses to pace the replay: while the guest is
    still loading, replaying every draw competes with its loader threads. */

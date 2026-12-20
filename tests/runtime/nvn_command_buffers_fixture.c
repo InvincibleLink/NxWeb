@@ -127,6 +127,25 @@ static void test_high_textures(void) {
   assert(!d[1].extra_tex[1][0] && !d[1].extra_texsnap[1][0]);
 }
 
+static void test_indexed_draw_variants(void) {
+  const uint64_t cb=0x1b0000;
+  const unsigned start=g_draw_seq;
+  Ctx c={0};c.pc=0x1000;c.x[30]=0x2000;
+  uint64_t a=proc_addr(proc_find("nvnCommandBufferDrawElementsBaseVertex"));
+  c.x[0]=cb;c.x[1]=4;c.x[2]=1;c.x[3]=6;c.x[4]=0x1234;c.x[5]=7;
+  assert(nx_nvn_call(&c,a));
+  const NvnDrawPacket *d=&g_draws[start];
+  assert(d->indexed==1 && d->prim==4 && d->itype==1 && d->count==6 &&
+         d->instances==1 && d->first==7 && d->index_addr==0x1234);
+  a=proc_addr(proc_find("nvnCommandBufferDrawElementsInstanced"));
+  c.x[0]=cb;c.x[1]=4;c.x[2]=2;c.x[3]=9;c.x[4]=0x5678;c.x[5]=3;c.x[6]=1;c.x[7]=42;
+  assert(nx_nvn_call(&c,a));
+  d=&g_draws[start+1];
+  assert(d->indexed==1 && d->prim==4 && d->itype==2 && d->count==9 &&
+         d->first==3 && d->instances==42 && d->index_addr==0x5678);
+  call("nvnCommandBufferFinalize",cb,0,0,0,0);
+}
+
 int main(void) {
   assert(nx_mem_init(1u<<26)==0);
   for(unsigned i=0;i<1024;i++) {
@@ -148,6 +167,7 @@ int main(void) {
   call("nvnCommandBufferFinalize",0x100000,0,0,0,0);
   test_depth_packets();
   test_high_textures();
+  test_indexed_draw_variants();
   test_shader_pool_offsets();
   pthread_t threads[4];
   for(unsigned t=0;t<4;t++)assert(pthread_create(&threads[t],NULL,worker,(void *)(uintptr_t)t)==0);

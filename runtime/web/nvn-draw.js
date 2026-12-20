@@ -82,3 +82,26 @@ export function readDrawDepth(dv, base, size, packet) {
   if (flags & 0x200) packet.depthClear = dv.getFloat32(base + EXTENDED_SIZE + 4, true);
   else if (flags & 0x100) packet.depthState = flags & 0x3f;
 }
+
+
+// Compute dispatch extension: stage-5 storage buffers and images follow the
+// combined texture snapshot and are only present in extended packets.
+export const NVN_COMPUTE_OFFSET = 4344;
+export const NVN_COMPUTE_SIZE = 4792;
+export function readDrawCompute(dv, base, size, u64) {
+  if (size < NVN_COMPUTE_SIZE) return { buffers: [], images: [] };
+  const buffers = [], images = [];
+  for (let i = 0; i < 16; i++) {
+    const addr = u64(base + NVN_COMPUTE_OFFSET + i * 8);
+    const len = u64(base + NVN_COMPUTE_OFFSET + 128 + i * 8);
+    if (addr || len) buffers.push({ idx: i, addr, size: len });
+  }
+  for (let i = 0; i < 16; i++) {
+    const handle = u64(base + NVN_COMPUTE_OFFSET + 256 + i * 8);
+    if (handle) {
+      const serial = dv.getUint32(base + NVN_COMPUTE_OFFSET + 384 + i * 4, true);
+      images.push({ stage: 5, idx: i, handle, serial });
+    }
+  }
+  return { buffers, images };
+}
