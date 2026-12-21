@@ -157,3 +157,51 @@ test('depth attachments sampled through a float texture binding keep rendered va
   expect(r.copies).toBe(1);
   expect(r.pixel).toEqual([64, 0, 0, 255]);
 });
+
+test('depth attachment sampled as float in the same pass uses the depth copy', async ({ page }) => {
+  await page.goto('/health');
+  const r = await page.evaluate(async () => {
+    const { NvnReplayer } = await import('/runtime/web/nvn-replay.js');
+    const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+    const errors = [];
+    device.addEventListener('uncapturederror', e => errors.push(e.error.message));
+    const gpu = { device, format: 'rgba8unorm' };
+    const mod = { HEAPU8: new Uint8Array(65536), _nx_nvn_present_storage_lo: () => 0 };
+    const vs = `@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+      let p = array<vec2<f32>,3>(vec2(-1.,-1.),vec2(3.,-1.),vec2(-1.,3.));
+      return vec4(p[i],0.25,1.); }`;
+    const ps = `@group(0) @binding(0) var image: texture_2d<f32>;
+      @fragment fn main() -> @location(0) vec4<f32> {
+        return vec4(textureLoad(image, vec2<i32>(0), 0).r, 0., 0., 1.); }`;
+    const compiled = new Map([['v', { code: vs }], ['empty', { code: '@fragment fn main(){}' }],
+                              ['sample', { code: ps }]]);
+    const pipelines = new Map([[1, { vs: 'v', ps: 'empty' }], [2, { vs: 'v', ps: 'sample' }]]);
+    const replay = new NvnReplayer({ getGpu: () => gpu, getModule: () => mod, compiled, pipelines,
+      getManifest: () => ({ shaders: { sample: { resources: [{ binding: 0, texture_slot: 9 }] } } }) });
+    const base = { width: 2, height: 2, levels: 1, samples: 1, flags: 0 };
+    replay.textureDesc = (_, serial) => serial === 2
+      ? { ...base, guest: 4096, format: 0x34, target: 1, depth: 1, view: {} }
+      : { ...base, guest: 0x5000, format: 0x25, target: 1, depth: 1, view: {} };
+    const packet = { prim: 4, count: 3, va: [], vs: [], vb: [], ub: [], vp: [], sc: [], tex: [], rtsnap: [] };
+    const draws = [
+      { ...packet, prog: 1, depthsnap: 2, rtsnap: [] },
+      { ...packet, prog: 2, depthsnap: 2, depthState: 16, rtsnap: [3],
+        tex: [{ stage: 1, idx: 9, handle: 1, serial: 2 }] },
+    ];
+    await replay.render(draws, [0, 0, 0, 1]);
+    const buffer = device.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({ texture: replay.targetTexture(device, 3).tex }, { buffer, bytesPerRow: 256 }, [1, 1]);
+    device.queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const pixel = [...new Uint8Array(buffer.getMappedRange(), 0, 4)];
+    buffer.unmap(); buffer.destroy();
+    for (const entry of replay.store.values()) entry.tex.destroy();
+    device.destroy();
+    return { pixel, errors, draws: replay.draws, reasons: replay.reasons };
+  });
+  expect(r.errors).toEqual([]);
+  expect(r.reasons).toEqual({});
+  expect(r.draws).toBe(2);
+  expect(r.pixel).toEqual([64, 0, 0, 255]);
+});

@@ -2225,7 +2225,9 @@ export class NvnReplayer {
               const d = this.textureDesc(tx.handle, tx.serial), fb = d && formatBinding(d.format);
               // The filtered normalized copy already snapshots the source
               // before this pass. A raw feedback view cannot be sampled.
-              if (!d || !fb || d.format === RGBA16_UNORM) continue;
+              // Depth formats use prepareFloatReads' depth-to-float copy; a
+              // color snapshot would bind an empty r16float target instead.
+              if (!d || !fb || d.format === RGBA16_UNORM || depthFormat(d.format)) continue;
               const k = this.storageKey(d, fb.wgsl);
               if (!attachKeys.has(k) || (snaps && snaps.has(k))) continue;
               const attSerial = attachKeys.get(k);
