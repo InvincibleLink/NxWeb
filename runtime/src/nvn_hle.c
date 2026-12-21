@@ -518,6 +518,58 @@ static void inline_refresh_locked(NvnUbBinding *binding) {
   if (image) { binding->image = image; inline_release(old); }
 }
 
+/* Uniform buffers written directly by guest CPU stores never pass through
+   nvnCommandBufferUpdateUniformBuffer, so no inline image tracks them. The
+   replay consumes the draw ring asynchronously after the guest may have
+   reused the same buffer for a later pass, so capture an immutable page-shared
+   version at draw recording time. A small direct-mapped cache reuses the last
+   image for each (address,size) while its pages are unchanged. */
+#define NVN_UB_SNAP_CACHE 2048
+typedef struct { uint64_t address; uint32_t size; NvnUbImage *image; } NvnUbSnap;
+static NvnUbSnap g_ub_snaps[NVN_UB_SNAP_CACHE];
+static NvnUbImage *ub_snapshot_locked(uint64_t address, uint32_t size) {
+  if (!size) return NULL;
+  if (size > NVN_INLINE_BYTES) size = NVN_INLINE_BYTES;
+  uint64_t base = 0;
+  if (!tex_guest_addr(address, (size_t)size, &base)) return NULL;
+  uint32_t h = (uint32_t)((address >> 4) ^ (address >> 16) ^ (size * 40503u));
+  NvnUbSnap *e = &g_ub_snaps[h & (NVN_UB_SNAP_CACHE - 1)];
+  unsigned count = (size + NVN_INLINE_PAGE - 1) / NVN_INLINE_PAGE;
+  if (e->address == address && e->size == size && e->image) {
+    NvnUbImage *old = e->image, *image = NULL;
+    for (unsigned i = 0; i < count; i++) {
+      unsigned off = i * NVN_INLINE_PAGE, bytes = size - off;
+      if (bytes > NVN_INLINE_PAGE) bytes = NVN_INLINE_PAGE;
+      if (!memcmp(old->pages[i]->data, nx_mem + base + off, bytes)) continue;
+      if (!image) {
+        image = inline_alloc(sizeof *image); *image = *old;
+        image->refs = 1; image->serial = ++g_inline_serial;
+        for (unsigned j = 0; j < count; j++) image->pages[j]->refs++;
+      }
+      NvnUbPage *page = inline_alloc(sizeof *page); page->refs = 1;
+      memcpy(page->data, nx_mem + base + off, bytes);
+      if (!--image->pages[i]->refs) free(image->pages[i]);
+      image->pages[i] = page;
+    }
+    if (!image) return old;
+    e->image = image;
+    inline_release(old);
+    return image;
+  }
+  if (e->image) { inline_release(e->image); e->image = NULL; }
+  NvnUbImage *image = inline_alloc(sizeof *image);
+  image->refs = 1; image->size = size; image->serial = ++g_inline_serial;
+  for (unsigned i = 0; i < count; i++) {
+    unsigned off = i * NVN_INLINE_PAGE, bytes = size - off;
+    if (bytes > NVN_INLINE_PAGE) bytes = NVN_INLINE_PAGE;
+    NvnUbPage *page = inline_alloc(sizeof *page); page->refs = 1;
+    memcpy(page->data, nx_mem + base + off, bytes);
+    image->pages[i] = page;
+  }
+  e->address = address; e->size = size; e->image = image;
+  return image;
+}
+
 #define NVN_DRAW_SLOTS 2048
 /* Low six bits match the guest descriptor built by the setters below.
    Commands share a sequence with draws so a clear needs no later draw. */
@@ -679,6 +731,10 @@ static void nvn_capture_draw(NvnCbState *s, uint32_t indexed, uint32_t prim,
       inline_release(u->image); u->image = image; image->refs++;
       u->offset = (uint32_t)(address - b->address); u->size = (uint32_t)size;
     }
+    if (!u->image && size) {
+      NvnUbImage *image = ub_snapshot_locked(address, (uint32_t)size);
+      if (image) { u->image = image; image->refs++; u->offset = 0; u->size = (uint32_t)size; }
+    }
   }
   d->indexed = indexed;
   d->prim = prim; d->itype = itype; d->count = count;
@@ -783,6 +839,10 @@ static void nvn_capture_dispatch(NvnCbState *s, uint32_t gx, uint32_t gy, uint32
       if (u->image && u->image->serial > image->serial) continue;
       inline_release(u->image); u->image = image; image->refs++;
       u->offset = (uint32_t)(address - b->address); u->size = (uint32_t)size;
+    }
+    if (!u->image && size) {
+      NvnUbImage *image = ub_snapshot_locked(address, (uint32_t)size);
+      if (image) { u->image = image; image->refs++; u->offset = 0; u->size = (uint32_t)size; }
     }
   }
   d->indexed = 2;

@@ -24,4 +24,4 @@ class NvnInlineTests(unittest.TestCase):
                            capture_output=True,text=True,check=True)
             result = subprocess.run([str(binary)],capture_output=True,text=True,timeout=float(os.environ.get('NXWEB_INLINE_TEST_TIMEOUT',20)))
             self.assertEqual(result.returncode,0,result.stderr)
-            self.assertEqual(json.loads(result.stdout),{'versions':2,'sharedPages':True,'subrange':True,'wrap':True,'logging':True})
+            self.assertEqual(json.loads(result.stdout),{'versions':2,'sharedPages':True,'subrange':True,'wrap':True,'logging':True,'directWrite':True,'directPageShared':True})

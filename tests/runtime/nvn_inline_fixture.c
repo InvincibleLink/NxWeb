@@ -99,6 +99,30 @@ int main(void) {
   assert(!g_draw_uniforms[slot][1][0].image);
   assert(!g_draws[slot].ub_addr[1][0]);
   assert(g_inline_failures==0);
+  // Directly written UBOs are snapshotted at draw capture. A later guest write
+  // in the same buffer must not alter the packet's captured content.
   cb_forget(0x3000);
-  puts("{\"versions\":2,\"sharedPages\":true,\"subrange\":true,\"wrap\":true,\"logging\":true}");nx_mem_free();
+  s=cb_state(0x3200);
+  s->ub_addr[1][0]=0x50000;s->ub_size[1][0]=300;
+  for(unsigned i=0;i<300;i++)nx_mem[0x50000+i]=(uint8_t)i;
+  nvn_capture_draw(s,0,4,0,3,1,0,0);
+  unsigned direct=g_draw_seq;
+  assert(nx_nvn_draw_uniform_read(direct,1,0)==300);
+  for(unsigned i=0;i<300;i++)assert(g_uniform_scratch[i]==(uint8_t)i);
+  NvnUbImage *firstSnap=g_draw_uniforms[(direct-1)%NVN_DRAW_SLOTS][1][0].image;
+  assert(firstSnap && firstSnap->serial>0);
+  // Unchanged pages are shared, changed pages get a new immutable version.
+  nx_mem[0x50000+260]=0x77;
+  nvn_capture_draw(s,0,4,0,3,1,0,0);
+  unsigned direct2=g_draw_seq;
+  NvnUbImage *secondSnap=g_draw_uniforms[(direct2-1)%NVN_DRAW_SLOTS][1][0].image;
+  assert(secondSnap && secondSnap!=firstSnap);
+  assert(secondSnap->pages[0]==firstSnap->pages[0]);
+  assert(secondSnap->pages[1]!=firstSnap->pages[1]);
+  memset(nx_mem+0x50000,0xee,300);
+  assert(nx_nvn_draw_uniform_read(direct,1,0)==300);
+  assert(g_uniform_scratch[0]==0 && g_uniform_scratch[260]==4);
+  assert(nx_nvn_draw_uniform_read(direct2,1,0)==300);
+  assert(g_uniform_scratch[0]==0 && g_uniform_scratch[260]==0x77);
+  puts("{\"versions\":2,\"sharedPages\":true,\"subrange\":true,\"wrap\":true,\"logging\":true,\"directWrite\":true,\"directPageShared\":true}");nx_mem_free();
 }
